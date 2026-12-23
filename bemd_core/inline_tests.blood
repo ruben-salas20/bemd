@@ -1,0 +1,695 @@
+namespace bemd_core
+
+/// Los tramos tal como salen: `[texto]estilo`.
+priv fn spans(src: str) -> str {
+    let scan = InlineScanner.new()
+    let found: Vec<InlineSpan> = []
+    scan.scan(src, mut found)
+    let out = ""
+    for f in found { out.push("[${src[f.start.to_u64()..f.end.to_u64()]}]${f.style}") }
+    out
+}
+
+/// Lo que se ve: el texto sin marcadores, con `‹estilo›` en cada cambio. Un blanco, un salto de
+/// línea o varios seguidos cuentan igual y no llevan estilo: `md` los recorta al partir líneas.
+priv struct Seen {
+    out: std.bytes.Bytes
+    style: u32
+    space: bool
+}
+
+priv fn Seen.new() -> Seen { Seen { out: std.bytes.Bytes.new(), style: 0, space: false } }
+
+priv fn Seen.push(mut s: Seen, text: [u8], style: u32) {
+    for c in text {
+        if c == ' ' || c == '\n' || c == '\t' {
+            s.space = true
+            continue
+        }
+        if s.space { s.out.push_byte(' ') }
+        s.space = false
+        if s.style != style {
+            s.out.push_str("‹${style}›")
+            s.style = style
+        }
+        s.out.push_byte(c)
+    }
+}
+
+priv fn Seen.text(s: Seen) -> str { s.out.to_str() ?? "no es UTF-8" }
+
+/// Lo que se ve según `bemd`. Comprueba de paso las garantías del contrato.
+priv fn ours(src: [u8], spans: Vec<InlineSpan>) -> str {
+    let seen = Seen.new()
+    let at: u64 = 0
+    for f in spans {
+        let start = f.start.to_u64()
+        let end = f.end.to_u64()
+        if start < at || end <= start || end > src.len() || f.style == 0 { return "tramo mal ordenado: $start..$end" }
+        if (src[start] & 0xc0) == 0x80 || end < src.len() && (src[end] & 0xc0) == 0x80 { return "letra partida: $start..$end" }
+        seen.push(src[at..start], 0)
+        if (f.style & MARKER) == 0 { seen.push(src[start..end], f.style) }
+        at = end
+    }
+    seen.push(src[at..src.len()], 0)
+    seen.text()
+}
+
+priv fn mine(src: str) -> str {
+    let scan = InlineScanner.new()
+    let found: Vec<InlineSpan> = []
+    scan.scan(src, mut found)
+    ours(src, found)
+}
+
+/// Lo que se ve según `md`, con `defs` como definiciones de enlaces.
+priv fn theirs(src: [u8], defs: str) -> str {
+    let seen = Seen.new()
+    let depth: [i64; 5] = [0i64; 5]
+    md.parse_events("${defs}\n\nx\n", .Gfm) { batch, inlines =>
+        for e in batch.events {
+            if !(e is .Para { .. }) { continue }
+            inlines.parse(src) { ev =>
+                let style: u32 = 0
+                for bit in 0..5 { if depth[bit] > 0 { style = style | (1u32 << bit.to_u32()) } }
+                match ev {
+                    .Text { text } => seen.push(text, style)
+                    .Html { text } => seen.push(text, style)
+                    .Code { text } => seen.push(text, style | CODE)
+                    .Autolink { text, .. } => seen.push(text, style | LINK)
+                    .Break { .. } => seen.push("\n", 0)
+                    .Open { tag } => { depth[tag_bit(tag)] += 1 }
+                    .Close { tag } => { depth[tag_bit(tag)] -= 1 }
+                    .Link { .. } | .Image { .. } => { depth[4] += 1 }
+                    .EndLink | .EndImage => { depth[4] -= 1 }
+                }
+            }
+        }
+    }
+    seen.text()
+}
+
+priv fn tag_bit(tag: md.Tag) -> u64 {
+    match tag {
+        .Strong => 0
+        .Em => 1
+        .Del => 3
+    }
+}
+
+/// Compara y, si difiere, deja escrito en qué.
+priv fn compared(src: str) -> bool {
+    let a = mine(src)
+    let b = theirs(src, "")
+    if a == b { return true }
+    dbg("$src\n  bemd: $a\n  md:   $b")
+    false
+}
+
+test "localiza los marcadores en línea" {
+    assert spans("a **b *c* d** e") == "[**]32[b ]1[*]33[c]3[*]33[ d]1[**]32"
+    assert spans("`x*y*` z") == "[`]32[x*y*]4[`]32"
+    assert spans("ver [web](http://a.b/c_(d)) ya") == "[[]32[web]16[](http://a.b/c_(d))]32"
+    assert spans("2 * 3 * 4, snake_case_x, [ ] a") == ""
+    assert spans("***a***") == "[*]32[**]34[a]3[**]34[*]32"
+    assert spans("**a **b** c**") == "[**]32[a ]1[**]33[b]1[**]33[ c]1[**]32"
+    assert spans("~~ñ~~ \\*") == "[~~]32[ñ]8[~~]32[\\]32"
+}
+
+test "el espacio que rodea al código es parte del marcador" {
+    assert spans("`` a`b ``") == "[`` ]32[a`b]4[ ``]32"
+    assert spans("` `") == "[`]32[ ]4[`]32"
+    assert spans("``` `` ```") == "[``` ]32[``]4[ ```]32"
+}
+
+test "enlaces, imágenes y autoenlaces marcan su sintaxis" {
+    assert spans("[a *b*](u \"t\") c") == "[[]32[a ]16[*]48[b]18[*]48[](u \"t\")]32"
+    assert spans("![pie](a.png)") == "[![]32[pie]16[](a.png)]32"
+    assert spans("**[a](b)**") == "[**]32[[]33[a]17[](b)]33[**]32"
+    assert spans("[![a](b)](c)") == "[[]32[![]48[a]16[](b)]48[](c)]32"
+    assert spans("<https://a.b>") == "[<]32[https://a.b]16[>]32"
+    assert spans("ve a https://a.b/c.") == "[https://a.b/c]16"
+}
+
+test "referencias y notas al pie" {
+    assert spans("[a *b*][ref] c") == "[[]32[a ]16[*]48[b]18[*]48[][ref]]32"
+    assert spans("![a][ref]") == "[![]32[a]16[][ref]]32"
+    assert spans("[ref][]") == "[[]32[ref]16[][]]32"
+    assert spans("[ref] [ ] [x] [!NOTE] [a] [b]") == ""
+    assert spans("dato[^1], otro[^nota]") == "[[^]32[1]16[]]32[[^]32[nota]16[]]32"
+    assert spans("[^1][^2]") == "[[^]32[1]16[]]32[[^]32[2]16[]]32"
+    assert spans("[^1](u)") == "[[]32[^1]16[](u)]32"
+    assert spans("[^] [^a b] \\[^1]") == "[\\]32"
+    for src in ["[a *b*][r]", "[r][]", "![a][r] [b][ R ]", "[a][r][b][r]", "*[a*][r]", "[a][r\\]]", "[a][]"] {
+        let defs = "[r]: /u\n[a]: /v\n[r\\]]: /w"
+        if mine(src) != theirs(src, defs) { dbg("$src: ${mine(src)} != ${theirs(src, defs)}") }
+        assert mine(src) == theirs(src, defs)
+    }
+}
+
+test "en una cita, ningún tramo cubre las marcas del margen" {
+    assert spans("> *a\n> b* c") == "[*]32[a\n]2[b]2[*]32"
+    assert spans(">> **a\n>> b**") == "[**]32[a\n]1[b]1[**]32"
+    assert spans("> *a\nb*") == "[*]32[a\nb]2[*]32"
+    assert spans("> [!NOTE]\n> `a\n> b`") == "[`]32[a\n]4[b]4[`]32"
+    assert spans("> *a\n>\n> b*") == ""
+    assert spans("> # *a\n> b*") == ""
+    assert spans("> - *a\n> - b*") == ""
+    assert spans("> *a\n> 14. b*") == "[*]32[a\n]2[14. b]2[*]32"
+    assert spans("> ```\n> *x*\n>\n> y\n> ```\n> *z*") == "[```]32[*x*\n]4[\n]4[y\n]4[```]32[*]32[z]2[*]32"
+}
+
+test "en una lista, cada elemento se analiza por separado" {
+    assert spans("- *a\n- b*\n") == ""
+    assert spans("* *a*\n* **b**\n") == "[*]32[a]2[*]32[**]32[b]1[**]32"
+    assert spans("1. *a\n2. b*") == ""
+    assert spans("  - *a\n  - b*") == ""
+    assert spans("- *a\n  b*\n\n  c*") == "[*]32[a\n  b]2[*]32"
+    assert spans("- a\n  - *b\n    - c*") == ""
+    assert spans("- - *a*") == "[*]32[a]2[*]32"
+    assert spans("- [ ](u) *a*") == "[[]32[ ]16[](u)]32[*]32[a]2[*]32"
+    assert spans("- [x] [a](b)") == "[[]32[a]16[](b)]32"
+    assert spans("- a\n\n  ~~~sh\n  *x*\n\n  y\n  ~~~\n\n  *z*") == "[~~~sh]32[  *x*\n]4[\n]4[  y\n]4[~~~]32[*]32[z]2[*]32"
+    assert spans("- ```\n  a\n- *b*") == "[```]32[  a\n]4[*]32[b]2[*]32"
+}
+
+test "una línea vacía corta el énfasis" {
+    assert spans("*a\n\nb*") == ""
+    assert spans("*a*\n \t\n`b`\n") == "[*]32[a]2[*]32[`]32[b]4[`]32"
+    assert spans("") == "" && spans("\n\n") == ""
+}
+
+test "los saltos de línea de Windows no cambian el resultado" {
+    assert spans("*a\r\nb* \\\r\nc") == "[*]32[a\r\nb]2[*]32[\\]32"
+    assert spans("- *a\r\n- b*\r\n") == ""
+    assert spans("*a\r\n\r\nb*") == ""
+}
+
+const PARAGRAPH: str = "Un **párrafo *normal* con** `código`, ~~tachado~~, [un *enlace*](https://e.org/a_(b) \"t\"), https://e.org/c, ![foto](a.png), nota[^1], [ref][a], \\*escape\\* y <b>HTML</b> «*así*»."
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn scan_without_heap(mut scan: InlineScanner, text: [u8], mut out: Vec<InlineSpan>) { scan.scan(text, mut out) }
+
+test "volver a analizar no pide memoria" {
+    let scan = InlineScanner.new()
+    let out: Vec<InlineSpan> = []
+    let quote = "> ${PARAGRAPH}\n> ${PARAGRAPH}\n>\n> - ${PARAGRAPH}\n"
+    scan.scan(PARAGRAPH, mut out)
+    scan.scan(quote, mut out)
+    for _ in 0..3 {
+        scan_without_heap(mut scan, PARAGRAPH, mut out)
+        assert out.len() > 30
+        scan_without_heap(mut scan, quote, mut out)
+        assert out.len() > 90
+    }
+}
+
+test "los textos hostiles cuestan lo que miden" {
+    let scan = InlineScanner.new()
+    let out: Vec<InlineSpan> = []
+    for piece in [
+        "*a", "_a ", "**a *b ", "~~a", "[", "![", "[a](", "[a][", "[a](b \"", "]", "`a ``b ", "\\`` ", "<", "<!--", "<a b='", "a@", "www.", "http://"
+        "*", "~", "a**b", "[^", "> ", "- ", "\n", "> *a\n", "- `a\n",
+    ] {
+        let text = std.text.repeat(piece, 60000 / piece.len())
+        let before = std.perf.now_ns()
+        scan.scan(text, mut out)
+        let ms = (std.perf.now_ns() - before) / 1000000
+        if ms > 500 { dbg("$piece: $ms ms") }
+        assert ms <= 500
+        assert !ours(text, out).starts_with("tramo") && !ours(text, out).starts_with("letra")
+    }
+}
+
+test "énfasis y negrita: la batería de CommonMark, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "*foo bar*",
+        "a * foo bar*",
+        "a*\"foo\"*",
+        "* a *",
+        "foo*bar*",
+        "5*6*78",
+        "_foo bar_",
+        "_ foo bar_",
+        "a_\"foo\"_",
+        "foo_bar_",
+        "foo_bar_baz",
+        "5_6_78",
+        "пристаням_стремятся_",
+        "aa_\"bb\"_cc",
+        "foo-_(bar)_",
+        "_foo*",
+        "*foo bar *",
+        "*foo bar\n*",
+        "*(*foo)",
+        "*(*foo*)*",
+        "*foo*bar",
+        "_foo bar _",
+        "_(_foo)",
+        "_(_foo_)_",
+        "_foo_bar",
+        "_пристаням_стремятся",
+        "_foo_bar_baz_",
+        "_(bar)_.",
+        "**foo bar**",
+        "** foo bar**",
+        "a**\"foo\"**",
+        "foo**bar**",
+        "__foo bar__",
+        "__ foo bar__",
+        "__\nfoo bar__",
+        "a__\"foo\"__",
+        "foo__bar__",
+        "5__6__78",
+        "__foo, __bar__, baz__",
+        "foo-__(bar)__",
+        "**foo bar **",
+        "**(**foo)",
+        "*(**foo**)*",
+        "**Gomphocarpus (*Gomphocarpus physocarpus*, syn.\n*Asclepias physocarpa*)**",
+        "**foo \"*bar*\" foo**",
+        "**foo**bar",
+        "__foo bar __",
+        "__(__foo)",
+        "_(__foo__)_",
+        "__foo__bar",
+        "__foo__bar__baz__",
+        "__(bar)__.",
+        "*foo [bar](/url)*",
+        "*foo\nbar*",
+        "_foo __bar__ baz_",
+        "_foo _bar_ baz_",
+        "__foo_ bar_",
+        "*foo *bar**",
+        "*foo **bar** baz*",
+        "*foo**bar**baz*",
+        "*foo**bar*",
+        "***foo** bar*",
+        "*foo **bar***",
+        "*foo**bar***",
+        "foo***bar***baz",
+        "foo******bar*********baz",
+        "*foo **bar *baz* bim** bop*",
+        "*foo [*bar*](/url)*",
+        "** is not an empty emphasis",
+        "**** is not an empty strong emphasis",
+        "**foo [bar](/url)**",
+        "**foo\nbar**",
+        "__foo _bar_ baz__",
+        "__foo __bar__ baz__",
+        "____foo__ bar__",
+        "**foo **bar****",
+        "**foo *bar* baz**",
+        "**foo*bar*baz**",
+        "***foo* bar**",
+        "**foo *bar***",
+        "**foo *bar **baz**\nbim* bop**",
+        "**foo [*bar*](/url)**",
+        "foo ***",
+        "foo *\\**",
+        "foo *_*",
+        "foo *****",
+        "foo **\\***",
+        "foo **_**",
+        "**foo*",
+        "*foo**",
+        "***foo**",
+        "****foo*",
+        "**foo***",
+        "*foo****",
+        "foo ___",
+        "foo _\\__",
+        "foo _*_",
+        "foo __\\___",
+        "foo __*__",
+        "__foo_",
+        "_foo__",
+        "___foo__",
+        "____foo_",
+        "__foo___",
+        "_foo____",
+        "**foo**",
+        "*_foo_*",
+        "__foo__",
+        "_*foo*_",
+        "****foo****",
+        "____foo____",
+        "******foo******",
+        "***foo***",
+        "_____foo_____",
+        "*foo _bar* baz_",
+        "*foo __bar *baz bim__ bam*",
+        "**foo **bar baz**",
+        "*foo *bar baz*",
+        "*[bar*](/url)",
+        "_foo [bar_](/url)",
+        "*<img src=\"foo\" title=\"*\"/>",
+        "**<a href=\"**\">",
+        "__<a href=\"__\">",
+        "*a `*`*",
+        "_a `_`_",
+        "**a<https://foo.bar/?q=**>",
+        "__a<https://foo.bar/?q=__>",
+        "a***b* c**",
+        "*a**b*c**d*",
+        "**a*b**c*",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "tachado, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "~~texto~~",
+        "~texto~",
+        "~~~texto~~~",
+        "a~~b~~c",
+        "~~a ~~",
+        "~~ a~~",
+        "~~a~",
+        "~a~~",
+        "~~a *b* **c** `d`~~",
+        "*a ~~b* c~~",
+        "**~~a~~**",
+        "~~a\nb~~",
+        "~a ~b~ c~",
+        "~~a ~b~ c~~",
+        "~~~~",
+        "~~a~~~~b~~",
+        "\\~~a~~",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "código en línea, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "`foo`",
+        "`` foo ` bar ``",
+        "` `` `",
+        "`  ``  `",
+        "` a`",
+        "` `",
+        "`  `",
+        "``\nfoo\nbar  \nbaz\n``",
+        "``\nfoo \n``",
+        "`foo\\\\`bar`",
+        "``foo`bar``",
+        "` foo `` bar `",
+        "*foo`*`",
+        "[not a `link](/foo`)",
+        "`<a href=\"`\">`",
+        "<a href=\"`\">`",
+        "`<https://foo.bar.`baz>`",
+        "<https://foo.bar.`baz>`",
+        "x ```foo``",
+        "`foo",
+        "`foo``bar``",
+        "``a` ``b``",
+        "\\`a`",
+        "\\``a`",
+        "\\```a``",
+        "`a` `` b `` ``` c ```",
+        "`**no** _no_ [no](no) \\* ~~no~~`",
+        "**`a`** *`b`* ~~`c`~~",
+        "`a``b`",
+        "```a` `b`",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "escapes, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "\\*no\\* \\_no\\_ \\`no\\` \\[no\\](x) \\~~no~~ \\\\",
+        "\\!\\\"\\#\\$$\\%\\'\\(\\)\\*\\+\\,\\-\\.\\/\\:\\;\\<\\=\\>\\?\\@\\[\\\\\\]\\^\\_\\`\\{\\|\\}\\~",
+        "\\a \\1 \\ñ \\日 \\ x",
+        "\\\\*em*",
+        "\\\\\\*no*",
+        "*a\\*",
+        "*a\\**",
+        "**a\\***",
+        "a\\\nb",
+        "a\\",
+        "a\\\\",
+        "[a\\](b)",
+        "[a\\]](b)",
+        "[a](b\\)c)",
+        "\\[a](b)",
+        "!\\[a](b)",
+        "\\![a](b)",
+        "\\<b> \\<https://a.b>",
+        "\\https://a.b",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "enlaces e imágenes, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "[link](/uri \"title\")",
+        "[link](/uri)",
+        "[](./target.md)",
+        "[link]()",
+        "[link](<>)",
+        "[link](/my uri)",
+        "[link](</my uri>)",
+        "[link](foo\nbar)",
+        "[link](<foo\nbar>)",
+        "[a](<b)c>)",
+        "[link](<foo\\>)",
+        "[a](<b)c",
+        "[a](<b)c>",
+        "[a](<b>c)",
+        "[link](\\(foo\\))",
+        "[link](foo(and(bar)))",
+        "[link](foo(and(bar))",
+        "[link](foo\\(and\\(bar\\))",
+        "[link](<foo(and(bar)>)",
+        "[link](foo\\)\\:)",
+        "[link](#fragment) [link](https://example.com?foo=3#frag)",
+        "[link](foo\\bar)",
+        "[link](\"title\")",
+        "[link](/url \"title\") [link](/url 'title') [link](/url (title))",
+        "[link](/url \"title \\\"x\\\"\")",
+        "[link](/url \"title \"and\" title\")",
+        "[link](/url 'title \"and\" title')",
+        "[link](   /uri\n  \"title\"  )",
+        "[link] (/uri)",
+        "[link [foo [bar]]](/uri)",
+        "[link] bar](/uri)",
+        "[link [bar](/uri)",
+        "[link \\[bar](/uri)",
+        "[link *foo **bar** `#`*](/uri)",
+        "[![moon](moon.jpg)](/uri)",
+        "[foo [bar](/uri)](/uri)",
+        "[foo *[bar [baz](/uri)](/uri)*](/uri)",
+        "![[[foo](uri1)](uri2)](uri3)",
+        "*[foo*](/uri)",
+        "[foo *bar](baz*)",
+        "*foo [bar* baz]",
+        "[foo <bar attr=\"](baz)\">",
+        "[foo`](/uri)`",
+        "[foo<https://example.com/?search=](uri)>",
+        "[a](/u \"sin cerrar)",
+        "[a](/u 'tí\ntulo')",
+        "[a](/u\"pegado\")",
+        "[a](( ) [b](c))",
+        "**[a](b)** ~~[c](d)~~ _[e](f)_",
+        "**a [b** c](d)",
+        "[**a** _b_ ~~c~~ `d`](e)",
+        "[a](b)[c](d)",
+        "[a](b)*c*",
+        "![foo](/url \"title\")",
+        "![foo *bar*](/url)",
+        "![foo ![bar](/url)](/url2)",
+        "![![a](b)](c)",
+        "![foo [bar](/url)](/url2)",
+        "My ![foo bar](/path/to/train.jpg  \"title\"   )",
+        "![foo](<url>)",
+        "![](/url)",
+        "![a **b `c`**](d)",
+        "!(a)",
+        "![a]",
+        "! [a](b)",
+        "[ ](a)",
+        "[]",
+        "[a]",
+        "[ ] [x] [!NOTE]",
+        "[[a]](b)",
+        "[a]]](b)",
+        "[[[a](b)",
+        "](a)",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "autoenlaces y HTML, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "<https://foo.bar.baz>",
+        "<https://foo.bar.baz/test?q=hello&id=22&boolean>",
+        "<irc://foo.bar:2233/baz>",
+        "<MAILTO:FOO@BAR.BAZ>",
+        "<a+b+c:d>",
+        "<made-up-scheme://foo,bar>",
+        "<https://../>",
+        "<localhost:5001/foo>",
+        "<https://foo.bar/baz bim>",
+        "<https://example.com/\\[\\>",
+        "<foo@bar.example.com>",
+        "<foo+special@Bar.baz-bar0.com>",
+        "<foo\\+@bar.example.com>",
+        "<>",
+        "< https://foo.bar >",
+        "<m:abc>",
+        "<foo.bar.baz>",
+        "https://example.com",
+        "foo@bar.example.com",
+        "www.commonmark.org",
+        "Visita www.commonmark.org/help para más.",
+        "Visita www.commonmark.org.",
+        "Visita www.commonmark.org/a.b.",
+        "www.google.com/search?q=Markup+(business)",
+        "www.google.com/search?q=Markup+(business)))",
+        "(www.google.com/search?q=Markup+(business))",
+        "(www.google.com/search?q=Markup+(business)",
+        "www.google.com/search?q=(business))+ok",
+        "www.commonmark.org/he<lp",
+        "http://commonmark.org",
+        "(Visita https://encrypted.google.com/search?q=Markup+(business))",
+        "ftp://foo.bar.baz",
+        "hello@mail+xyz.example isn't valid, but hello+xyz@mail.example is.",
+        "a.b-c_d@a.b",
+        "a.b-c_d@a.b.",
+        "a.b-c_d@a.b-",
+        "a.b-c_d@a.b_",
+        "mailto:foo@bar.baz",
+        "mailto:a.b-c_d@a.b.",
+        "xmpp:foo@bar.baz/txt",
+        "xmpp:foo@bar.baz/txt@bin.com/x",
+        "*https://a.b/c*",
+        "**www.a.b**",
+        "_www.a.b_",
+        "~~https://a.b~~",
+        "[https://a.b](https://c.d)",
+        "[ https://a.b",
+        "[a](b) https://c.d",
+        "https://a.b_c.d www.a_b.c.d",
+        "xhttps://a.b xwww.a.b",
+        "\"https://a.b\" 'https://a.b'",
+        "https://localhost/x http://",
+        "HTTPS://A.B/c Http://a.b",
+        "https://es.wikipedia.org/wiki/Árbol_(botánica), sí",
+        "a@b @a a@ foo_bar@baz.com",
+        "https://a.b\nhttps://c.d",
+        "<a><bab><c2c>",
+        "<a/><b2/>",
+        "<a  /><b2\ndata=\"foo\" >",
+        "<a foo=\"bar\" bam = 'baz <em>\"</em>'\n_boolean zoop:33=zoop:33 />",
+        "Foo <responsive-image src=\"foo.jpg\" />",
+        "<33> <__>",
+        "<a h*#ref=\"hi\">",
+        "<a href=\"hi'> <a href=hi'>",
+        "< a><\nfoo><bar/ >",
+        "<a href='bar'title=title>",
+        "</a></foo >",
+        "</a href=\"foo\">",
+        "foo <!-- this is a --\ncomment - with *hyphens* -->",
+        "foo <!--> foo -->",
+        "foo <!---> foo -->",
+        "foo <?php echo *a*; ?>",
+        "foo <!ELEMENT br *EMPTY*>",
+        "foo <![CDATA[>&<*a*]]>",
+        "foo <a href=\"\\*\">",
+        "*a <b title=\"*\">c</b>*",
+        "1 < 2 *y* 3 > 2",
+        "<kbd>*Ctrl*</kbd>+**<kbd>S</kbd>**",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "español y otros alfabetos, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "*á* **é** _í_ __ó__ ~~ú~~ `ñ`",
+        "canción*es* a*ñ*o niño_s_ _ñ_ñ",
+        "¿*qué*? ¡**vaya**! «*así*»",
+        "**¿qué?**no **«a»**b",
+        "a*“b”*c a **“b”**, c",
+        "_«a»_ñ ñ_«a»_",
+        "**título:** texto — _guion_—",
+        "*日本語* 日本語*強調*日本語 日本語_通常_日本語",
+        "**🚀 launch** 🚀**x** a**🚀**b",
+        "[canción](/música \"título ñ\") ![árbol](/á.png)",
+        "€*a* *€*a a*€*",
+        "\\ñ \\*ñ\\* `á`",
+        "**Negrita con acentó** y *cursivá*.",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "saltos de línea, igual que md" {
+    let bad: u64 = 0
+    for src in [
+        "foo\nbaz",
+        "foo  \nbaz",
+        "foo\\\nbaz",
+        "*foo  \nbar*",
+        "*foo\\\nbar*",
+        "`code  \nspan`",
+        "`code\\\nspan`",
+        "<a href=\"foo  \nbar\">",
+        "foo\\\\",
+    ] { if !compared(src) { bad += 1 } }
+    assert bad == 0
+}
+
+test "la comparación con md no es trivial" {
+    assert theirs("*a* `b` [**c**](d) ~~e~~ \\*", "") == "‹2›a ‹4›b ‹17›c ‹8›e ‹0›*"
+    assert mine("*a* `b` [**c**](d) ~~e~~ \\*") == "‹2›a ‹4›b ‹17›c ‹8›e ‹0›*"
+    assert theirs("[a][r]", "[r]: /u") == "‹16›a" && theirs("[a][r]", "") == "[a][r]"
+}
+
+const PARTS: [str; 64] = [
+    "*", "**", "***", "_", "__", "~", "~~", "`", "``", "\\", "[", "]", "](", "](u)", "](u \"t\")", ")", "(", "![", "<", ">"
+    "a", "b", "ñ", " ", "\n", "¿", "—", "日", "\"", "'", ".", "!", "<b>", "</b>", "<https://a.b>", "https://a.b", "www.c.d/e", "x@y.z", ":", "/"
+    "://", "www.", "@", "mailto:", "<!--", "-->", "=", "1", "-", "+", "a b", "ww", "http", "](<u>)", "\t", "é"
+    "****", "```", "**a**", "_b_", " *", "* ", "🚀", ";"
+]
+
+priv fn content_len(text: [u8]) -> u64 {
+    let end = text.len()
+    while end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\n' || text[end - 1] == '\t') { end -= 1 }
+    end
+}
+
+test "textos al azar: igual que md" (seed: u64) {
+    let rng = seed * 2 + 1
+    let scan = InlineScanner.new()
+    let found: Vec<InlineSpan> = []
+    let text = std.bytes.Bytes.new()
+    for _ in 0..1500 {
+        text.clear()
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let parts = 1 + (rng >> 40) % 24
+        // Con pocas piezas distintas salen más parejas.
+        let window = if (rng >> 50) % 3 == 0 { 64 } else { 12 }
+        let shift = (rng >> 52) % 64
+        for _ in 0..parts {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            text.push_str(PARTS[((rng >> 45) % window + shift) % 64])
+        }
+        // `md` no recibe las definiciones, y `bemd` las da por hechas.
+        if std.bytes.find(text, 0, text.len(), "][") < text.len() { continue }
+        let end = content_len(text)
+        if end == 0 { continue }
+        let src = text.view_of()[0..end]
+        scan.scan_leaf(src, mut found)
+        let a = ours(src, found)
+        let b = theirs(src, "")
+        let shown = std.text.from_utf8_lossy(src)
+        assert "$shown\n$a" == "$shown\n$b"
+    }
+}

@@ -53,21 +53,194 @@ test "ningún byte se queda sin bloque" {
     assert kinds("uno\n\n[x]: /u\n\ndos\n") == "p:0/3/5 ref:0/7/9 p:0/3/4"
 }
 
-const PIECES: [str; 16] = [
-    "a", "ñ", " ", "\n", "\n\n", "# ", "- ", "> ", "```\n", "**", "---\n", "| a |\n|---|\n", "[x]: /u\n", "    ", "===\n", "<div>\n",
+/// Un mapa de letras: una por bloque.
+priv fn shape(src: str) -> str {
+    let b = Document.from_bytes(src).blocks
+    let out = ""
+    for i in 0..b.len() {
+        out.push(match b.get(i).kind {
+            .Blank => "_"
+            .Frontmatter => "F"
+            .Heading { .. } => "H"
+            .Paragraph => "P"
+            .Quote => "Q"
+            .Callout { .. } => "A"
+            .List => "L"
+            .Code => "C"
+            .Table => "T"
+            .Rule => "R"
+            .Html => "M"
+            .Reference => "D"
+        })
+    }
+    out
+}
+
+/// Los bloques de `d` son los de analizar el archivo entero, y el índice de posiciones cuadra.
+priv fn agrees(d: Document) -> bool {
+    let full = Blocks.new()
+    full.parse(d.buffer)
+    if full.len() != d.blocks.len() { return false }
+    let at: u64 = 0
+    for i in 0..full.len() {
+        let b = d.blocks.get(i)
+        if full.get(i) != b || b.body > b.len || b.prefix > b.body { return false }
+        if d.blocks.start_of(i) != at { return false }
+        if b.len > 0 {
+            let first = d.blocks.find(at)
+            let last = d.blocks.find(at + b.len - 1)
+            if first.index != i || first.start != at || last.index != i || last.start != at { return false }
+        } else if d.buffer.len() > 0 { return false }
+        at += b.len
+    }
+    let end = d.blocks.find(at)
+    at == d.buffer.len() && d.blocks.start_of(full.len()) == at && end.index == full.len() - 1
+}
+
+test "los callouts de GitHub van solos en la primera línea" {
+    for tone in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION", "note", "Tip"] {
+        assert shape("> [!$tone]\n> ojo\n") == "A"
+        assert shape(">[!$tone]  \r\n> ojo\r\n") == "A"
+        assert shape("> [!$tone] título\n> ojo\n") == "Q"
+        assert shape("> hola\n> [!$tone]\n") == "Q"
+        assert shape("> > [!$tone]\n") == "Q"
+        assert shape(">     [!$tone]\n") == "Q"
+    }
+    assert shape("[!NOTE]\n") == "P"
+    assert shape("> [!NOTE]: /u\n") != "A"
+}
+
+test "vallas, tablas, listas y citas" {
+    assert shape("~~~yaml\n```\n\n---\n~~~\n") == "C"
+    assert shape("````md\n```\n````\nfin\n") == "CP"
+    assert shape("```\nsin cerrar\n\n# no\n") == "C"
+    assert shape("a | b\n--|--\n1 | 2\n\nfin\n") == "TP"
+    assert shape("a | b\n--|--|--\n") == "P"
+    assert shape("1. uno\n2. dos\n\n- otra\n") == "LL"
+    assert shape(">\n\nfin\n") == "QP"
+    assert shape("uno\n\n>\n>\n\ndos\n") == "PQP"
+}
+
+test "bloques pegados a un párrafo sin línea vacía" {
+    assert shape("texto\n# h\n") == "PH"
+    assert shape("texto\n- a\n") == "PL"
+    assert shape("texto\n2. a\n") == "P"
+    assert shape("texto\n> q\n") == "PQ"
+    assert shape("texto\n```\nx\n```\ntexto\n") == "PCP"
+    assert shape("texto\n---\n") == "H"
+    assert shape("texto\n***\n") == "PR"
+    assert shape("texto\n    no es código\n") == "P"
+    assert shape("texto\n[a]: /u\n") == "P"
+    assert shape("[a]: /u\ntexto\n") == "DP"
+    assert shape("[a]: /u\n[b]: /v 'título'\n\ntexto\n") == "DP"
+}
+
+const SKILL: str = "---\nname: prueba\ndescription: >\n  Dos líneas.\n\n  Y otra.\n---\n\n# Uso\n\nTexto con `código`.\n\n> [!TIP]\n> Consejo.\n\n1. uno\n2. dos\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```sh\nls -la\n```\n\n[ref]: https://e.org\n\nFin.\n"
+
+test "abrir, romper y cerrar el frontmatter de un SKILL.md" {
+    let d = Document.from_bytes(SKILL)
+    assert shape(SKILL) == "FHPALTCDP"
+    // Cada posición: quitar un byte y devolverlo.
+    let src: [u8] = SKILL
+    for i in 0..src.len() {
+        if (src[i] & 0x80) != 0 { continue }
+        d.splice(i, 1, "")
+        assert agrees(d)
+        d.splice(i, 0, src[i..i + 1])
+        assert agrees(d)
+    }
+    d.splice(0, 0, "\n")
+    assert agrees(d) && !(d.blocks.get(0).kind is .Frontmatter)
+    d.splice(0, 1, "")
+    assert agrees(d) && d.blocks.get(0).kind is .Frontmatter
+}
+
+test "escribir un SKILL.md letra a letra equivale a abrirlo" {
+    let src: [u8] = SKILL
+    let d = Document.from_bytes("")
+    let at: u64 = 0
+    while at < src.len() {
+        let to = at + 1
+        while to < src.len() && (src[to] & 0xc0) == 0x80 { to += 1 }
+        d.splice(at, 0, src[at..to])
+        assert agrees(d)
+        at = to
+    }
+    assert d.blocks.len() == 9
+    while d.buffer.len() > 0 {
+        let from = prev_boundary(d.buffer, d.buffer.len())
+        d.splice(from, d.buffer.len() - from, "")
+        assert agrees(d)
+    }
+    assert d.blocks.len() == 1
+}
+
+test "el índice por grupos aguanta miles de bloques" (seed: u64) {
+    let rng = seed * 2 + 1
+    let src = ""
+    for i in 0..1400 {
+        src.push(match i % 5 {
+            0 => "# Título $i\n\n"
+            1 => "Párrafo número $i.\n\n"
+            2 => "- lista\n- $i\n\n"
+            3 => "```\n$i\n```\n"
+            _ => "> cita\n\n"
+        })
+    }
+    let d = Document.from_bytes(src)
+    assert d.blocks.len() == 1400 && agrees(d)
+    // Junto a las fronteras de grupo es donde el índice puede fallar.
+    for step in 0..60 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let edge = 256 * (1 + (rng >> 33) % 5) + (rng >> 40) % 5 - 2
+        let at = d.blocks.start_of(std.num.min(edge, d.blocks.len()))
+        let removed = match (rng >> 50) % 4 {
+            0 => d.blocks.start_of(std.num.min(edge + (rng >> 20) % 300, d.blocks.len())) - at
+            1 => std.num.min(d.buffer.len() - at, 1)
+            _ => 0
+        }
+        while at + removed < d.buffer.len() && (d.buffer.byte(at + removed) & 0xc0) == 0x80 { removed += 1 }
+        match (rng >> 55) % 4 {
+            0 => { d.splice(at, removed, "x") }
+            1 => { d.splice(at, removed, "a\n\n# b\n\nc\n\n") }
+            2 => { d.splice(at, removed, src[0..2000]) }
+            _ => { d.splice(at, removed, "") }
+        }
+        assert agrees(d)
+    }
+}
+
+const PIECES: [str; 48] = [
+    "a", "ñ", " ", "\n", "\n\n", "# ", "- ", "> ", "```\n", "**", "---\n", "| a |\n|---|\n", "[x]: /u\n", "    ", "===\n", "<div>\n"
+    "~~~\n", ">", "> [!NOTE]\n", "> [!caution]\n> x\n", "1. ", "2) ", "\r\n", "\t", "***\n", "<!--", "-->\n", "<pre>\n", "</pre>\n", "| 1 | 2 |\n"
+    "\n---\n", "[a]:", "\n/u\n", " 'título'\n", "\n# h\n", "\n```sh\nls\n```\n", "texto\n", "\n\n\n", "  - b\n", "     x\n"
+    "+\n", ">\n", "`", "\\", "- [ ] a\n", "</div>\n\n", "-", "---\nname: x\n---\n",
+]
+
+const SEEDS: [str; 4] = [
+    "---\nname: x\n---\n\n# Título\n\nUn párrafo.\n\n- uno\n- dos\n\n> cita\n\nfin\n"
+    SKILL
+    ""
+    "uno\n# dos\ntres\n- a\n\n\n      b\n\n[x]: /u\n[y]: /v\ncuatro\n> q\nsigue\n\n<div>\nz\n</div>\n\n~~~\n\n~~~\nfin"
 ]
 
 test "analizar por ventana equivale a analizar todo" (seed: u64) {
     let rng = seed * 2 + 1
-    let d = Document.from_bytes("---\nname: x\n---\n\n# Título\n\nUn párrafo.\n\n- uno\n- dos\n\n> cita\n\nfin\n")
+    let d = Document.from_bytes(SEEDS[seed % 4])
     let shown: Vec<Block> = [d.blocks.get(i) for i in 0..d.blocks.len()]
-    for step in 0..400 {
+    for step in 0..1000 {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
         let at = (rng >> 33) % (d.buffer.len() + 1)
         while at > 0 && at < d.buffer.len() && (d.buffer.byte(at) & 0xc0) == 0x80 { at -= 1 }
         let removed: u64 = 0
         if (rng >> 7) % 3 == 0 { removed = next_boundary(d.buffer, next_boundary(d.buffer, at)) - at }
-        let change = d.splice(at, removed, PIECES[(rng >> 50) % 16])
+        // De vez en cuando, un corte grande: reemplazar una selección de varios bloques.
+        if (rng >> 11) % 40 == 0 {
+            let to = std.num.min(at + (rng >> 17) % 120, d.buffer.len())
+            while to < d.buffer.len() && (d.buffer.byte(to) & 0xc0) == 0x80 { to += 1 }
+            removed = to - at
+        }
+        let change = d.splice(at, removed, PIECES[(rng >> 50) % 48])
 
         // `change` debe bastar para actualizar una lista paralela.
         let next: Vec<Block> = shown.slice(0, change.first)
@@ -75,31 +248,13 @@ test "analizar por ventana equivale a analizar todo" (seed: u64) {
         next.append_copy(shown.slice(change.first + change.removed, shown.len()))
         shown = next
 
-        let full = Blocks.new()
-        full.parse(d.buffer)
-        assert full.len() == d.blocks.len() && shown.len() == full.len()
-        let same = true
-        for i in 0..full.len() {
-            if full.get(i) != d.blocks.get(i) || shown[i] != full.get(i) { same = false }
+        assert agrees(d)
+        let same = shown.len() == d.blocks.len()
+        for i in 0..shown.len() {
+            if same && shown[i] != d.blocks.get(i) { same = false }
         }
         assert same
+        let edited = d.blocks.find(at).index
+        assert change.first <= edited && (edited < change.first + change.added || at == d.buffer.len())
     }
-}
-
-priv fn spans(src: str) -> str {
-    let scan = InlineScanner.new()
-    let found: Vec<InlineSpan> = []
-    scan.scan(src, mut found)
-    let out = ""
-    for f in found {
-        out.push("[${src[f.start.to_u64()..f.end.to_u64()]}]${f.style}")
-    }
-    out
-}
-
-test "localiza los marcadores en línea" {
-    assert spans("a **b *c* d** e") == "[**]32[b ]1[*]33[c]3[*]33[ d]1[**]32"
-    assert spans("`x*y*` z") == "[`]32[x*y*]4[`]32"
-    assert spans("ver [web](http://a.b/c_(d)) ya") == "[[]32[web]16[](http://a.b/c_(d))]32"
-    assert spans("2 * 3 * 4, snake_case_x, \\*no\\*, [ ] a") == ""
 }

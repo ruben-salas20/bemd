@@ -48,45 +48,88 @@ pub struct BlockPos {
     pub start: u64
 }
 
+/// Bloques por entrada del índice de posiciones.
+const GROUP: u64 = 256
+
 /// Invariante: hay al menos un bloque y las longitudes suman el archivo entero.
 pub struct Blocks {
     priv items: Vec<Block>
+    /// `starts[g]` es dónde empieza el bloque `g * GROUP`.
+    priv starts: Vec<u64>
     priv stream: md.EventStream
     priv window: Vec<Block>
     priv text: std.bytes.Bytes
 }
 
 pub fn Blocks.new() -> Blocks {
-    Blocks { items: [], stream: md.EventStream.new(.Gfm), window: [], text: std.bytes.Bytes.new() }
+    Blocks { items: [], starts: [], stream: md.EventStream.new(.Gfm), window: [], text: std.bytes.Bytes.new() }
 }
 
 pub fn Blocks.len(b: Blocks) -> u64 { b.items.len() }
 
 pub fn Blocks.get(b: Blocks, i: u64) -> Block { b.items[i] }
 
-/// Fase 0: recorrido lineal. La fase 1 añade sumas por grupos de 256.
+/// Dónde empieza el bloque `index`; con `index == len()`, dónde acaba el archivo.
+/// Suma como mucho un grupo.
 pub fn Blocks.start_of(b: Blocks, index: u64) -> u64 {
-    let at: u64 = 0
-    for i in 0..index { at += b.items[i].len }
+    if b.items.len() == 0 { return 0 }
+    let group = std.num.min(index / GROUP, b.starts.len() - 1)
+    let at = b.starts[group]
+    for i in group * GROUP..index { at += b.items[i].len }
     at
 }
 
 /// Bloque que contiene `offset`. El final del archivo pertenece al último.
+/// Busca el grupo por bisección y recorre solo ese grupo.
 pub fn Blocks.find(b: Blocks, offset: u64) -> BlockPos {
-    let start: u64 = 0
-    let last = b.items.len() - 1
-    for i in 0..last {
-        let next = start + b.items[i].len
-        if offset < next { return BlockPos { index: i, start } }
-        start = next
+    let group: u64 = 0
+    let above = b.starts.len()
+    while above - group > 1 {
+        let mid = group + (above - group) / 2
+        if b.starts[mid] <= offset { group = mid } else { above = mid }
     }
-    BlockPos { index: last, start }
+    let index = group * GROUP
+    let start = b.starts[group]
+    let last = b.items.len() - 1
+    while index < last && offset - start >= b.items[index].len {
+        start += b.items[index].len
+        index += 1
+    }
+    BlockPos { index, start }
+}
+
+/// Rehace el índice a partir del bloque `from`; lo anterior no ha cambiado.
+priv fn Blocks.index_from(mut b: Blocks, from: u64) {
+    let group = std.num.min(from / GROUP, b.starts.len())
+    b.starts.truncate(group)
+    let at: u64 = 0
+    if group > 0 {
+        at = b.starts[group - 1]
+        for i in (group - 1) * GROUP..group * GROUP { at += b.items[i].len }
+    }
+    for i in group * GROUP..b.items.len() {
+        if i % GROUP == 0 { b.starts.push(at) }
+        at += b.items[i].len
+    }
+}
+
+/// Pone al día el índice cuando `[from, to)` cambió de contenido pero no de número de bloques:
+/// los grupos posteriores solo se desplazan.
+priv fn Blocks.shift_index(mut b: Blocks, from: u64, to: u64, inserted: u64, removed: u64) {
+    let near = (to - 1) / GROUP
+    for g in from / GROUP + 1..near + 1 {
+        let at = b.starts[g - 1]
+        for i in (g - 1) * GROUP..g * GROUP { at += b.items[i].len }
+        b.starts[g] = at
+    }
+    for g in near + 1..b.starts.len() { b.starts[g] = b.starts[g] + inserted - removed }
 }
 
 /// Analiza el archivo entero.
 pub fn Blocks.parse(mut b: Blocks, buffer: Buffer) {
     b.scan(buffer, 0, buffer.len())
     std.mem.swap(mut b.items, mut b.window)
+    b.index_from(0)
 }
 
 /// Pone los bloques al día tras sustituir `removed` bytes en `at` por `inserted`.
@@ -115,7 +158,10 @@ pub fn Blocks.edited(mut b: Blocks, buffer: Buffer, at: u64, removed: u64, inser
         let new = b.window[b.window.len() - 1]
         if new != old || end - new.len != next_start { return b.parse_again(buffer) }
     }
-    b.replace_window(from, to, first.index > 0, has_next)
+    let blocks_before = b.items.len()
+    let change = b.replace_window(from, to, first.index > 0, has_next)
+    if b.items.len() == blocks_before { b.shift_index(from, to, inserted, removed) } else { b.index_from(from) }
+    change
 }
 
 /// El bloque `i` va justo detrás de un párrafo, sin línea vacía: se lee distinto sin él delante
@@ -150,14 +196,13 @@ priv fn Blocks.replace_window(mut b: Blocks, from: u64, to: u64, has_prev: bool,
     let new = b.window.len()
     let head: u64 = if has_prev && b.window[0] == b.items[from] { 1 } else { 0 }
     let tail: u64 = if has_next && new > head { 1 } else { 0 }
-    if old == new {
-        for i in 0..new { b.items[from + i] = b.window[i] }
-    } else {
-        let rest: Vec<Block> = b.items.slice(to, b.items.len())
-        b.items.truncate(from)
-        b.items.append_copy(b.window)
-        b.items.append_copy(rest)
+    let count = b.items.len()
+    if new > old {
+        for _ in old..new { b.items.push(b.window[0]) }
     }
+    if new != old { b.items.copy_within(from + new, to, count - to) }
+    if new < old { b.items.truncate(count - (old - new)) }
+    for i in 0..new { b.items[from + i] = b.window[i] }
     Change { first: from + head, removed: old - head - tail, added: new - head - tail }
 }
 
@@ -330,10 +375,16 @@ const TONES: [(str, CalloutTone); 5] = [
     ("[!CAUTION]", .Caution),
 ]
 
-/// Los callouts de GitHub: `> [!NOTE]` solo en la primera línea de una cita.
+/// Los callouts de GitHub: `> [!NOTE]` solo, en la primera línea de una cita sin anidar.
 priv fn callout_tone(source: [u8]) -> Option<CalloutTone> {
     let i: u64 = 0
-    while i < source.len() && (source[i] == ' ' || source[i] == '>') { i += 1 }
+    while i < source.len() && source[i] == ' ' { i += 1 }
+    if i == source.len() || source[i] != '>' { return .None }
+    i += 1
+    let text = i
+    while i < source.len() && source[i] == ' ' { i += 1 }
+    // Con cinco espacios es código con sangría.
+    if i - text > 4 { return .None }
     for t in TONES {
         let name: [u8] = t.0
         if i + name.len() > source.len() { continue }
