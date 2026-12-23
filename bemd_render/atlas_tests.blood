@@ -110,9 +110,18 @@ test "miles de peticiones al azar no pierden sitio y dan siempre el mismo repart
                 let h = (rng / 512 % 512).to_u32() + 1
                 let x = a.alloc(900, h)
                 let y = b.alloc(900, h)
-                // 20 franjas por fotograma caben de sobra.
-                assert x is .Some(p) && y is .Some(q) && p.page == q.page && p.y == q.y && p.id == q.id
-                if x is .Some(p) { live.push(p) }
+                if x is .Some(p) {
+                    assert y is .Some(q) && p.page == q.page && p.y == q.y && p.id == q.id
+                    live.push(p)
+                } else {
+                    // Solo falta sitio si lo que queda es de este fotograma y no deja un hueco igual.
+                    assert y.is_none()
+                    let at: u64 = 0
+                    while at < a.cells.len() {
+                        assert if a.cells[at].id == 0 { a.cells[at].span * STEP < h } else { a.cells[at].seen >= a.frame }
+                        at += a.cells[at].span.to_u64()
+                    }
+                }
             }
             live.retain { s => a.holds(s) }
         }

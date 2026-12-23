@@ -11,6 +11,8 @@ const SCROLL_STEPS: u64 = 600
 const SHORT_BYTES: u64 = 20_000
 /// Límite de docs/DESIGN.md, sección 4.5.
 const SCROLL_P99_NS: u64 = 1_000_000
+/// Rato libre entre dos fotogramas. A 60 Hz quedan unos 16 ms; se cuenta con la cuarta parte.
+const IDLE_NS: u64 = 4_000_000
 
 const LETTERS: [str; 16] = ["l", "a", " ", "s", "á", "n", "g", "r", "é", " ", "ñ", "ü", "ó", "e", "í", "ú"]
 
@@ -91,8 +93,9 @@ priv struct Scroll {
 }
 
 /// Una muesca de rueda por fotograma, por la misma ruta que un evento real. `turn` es cada cuántos
-/// pasos se cambia de sentido; 0 = siempre hacia abajo.
-priv fn scroll_steps(mut e: Editor, turn: u64) -> Scroll needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+/// pasos se cambia de sentido; 0 = siempre hacia abajo. `idle_ns` es el rato libre antes de cada
+/// fotograma: ahí se preparan hojas como en el bucle de la aplicación, y no cuenta en la medida.
+priv fn scroll_steps(mut e: Editor, turn: u64, idle_ns: u64) -> Scroll needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
     let r = Scroll {
         series: [
             bemd_bench.Series.new("marcadores y estilos", 0),
@@ -108,6 +111,8 @@ priv fn scroll_steps(mut e: Editor, turn: u64) -> Scroll needs { Platform, bemd_
     for i in 0..SCROLL_STEPS {
         let up = turn > 0 && i / turn % 2 == 1
         let wheel = Event { kind: EV_WHEEL, y: if up { 1.0 } else { -1.0 } }
+        let rest = std.perf.now_ns()
+        while std.perf.now_ns() - rest < idle_ns && e.prepare() {}
         e.view.cost = bemd_render.StageCost {}
         let t0 = std.perf.now_ns()
         e.handle(wheel)
@@ -133,17 +138,35 @@ priv fn open_middle(text: [u8], window: Window) -> Editor needs { Platform, bemd
     e
 }
 
-/// Scroll sobre el documento de 1.46 MB. Primero en frío, que es lo que hay hoy. Después, en un
-/// tramo de una pantalla ya pintado: lo que costará cuando otra parte prepare las hojas a tiempo.
-/// Ese mismo tramo en un documento corto separa lo que cuesta dibujar de lo que cuesta el tamaño.
+/// Medianas y percentiles 99 de cada ronda de un modo de desplazarse.
+priv struct Tally { medians: bemd_bench.Series, tails: bemd_bench.Series }
+
+priv fn Tally.new() -> Tally { Tally { medians: bemd_bench.Series.new("mediana", 0), tails: bemd_bench.Series.new("p99", 0) } }
+
+/// Apunta una ronda y la devuelve escrita.
+priv fn Tally.push(mut t: Tally, r: Scroll) -> str {
+    let median = r.series[5].median()
+    let p99 = r.series[5].p99()
+    t.medians.push(median)
+    t.tails.push(p99)
+    "${bemd_bench.millis(median)} / ${bemd_bench.millis(p99)}"
+}
+
+priv fn Tally.show(t: Tally) -> str { "mediana ${bemd_bench.millis(t.medians.median())} ms, p99 ${bemd_bench.millis(t.tails.median())} ms" }
+
+/// Scroll sobre el documento de 1.46 MB, de tres formas:
+///
+/// - con ratos libres, como en la aplicación: las hojas se preparan entre fotogramas;
+/// - en frío, sin un solo rato libre: cada fotograma compone lo que descubre;
+/// - sobre un tramo ya pintado, que es lo que cuesta dibujar. El mismo tramo en un documento corto
+///   dice cuánto de eso depende del tamaño.
 priv fn bench_scroll(w: Window, mut out: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
     let text = bemd_bench.large_document(bemd_bench.LARGE_BYTES)
     let blocks: u64 = 0
-    let cold = bemd_bench.Series.new("frío", 0)
-    let cold_tail = bemd_bench.Series.new("frío p99", 0)
-    let warm = bemd_bench.Series.new("preparado", 0)
-    let warm_tail = bemd_bench.Series.new("preparado p99", 0)
-    let short = bemd_bench.Series.new("corto", 0)
+    let idle = Tally.new()
+    let cold = Tally.new()
+    let warm = Tally.new()
+    let short = Tally.new()
     let short_text = bemd_bench.large_document(SHORT_BYTES)
     let detail = ""
     let rounds = ""
@@ -151,34 +174,35 @@ priv fn bench_scroll(w: Window, mut out: str) needs { Platform, bemd_render.Shap
     let screen = std.num.max((w.height.to_f32() / (90.0 * w.scale)).to_u64(), 1)
     for i in 0..ROUNDS {
         let small = open_middle(short_text, w)
-        scroll_steps(mut small, screen)
-        let c = scroll_steps(mut small, screen)
-        short.push(c.series[5].median())
+        scroll_steps(mut small, screen, 0)
+        let c = scroll_steps(mut small, screen, 0)
+        short.push(c)
+        let live = open_middle(text, w)
+        let p = scroll_steps(mut live, 0, IDLE_NS)
         let e = open_middle(text, w)
         blocks = e.doc.blocks.len()
-        let a = scroll_steps(mut e, 0)
+        let a = scroll_steps(mut e, 0, 0)
         // La primera ida y vuelta pinta el tramo; la que se mide lo encuentra hecho.
-        scroll_steps(mut e, screen)
-        let b = scroll_steps(mut e, screen)
-        cold.push(a.series[5].median())
-        cold_tail.push(a.series[5].p99())
-        warm.push(b.series[5].median())
-        warm_tail.push(b.series[5].p99())
-        rounds.push("  ronda ${i + 1}: en frío ${bemd_bench.millis(a.series[5].median())} / ${bemd_bench.millis(a.series[5].p99())}  preparado ${bemd_bench.millis(b.series[5].median())} / ${bemd_bench.millis(b.series[5].p99())}\n")
+        scroll_steps(mut e, screen, 0)
+        let b = scroll_steps(mut e, screen, 0)
+        rounds.push("  ronda ${i + 1}: con ratos libres ${idle.push(p)}  en frío ${cold.push(a)}  ya pintado ${warm.push(b)}\n")
         if i + 1 == ROUNDS {
+            detail.push("\nCon ratos libres, siempre hacia abajo (última ronda de $ROUNDS). ${p.fresh.len()} pasos compusieron hojas nuevas\n${bemd_bench.table(p.series)}")
             a.series.push(a.ready.clone())
             a.series.push(a.fresh.clone())
             detail.push("\nEn frío, siempre hacia abajo (última ronda de $ROUNDS). ${a.fresh.len()} pasos compusieron hojas nuevas\n${bemd_bench.table(a.series)}")
             detail.push("\nCon las hojas ya pintadas (última ronda de $ROUNDS)\n${bemd_bench.table(b.series)}")
         }
     }
-    let p99 = cold_tail.median()
     out.push("\nScroll: $SCROLL_STEPS pasos sobre ${text.len()} bytes y $blocks bloques\n$detail")
     out.push("\nRondas de scroll (ms, mediana / p99):\n$rounds")
-    out.push("scroll en frío: mediana ${bemd_bench.millis(cold.median())} ms, p99 ${bemd_bench.millis(p99)} ms\n")
-    out.push("scroll preparado: mediana ${bemd_bench.millis(warm.median())} ms, p99 ${bemd_bench.millis(warm_tail.median())} ms\n")
-    out.push("scroll preparado en un documento de ${short_text.len()} bytes: mediana ${bemd_bench.millis(short.median())} ms\n")
-    out.push("objetivo de scroll (p99 en frío < 1.000 ms): ${if p99 < SCROLL_P99_NS { "cumplido" } else { "pendiente" }}\n")
+    out.push("scroll con ratos libres de ${IDLE_NS / 1_000_000} ms: ${idle.show()}\n")
+    out.push("scroll en frío: ${cold.show()}\n")
+    out.push("scroll ya pintado: ${warm.show()}\n")
+    out.push("scroll ya pintado en un documento de ${short_text.len()} bytes: ${short.show()}\n")
+    for (name, tally) in [("con ratos libres", idle), ("en frío", cold)] {
+        out.push("objetivo de scroll $name (p99 < 1.000 ms): ${if tally.tails.median() < SCROLL_P99_NS { "cumplido" } else { "pendiente" }}\n")
+    }
 }
 
 /// Trabajo fijo, sin memoria ni gráficos. Si tarda más de lo normal, la máquina va lenta y las
@@ -193,7 +217,7 @@ priv fn cpu_reference() -> u64 {
 }
 
 /// Mide la puerta de la fase 0 y el scroll. Devuelve el informe y si supera la puerta.
-/// El scroll se informa pero no decide: depende de que `View` prepare las hojas en los ratos libres.
+/// El scroll se informa pero no decide.
 ///
 /// Decide la mediana de `ROUNDS` rondas: una sola depende demasiado de lo que haga el equipo.
 pub fn bench(document: [u8]) -> (str, bool) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {

@@ -1,0 +1,31 @@
+namespace bemd_render
+
+test "las alturas apiladas dan lo mismo que sumarlas una a una" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for n in [0u64, 1, 2, 3, 7, 8, 9, 300] {
+        let plain: Vec<i64> = []
+        let h = Heights.new()
+        for _ in 0..n {
+            plain.push(r.below(90).to_i64())
+            h.push(plain[plain.len() - 1])
+        }
+        h.link()
+        for _ in 0..40 {
+            if n > 0 {
+                let i = r.below(n)
+                let now = r.below(90).to_i64()
+                h.grow(i, now - plain[i])
+                plain[i] = now
+            }
+            let y = r.below(n * 50 + 20).to_i64() - 10
+            let sum: i64 = 0
+            let want: u64 = 0
+            for i in 0..n {
+                assert h.before(i) == sum
+                if sum <= y { want = i }
+                sum += plain[i]
+            }
+            assert h.before(n) == sum && h.find(y) == want
+        }
+    }
+}

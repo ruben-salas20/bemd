@@ -299,6 +299,44 @@ test "Shift extiende la selección, las flechas la recogen y borrar la quita" {
         // Pegar nada es cortar.
         c.paste_text("")
         assert show_marked(c) == "uno |res" && c.copy_text().len() == 0
+
+        // Lo mismo por el teclado. Cortar y pegar se deshacen de una vez cada uno.
+        assert set_clipboard("previo")
+        let k = load_marked("uno ^**dos**\r\n| tres")
+        k.render()
+        tap(mut k, 'c', MOD_CTRL)
+        assert clipboard_text() == .Some("**dos**\r\n") && show_marked(k) == "uno ^**dos**\r\n| tres"
+        tap(mut k, 'x', MOD_CTRL)
+        assert clipboard_text() == .Some("**dos**\r\n") && show_marked(k) == "uno | tres"
+        tap(mut k, 'v', MOD_CTRL)
+        assert show_marked(k) == "uno **dos**\r\n| tres"
+        tap(mut k, 'z', MOD_CTRL)
+        tap(mut k, 'z', MOD_CTRL)
+        assert show_marked(k) == "uno ^**dos**\r\n| tres"
+        // Pegar sustituye la selección; sin selección, copiar y cortar no tocan el portapapeles.
+        assert set_clipboard("ñ")
+        tap(mut k, 'v', MOD_CTRL)
+        assert show_marked(k) == "uno ñ| tres"
+        tap(mut k, 'c', MOD_CTRL)
+        tap(mut k, 'x', MOD_CTRL)
+        assert clipboard_text() == .Some("ñ") && show_marked(k) == "uno ñ| tres"
+        // Un portapapeles vacío o que no es texto no borra la selección, y el aviso se va solo.
+        tap(mut k, 'a', MOD_CTRL)
+        assert set_clipboard("")
+        tap(mut k, 'v', MOD_CTRL)
+        assert show_marked(k) == "^uno ñ tres|" && !k.hinting
+        let bad: Vec<u8> = [0x61, 0xff]
+        assert set_clipboard(bad)
+        tap(mut k, 'v', MOD_CTRL)
+        assert show_marked(k) == "^uno ñ tres|" && k.hinting
+        tap(mut k, KEY_END, 0)
+        assert !k.hinting
+        // Si no se puede copiar, cortar no borra.
+        let nul = Editor.new(std.bytes.of_str("a\0b"), .None, window_size())
+        nul.render()
+        tap(mut nul, 'a', MOD_CTRL)
+        tap(mut nul, 'x', MOD_CTRL)
+        assert text_of(nul) == "a\0b" && nul.hinting
         Platform.close()
     }
 }

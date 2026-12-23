@@ -311,15 +311,15 @@ test "desplazarse por un documento mayor que el atlas no deja restos" {
         let text = ""
         for i in 0..120u64 { text.push("## Parte $i\n\nTexto número $i.\n\n$i. uno\n   - dos `$i`\n\n> cita $i\n\n```\n${std.text.repeat("let x = $i\n", i % 90)}```\n\n") }
         let d = bemd_core.Document.from_bytes(text)
-        // Dos veces el mismo recorrido, que baja más de dos atlas y vuelve sobre lo ya visto. La
-        // segunda pinta cada fotograma de cero.
+        // Dos veces el mismo recorrido, que baja más de dos atlas y vuelve sobre lo ya visto. En la
+        // primera se preparan hojas entre fotogramas; la segunda pinta cada fotograma de cero.
         let shots: Vec<Vec<u8>> = []
         for repaint in [false, true] {
             let v = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
             v.render(d, 0, "")
             for i in 0..60u64 {
                 v.scroll_by(if i % 6 == 5 { 0.0 - 1700.0 } else { 730.0 })
-                if repaint { v.forget_gpu() }
+                if repaint { v.forget_gpu() } else { for _ in 0..i % 9 { v.prepare(d) } }
                 v.render(d, 0, "")
                 if i % 2 == 0 { continue }
                 let shot = snapshot(dir.join("a.png")?)?

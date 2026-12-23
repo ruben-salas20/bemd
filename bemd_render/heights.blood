@@ -1,0 +1,64 @@
+/// Alturas apiladas en píxeles físicos: dónde empieza cada una y cuál hay a una altura dada.
+///
+/// Es un árbol de Fenwick (cada casilla guarda la suma de un tramo), así que preguntar, buscar y
+/// corregir una altura cuesta log N. Situar un documento no lo recorre entero.
+namespace bemd_render
+
+pub struct Heights {
+    /// La casilla `i` suma las `i & -i` alturas que acaban en ella, contando desde 1.
+    priv sums: Vec<i64>
+}
+
+pub fn Heights.new() -> Heights { Heights { sums: [] } }
+
+/// Vacía la pila. Detrás van un `push` por altura y un `link`.
+pub fn Heights.clear(mut h: Heights) { h.sums.clear() }
+
+pub fn Heights.push(mut h: Heights, height: i64) { h.sums.push(height) }
+
+pub fn Heights.link(mut h: Heights) {
+    let n = h.sums.len()
+    for i in 1..=n {
+        let up = i + lowest_bit(i)
+        if up <= n { h.sums[up - 1] += h.sums[i - 1] }
+    }
+}
+
+priv fn lowest_bit(i: u64) -> u64 { i & (~i + 1) }
+
+/// La altura `i` crece `delta`.
+pub fn Heights.grow(mut h: Heights, i: u64, delta: i64) {
+    let at = i + 1
+    while at <= h.sums.len() {
+        h.sums[at - 1] += delta
+        at += lowest_bit(at)
+    }
+}
+
+/// Suma de las `count` primeras: dónde empieza la siguiente.
+pub fn Heights.before(h: Heights, count: u64) -> i64 {
+    let at = std.num.min(count, h.sums.len())
+    let sum: i64 = 0
+    while at > 0 {
+        sum += h.sums[at - 1]
+        at -= lowest_bit(at)
+    }
+    sum
+}
+
+/// La última que empieza en `y` o antes; la primera si `y` es negativo.
+pub fn Heights.find(h: Heights, y: i64) -> u64 {
+    let n = h.sums.len()
+    let bit: u64 = 1
+    while bit * 2 <= n { bit *= 2 }
+    let at: u64 = 0
+    let left = y
+    while bit > 0 {
+        if at + bit <= n && h.sums[at + bit - 1] <= left {
+            at += bit
+            left -= h.sums[at - 1]
+        }
+        bit /= 2
+    }
+    std.num.min(at, n.saturating_sub(1))
+}

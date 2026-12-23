@@ -612,6 +612,65 @@ test "abrir, guardar y resolver conflictos de principio a fin" {
         push(mut s, EV_KEY, 'q', MOD_CTRL, "")
         assert !s.editor.quit
 
+        // Con el archivo borrado, cerrar perdería el texto aunque no haya cambios.
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert !s.editor.unsaved()
+        std.sys.Fs.remove(third)?
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.quit && s.tracker.state == .Missing
+        // Otra tecla anula el cierre a medias, y abrir otro o empezar uno nuevo también preguntan.
+        push(mut s, EV_KEY, KEY_HOME, 0, "")
+        let kept = content(s)
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        push(mut s, EV_DROP_FILE, 0, 0, file)
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.quit && content(s) == kept && s.editor.path == .Some(third.clone())
+        // Pedir otra cosa entre medias también lo anula.
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.quit
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert s.editor.quit
+        s.editor.quit = false
+        // Vuelve a estar: ya no hay nada que perder.
+        put(third, kept)?
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert s.editor.quit && s.tracker.state == .Synced
+        s.editor.quit = false
+
+        // Ctrl+N: directo si no hay cambios; si los hay, la misma pregunta que al abrir.
+        s.tracker.autosave_enabled = true
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        assert s.editor.path.is_none() && content(s) == "" && !s.editor.at_risk() && s.tracker.autosave_enabled
+        push(mut s, EV_DROP_FILE, 0, 0, third)
+        push(mut s, EV_TEXT, 0, 0, "N")
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        assert s.editor.path == .Some(third.clone())
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert s.editor.path == .Some(third.clone())
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert s.editor.path.is_none() && content(s) == "" && holds(third, "N$kept")?
+        push(mut s, EV_TEXT, 0, 0, "descartado")
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        assert content(s) == "descartado"
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert content(s) == "" && !s.editor.unsaved()
+
+        // La barra de scroll despierta al bucle una sola vez, para quitarse.
+        s.tracker.autosave_enabled = false
+        s.handle(Event { kind: EV_WHEEL, y: 0.0 - 1.0 })
+        let moved = std.perf.now_ns()
+        let left = s.timeout_ms(moved)
+        assert s.editor.view.scrolling && left > 0 && left <= 800
+        s.tick(moved)
+        assert s.editor.view.scrolling
+        s.tick(moved + 800_000_000)
+        assert !s.editor.view.scrolling && s.timeout_ms(moved) == -1
+
         // Sin archivo, Ctrl+S pide uno; aquí el diálogo responde «cancelado».
         let fresh = Session.new("", .None, .None)
         push(mut fresh, EV_TEXT, 0, 0, "hola")

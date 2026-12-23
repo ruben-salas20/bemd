@@ -13,6 +13,12 @@ pub struct Editor {
     priv incoming: std.bytes.Bytes
     priv crlf: bool
     priv quit_armed: bool
+    /// El aviso que se ve es del editor y se va con la próxima tecla.
+    pub hinting: bool
+    /// El archivo ya no está en el disco: cerrar perdería el texto aunque no haya cambios.
+    pub orphan: bool
+    /// Cuándo se quita la barra de scroll.
+    priv scrollbar_until: Option<u64>
     pub quit: bool
     priv drag: Option<Drag>
     /// Dónde cayó el último clic simple, a los dos lados de los marcadores ocultos.
@@ -39,6 +45,8 @@ priv struct Drag {
 /// Píxeles lógicos que puede temblar el puntero durante un clic sin que cuente como arrastre.
 const DRAG_SLACK: f32 = 3.0
 const ZOOM_STEP: f32 = 1.1
+/// Lo que sigue a la vista la barra de scroll al dejar de desplazarse.
+const SCROLLBAR_NS: u64 = 800_000_000
 
 /// Un cambio dentro de una edición mayor: quita `removed` bytes en `at` y pone `text`.
 priv struct Patch {
@@ -59,7 +67,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         history: bemd_core.History.new()
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
-        quit_armed: false, quit: false, drag: .None, clicked: (0, 0)
+        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, drag: .None, clicked: (0, 0)
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
     }
     // El cursor empieza en el texto, no antes del `# ` oculto.
@@ -70,9 +78,18 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
 
 pub fn Editor.unsaved(e: Editor) -> bool { !e.history.is_saved() }
 
+/// Descartar el documento perdería texto que no está en ningún otro sitio.
+pub fn Editor.at_risk(e: Editor) -> bool { e.orphan || e.unsaved() }
+
 priv fn Editor.refresh_title(mut e: Editor) {
     let unsaved = e.unsaved()
-    if e.path is .Some(p) { e.view.set_title(p, unsaved) } else { e.view.set_title("sin título", unsaved) }
+    if e.path is .Some(p) { e.view.set_title(p, unsaved) } else { e.view.set_title("", unsaved) }
+}
+
+/// Un aviso que dura hasta la próxima tecla.
+priv fn Editor.hint(mut e: Editor, text: str) {
+    e.view.set_notice(text)
+    e.hinting = true
 }
 
 /// Sustituye `[at, at + removed)` por `text`, lo anota y deja el cursor detrás.
@@ -86,8 +103,7 @@ priv fn Editor.edit(mut e: Editor, at: u64, removed: u64, text: [u8], after: bem
     let inserted: Vec<u8> = []
     inserted.push_bytes(text)
     e.history.record(bemd_core.Edit { at, removed: old.into_vec(), inserted, before, after, time_ns: std.perf.now_ns() })
-    let change = e.doc.splice(at, removed, text)
-    e.view.apply(change)
+    e.view.splice(mut e.doc, at, removed, text, after.head)
     e.refresh_title()
 }
 
@@ -154,10 +170,26 @@ priv fn Editor.newline(e: Editor) -> str { if e.crlf { "\r\n" } else { "\n" } }
 /// El Markdown seleccionado, para el portapapeles. Vacío si no hay selección.
 pub fn Editor.copy_text(e: Editor) -> Vec<u8> { e.bytes(e.selection.start(), e.selection.end()) }
 
+const NOT_TEXT: str = "Lo copiado no es texto UTF-8; no lo pego para no dañar el archivo."
+
+/// Copia la selección; sin selección, deja el portapapeles como estaba. Falso si no copió nada.
+priv fn Editor.copy_out(mut e: Editor) -> bool needs { Platform } {
+    if e.selection.is_empty() { return false }
+    if set_clipboard(e.copy_text()) { return true }
+    e.hint("No pude copiar: ${last_error()}")
+    false
+}
+
+priv fn Editor.paste_in(mut e: Editor) needs { Platform } {
+    let .Some(text) = clipboard_text() else { return e.hint(NOT_TEXT) }
+    // Pegar «nada» borraría la selección.
+    if text.len() > 0 { e.paste_text(text) }
+}
+
 /// Sustituye la selección por `bytes`. Si no son UTF-8 válido, avisa y no toca el documento.
 pub fn Editor.paste_text(mut e: Editor, bytes: [u8]) {
     if !std.bytes.is_valid_utf8(bytes) {
-        e.view.set_notice("Lo copiado no es texto UTF-8; no lo pego para no dañar el archivo.")
+        e.hint(NOT_TEXT)
         return
     }
     e.release()
@@ -197,6 +229,7 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
                 e.view.set_zoom(e.view.zoom * std.f32.pow(ZOOM_STEP, ev.y))
             } else {
                 e.view.scroll_by(0.0 - ev.y * 90.0 * e.view.scale)
+                e.show_scrollbar()
             }
         }
         EV_WINDOW => {
@@ -216,15 +249,44 @@ priv fn Editor.take_text(mut e: Editor, ev: Event) needs { Platform } {
     if n > 0 { let _ = Platform.event_text(mut e.incoming.slice_mut(0, n)) }
 }
 
+priv fn Editor.show_scrollbar(mut e: Editor) {
+    e.view.scrolling = true
+    e.scrollbar_until = .Some(std.perf.now_ns() + SCROLLBAR_NS)
+}
+
+/// Lo que falta para quitar la barra de scroll, en ns; `.None` si no se ve.
+pub fn Editor.scrollbar_wait(e: Editor, now_ns: u64) -> Option<u64> {
+    let .Some(until) = e.scrollbar_until else { return .None }
+    .Some(until.saturating_sub(now_ns))
+}
+
+/// Quita la barra de scroll si ya toca.
+pub fn Editor.tick(mut e: Editor, now_ns: u64) {
+    if e.scrollbar_wait(now_ns) != .Some(0) { return }
+    e.scrollbar_until = .None
+    e.view.scrolling = false
+}
+
+/// Olvida un «cerrar sin guardar» a medias y quita el aviso del editor.
+pub fn Editor.disarm(mut e: Editor) {
+    e.quit_armed = false
+    if !e.hinting { return }
+    e.hinting = false
+    e.view.set_notice("")
+}
+
 /// Cerrar con cambios pide confirmación: la primera vez avisa, la segunda descarta.
-/// La fase 2 lo cambia por un diálogo.
 priv fn Editor.ask_quit(mut e: Editor) {
-    if !e.unsaved() || e.quit_armed {
+    if !e.at_risk() || e.quit_armed {
         e.quit = true
-    } else {
-        e.quit_armed = true
-        e.view.set_notice("Hay cambios sin guardar. Ctrl+S guarda; Ctrl+Q otra vez los descarta.")
+        return
     }
+    e.quit_armed = true
+    e.hint(if e.orphan {
+        "El archivo ya no está en el disco. Ctrl+S lo vuelve a crear; Ctrl+Q otra vez cierra y pierde el texto."
+    } else {
+        "Hay cambios sin guardar. Ctrl+S guarda; Ctrl+Q otra vez los descarta."
+    })
 }
 
 priv fn Editor.save(mut e: Editor) needs { std.sys.Fs, std.os.Libc } {
@@ -243,17 +305,14 @@ priv fn Editor.save(mut e: Editor) needs { std.sys.Fs, std.os.Libc } {
     e.refresh_title()
 }
 
-priv fn Editor.key(mut e: Editor, ev: Event) needs { bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     let ctrl = (ev.mods & MOD_CTRL) != 0
     let shift = (ev.mods & MOD_SHIFT) != 0
     let s = e.selection
     let head = s.head
     e.release()
     if ctrl && ev.key == 'q' { return e.ask_quit() }
-    if e.quit_armed {
-        e.quit_armed = false
-        e.view.set_notice("")
-    }
+    e.disarm()
     match ev.key {
         's' if ctrl => { e.save() }
         'z' if ctrl => {
@@ -265,6 +324,9 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { bemd_render.Shaper, std.sys
             // Seleccionar todo no es ir al final: la vista se queda donde está.
             e.view.scroll_by(0.0)
         }
+        'c' if ctrl => { let _ = e.copy_out() }
+        'x' if ctrl => { if e.copy_out() { e.paste_text("") } }
+        'v' if ctrl => { e.paste_in() }
         'b' if ctrl => { e.toggle("**", bemd_core.STRONG) }
         'i' if ctrl => { e.toggle("*", bemd_core.EMPHASIS) }
         'k' if ctrl => { e.link() }
@@ -291,6 +353,7 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { bemd_render.Shaper, std.sys
         KEY_PAGE_UP | KEY_PAGE_DOWN => {
             let at = e.view.page(e.doc, head, ev.key == KEY_PAGE_DOWN)
             e.go(at, shift, true)
+            e.show_scrollbar()
         }
         KEY_HOME => { e.go(if ctrl { 0 } else { e.view.line_edge(e.doc, head, false) }, shift, false) }
         KEY_END => { e.go(if ctrl { e.doc.buffer.len() } else { e.view.line_edge(e.doc, head, true) }, shift, false) }
@@ -418,7 +481,7 @@ priv fn Editor.target(mut e: Editor) -> Option<bemd_core.Selection> {
     let text = e.bytes(a, b)
     let crosses = b > std.num.max(a, pos.start + block.body) || block.kind is .List && text.contains('\n')
     if crosses {
-        e.view.set_notice("El formato no puede cruzar varios párrafos. Selecciona dentro de uno solo.")
+        e.hint("El formato no puede cruzar varios párrafos. Selecciona dentro de uno solo.")
         return .None
     }
     let body = e.bytes(pos.start, pos.start + block.body)
@@ -669,3 +732,6 @@ pub fn Editor.render(mut e: Editor) needs { Platform, bemd_render.Shaper, bemd_r
     e.view.set_selection(e.selection.anchor, e.selection.head)
     e.view.render(e.doc, e.selection.head, e.preedit)
 }
+
+/// Prepara una hoja cercana. Falso si ya no queda ninguna.
+pub fn Editor.prepare(mut e: Editor) -> bool needs { bemd_render.Shaper, bemd_render.Painter } { e.view.prepare(e.doc) }

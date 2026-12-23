@@ -38,12 +38,10 @@ pub struct Leaf {
     /// Rectángulos de la selección y el tramo de la hoja que cubren, `(0, 0)` si ninguno.
     priv marks: Vec<Rect>
     priv marked: (u64, u64)
-    /// Posición en pantalla del último fotograma.
-    priv y: f32
 }
 
 priv fn Leaf.new() -> Leaf {
-    Leaf { part: Part { len: 0, body: 0 }, height: 0, dirty: true, width: 0, line: 0, strips: [], fills: [], picture: 0, marks: [], marked: (0, 0), y: 0.0 }
+    Leaf { part: Part { len: 0, body: 0 }, height: 0, dirty: true, width: 0, line: 0, strips: [], fills: [], picture: 0, marks: [], marked: (0, 0) }
 }
 
 priv fn Leaf.fit(mut leaf: Leaf, extent: Extent, fills: Vec<Rect>) {
@@ -73,9 +71,13 @@ pub struct Group {
     priv leaves: Vec<Leaf>
     /// El texto cambió: hay que volver a repartirlo en hojas.
     priv stale: bool
+    /// Lo que ocupa con sus márgenes, tal como está sumado en `View.blocks`.
+    priv height: i64
+    /// Las alturas de sus hojas, cada una con el hueco que la sigue. Vacío si solo hay una.
+    priv rows: Heights
 }
 
-priv fn Group.new() -> Group { Group { kind: .Blank, leaves: [Leaf.new()], stale: true } }
+priv fn Group.new() -> Group { Group { kind: .Blank, leaves: [Leaf.new()], stale: true, height: 0, rows: Heights.new() } }
 
 /// Hoja que contiene `offset`, contado desde el principio del bloque.
 priv fn Group.leaf_at(g: Group, offset: u64) -> u64 {
@@ -111,8 +113,14 @@ pub struct View {
     pub zen: bool
     pub cost: StageCost
     priv scroll: f32
-    /// Desplazamiento del último fotograma, el que tienen las `y` de las hojas.
+    /// Desplazamiento del último fotograma: con él se sabe dónde está en pantalla cada hoja.
     priv placed: f32
+    /// Alto del documento, con el sitio que se deja bajo las barras.
+    priv content: f32
+    /// Último sentido del desplazamiento.
+    priv downward: bool
+    /// Se dibuja la barra de scroll.
+    pub scrolling: bool
     /// Altura en pantalla a la que dejar el cursor en el próximo fotograma.
     priv pin: Option<f32>
     priv follow: bool
@@ -128,15 +136,28 @@ pub struct View {
     priv groups: Vec<Group>
     /// Algún grupo está pendiente de repartir.
     priv stale: bool
+    /// Alturas de los grupos. Si cambió cuántos hay, `restack` pide rehacerla.
+    priv blocks: Heights
+    priv restack: bool
     priv atlas: Atlas
     priv active: Option<Active>
     priv goal_x: Option<f32>
     priv gutter: Label
-    priv title: Label
-    priv drop: Label
-    priv notice: Label
+    priv chrome: Chrome
+    /// Lo pintado de los textos de las barras, uno por `ChromeSlot` salvo las cifras.
+    priv bars: Vec<Label>
+    /// Las cifras de la barra inferior cambian con cada tecla: se montan con piezas ya pintadas.
+    priv figures: Digits
+    priv words: Vec<Label>
+    priv pieces: Vec<Draw>
+    priv stats: DocStats
+    /// `stats` no vale: hay que contar el documento entero.
+    priv recount: bool
     priv digits: Digits
-    priv unsaved: bool
+    priv plan: PrefetchPlan
+    /// Hojas cercanas a la ventana, y de qué grupo y hoja es cada una.
+    priv near: Vec<LeafSpan>
+    priv near_ids: Vec<(u64, u64)>
     // Memoria reutilizada: una tecla no debe pedir más.
     priv text: std.bytes.Bytes
     priv scanner: bemd_core.InlineScanner
@@ -189,18 +210,20 @@ const ZOOM_MAX: f32 = 3.0
 const MARK_LINES: u64 = 32
 
 pub fn View.new(width: f32, height: f32, scale: f32) -> View {
-    let ui = Para { font: SANS, size: 12.0, line: 18.0, color: CENIZA }
+    let chrome = Chrome.new()
+    let bars: Vec<Label> = []
+    for l in chrome.labels { if !is_figures(l.slot) { bars.push(Label.new(l.para)) } }
+    let figures = Digits { para: chrome.label(.Stats).para, strip: .None, edges: [] }
     View {
         width, height, scale, ui_scale: scale, zoom: 1.0, zen: false
-        cost: StageCost {}, scroll: 0.0, placed: 0.0, pin: .None, follow: true, groups: [], stale: true
+        cost: StageCost {}, scroll: 0.0, placed: 0.0, content: 0.0, downward: true, scrolling: false
+        pin: .None, follow: true, groups: [], stale: true, blocks: Heights.new(), restack: true
         selection: bemd_core.Selection.at(0), lit_from: 0, lit_to: 0, held: false, focus: .None, edited: false
         atlas: Atlas.new(strip_width(scale)), active: .None, goal_x: .None
         gutter: Label.new(Para { font: MONO, size: 15.0, line: 40.0, color: MARCADOR })
-        title: Label.new(ui)
-        drop: Label { text: "\u{f043}", dirty: true, ..Label.new(Para { font: MONO, size: 12.0, line: 18.0, color: ARTERIAL }) }
-        notice: Label.new(Para { color: AVISO, ..ui })
+        chrome, bars, figures, words: [], pieces: [], stats: DocStats.new(), recount: true
         digits: Digits { para: Para { color: CARMESI, ..block_style(.List).para }, strip: .None, edges: [] }
-        unsaved: false
+        plan: PrefetchPlan.new(), near: [], near_ids: []
         text: std.bytes.Bytes.new(), scanner: bemd_core.InlineScanner.new(), spans: [], runs: [], sums: LineSums.new(), rects: [], draws: []
         block_text: std.bytes.Bytes.new(), parts: [], levels: [], active_map: TextMap {}, leaf_map: TextMap {}
         fragments: Fragments.new(), active_fragments: Fragments.new(), line_cuts: [], hide: [], piece: []
@@ -228,6 +251,9 @@ priv fn View.reflow(mut v: View) {
         for leaf in mut g.leaves { leaf.dirty = true }
     }
     v.active = .None
+    // Las alturas estimadas y los márgenes dependen de la escala.
+    for i in 0..v.groups.len() { v.measure(i) }
+    v.restack = true
 }
 
 /// Tamaño del texto; 1 es el normal. Mantiene en su sitio la línea del cursor, o el centro de la
@@ -278,16 +304,30 @@ priv fn Label.set(mut l: Label, text: [u8]) {
     l.dirty = true
 }
 
-pub fn View.set_title(mut v: View, title: str, unsaved: bool) {
-    v.title.set(title)
-    v.unsaved = unsaved
+/// Ruta del documento, o cadena vacía si no tiene.
+pub fn View.set_title(mut v: View, title: str, unsaved: bool) { v.chrome.set_file(title, unsaved) }
+
+/// Aviso en la barra superior, en el sitio de la ruta; vacío para quitarlo.
+pub fn View.set_notice(mut v: View, notice: str) { v.chrome.set_notice(notice, false) }
+
+/// Como `set_notice`, con el color de los errores.
+pub fn View.set_error(mut v: View, notice: str) { v.chrome.set_notice(notice, true) }
+
+/// Edita el documento y se pone al día, cifras de las barras incluidas. `caret` es el cursor nuevo.
+pub fn View.splice(mut v: View, mut d: bemd_core.Document, at: u64, removed: u64, text: [u8], caret: u64) {
+    let counted = !v.recount
+    if counted { v.stats.before_edit(d.buffer, at, removed) }
+    v.apply(d.splice(at, removed, text))
+    if counted {
+        v.stats.after_edit(d.buffer, at, text.len(), caret)
+        v.recount = false
+    }
 }
 
-/// Aviso en la barra inferior; vacío para quitarlo.
-pub fn View.set_notice(mut v: View, notice: str) { v.notice.set(notice) }
-
 /// Pone las hojas al día con un cambio de `bemd_core`. Las que no cambian conservan su franja.
+/// No sabe qué bytes cambiaron, así que obliga a contar otra vez las palabras: ver `splice`.
 pub fn View.apply(mut v: View, change: bemd_core.Change) {
+    v.recount = true
     v.follow = true
     v.goal_x = .None
     v.stale = true
@@ -297,6 +337,7 @@ pub fn View.apply(mut v: View, change: bemd_core.Change) {
         return
     }
     v.release_focus()
+    v.restack = true
     let tail: Vec<Group> = []
     while v.groups.len() > change.first + change.removed {
         if v.groups.try_pop() is .Some(g) { tail.push(g) }
@@ -336,8 +377,11 @@ priv fn View.redo_fences(mut v: View, group: u64) {
 
 /// Reparte en hojas los bloques que cambiaron desde la última vez.
 priv fn sync_leaves(mut v: View, d: bemd_core.Document) {
-    if !v.stale && v.groups.len() == d.blocks.len() { return }
-    while v.groups.len() < d.blocks.len() { v.groups.push(Group.new()) }
+    if !v.stale && !v.restack && v.groups.len() == d.blocks.len() { return }
+    while v.groups.len() < d.blocks.len() {
+        v.groups.push(Group.new())
+        v.restack = true
+    }
     let start: u64 = 0
     for i in 0..d.blocks.len() {
         let b = d.blocks.get(i)
@@ -345,6 +389,59 @@ priv fn sync_leaves(mut v: View, d: bemd_core.Document) {
         start += b.len
     }
     v.stale = false
+    if !v.restack { return }
+    v.blocks.clear()
+    for g in v.groups { v.blocks.push(g.height) }
+    v.blocks.link()
+    v.restack = false
+}
+
+/// Suma las alturas de las hojas de un grupo.
+priv fn View.measure(mut v: View, index: u64) {
+    let style = block_style(v.groups[index].kind)
+    let gap = v.pixels(style.gap)
+    let height = v.pixels(style.before) + v.pixels(style.after) - gap
+    let several = v.groups[index].leaves.len() > 1
+    v.groups[index].rows.clear()
+    for n in 0..v.groups[index].leaves.len() {
+        let row = leaf_height(v, v.groups[index].leaves[n], style) + gap
+        height += row
+        if several { v.groups[index].rows.push(row) }
+    }
+    v.groups[index].rows.link()
+    if !v.restack { v.blocks.grow(index, height - v.groups[index].height) }
+    v.groups[index].height = height
+}
+
+/// Una hoja mide `delta` más que antes.
+priv fn View.grow(mut v: View, index: u64, leaf: u64, delta: i64) {
+    if delta == 0 { return }
+    v.groups[index].rows.grow(leaf, delta)
+    v.groups[index].height += delta
+    v.blocks.grow(index, delta)
+}
+
+priv fn View.pixels(v: View, logical: f32) -> i64 { std.f32.round(logical * v.scale).to_i64() }
+
+/// Dónde empieza la primera hoja de un grupo, contando desde el principio del documento.
+priv fn View.group_top(v: View, index: u64) -> f32 {
+    // El primer bloque no lleva margen encima.
+    let margins = v.pixels(block_style(v.groups[index].kind).before) - v.pixels(block_style(v.groups[0].kind).before)
+    TOP * v.scale + (v.blocks.before(index) + margins).to_f32()
+}
+
+/// Posición en pantalla de una hoja con el desplazamiento del último fotograma.
+priv fn leaf_y(v: View, group: u64, leaf: u64) -> f32 { v.group_top(group) + v.groups[group].rows.before(leaf).to_f32() - v.placed }
+
+/// La última hoja que empieza en `y` o más arriba, en pantalla; la primera si no hay ninguna.
+priv fn leaf_above(v: View, y: f32) -> (u64, u64) {
+    let down = y + v.placed
+    let first = v.pixels(block_style(v.groups[0].kind).before)
+    let group = v.blocks.find(std.f32.floor(down - TOP * v.scale).to_i64() + first)
+    let inside = down - v.group_top(group)
+    // En el margen de encima de un bloque aún manda el anterior.
+    if inside < 0.0 && group > 0 { return (group - 1, v.groups[group - 1].leaves.len() - 1) }
+    (group, v.groups[group].rows.find(std.f32.floor(inside).to_i64()))
 }
 
 priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.Block, start: u64) {
@@ -382,6 +479,7 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
     }
     v.groups[index].kind = b.kind
     v.groups[index].stale = false
+    v.measure(index)
 }
 
 /// Cambia `removed` hojas del bloque a partir de `at` por `added` hojas nuevas.
@@ -410,6 +508,7 @@ priv fn View.replace_leaves(mut v: View, index: u64, at: u64, removed: u64, adde
 pub fn View.scroll_by(mut v: View, dy: f32) {
     v.scroll += dy
     v.follow = false
+    if dy != 0.0 { v.downward = dy > 0.0 }
 }
 
 /// Se movió el cursor sin editar.
@@ -423,7 +522,7 @@ pub fn View.caret_rect(v: View) -> Rect {
     let .Some(a) = v.active else { return Rect {} }
     if a.group >= v.groups.len() || a.leaf >= v.groups[a.group].leaves.len() { return Rect {} }
     let x = v.left() + v.indent(a.group, a.leaf)
-    Rect { x: x + a.caret.x, y: v.groups[a.group].leaves[a.leaf].y + a.caret.y, w: a.caret.w, h: a.caret.h }
+    Rect { x: x + a.caret.x, y: leaf_y(v, a.group, a.leaf) + a.caret.y, w: a.caret.w, h: a.caret.h }
 }
 
 /// Sangría de una hoja en píxeles físicos. Un anidado muy hondo no pasa de media columna.
@@ -447,6 +546,12 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     sync_leaves(mut v, d)
     v.cost.style_ns += std.perf.now_ns() - begin
     let selected = if v.selection.head == caret { v.selection } else { bemd_core.Selection.at(caret) }
+    if v.recount {
+        v.stats.scan(d.buffer, caret)
+        v.recount = false
+    } else if v.stats.caret != caret {
+        v.stats.move_to(d.buffer, caret)
+    }
     v.lit_from = selected.start()
     v.lit_to = selected.end()
     let pos = d.blocks.find(caret)
@@ -458,12 +563,12 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     v.compose_active(d, pos.index, leaf, start, caret - start, preedit)
 
     let t0 = std.perf.now_ns()
-    v.place(line)
+    place(mut v, line)
     let spent = v.cost
     if !v.emit(d) {
         // Solo si los huecos están demasiado repartidos: se vacía y se pinta lo visible, que cabe.
         v.atlas.reset()
-        v.place(.None)
+        place(mut v, .None)
         v.emit(d)
     }
     Painter.draw(v.draws, VACIO)
@@ -525,7 +630,7 @@ priv fn View.line_on_screen(mut v: View, d: bemd_core.Document, group: u64, leaf
         compose(mut v, SLOT_LEAF, d, group, leaf, start, 0, "")
         Shaper.caret(SLOT_LEAF, v.leaf_map.to_visible(offset).to_u32())
     }
-    let y = v.groups[group].leaves[leaf].y + inside.y - (v.scroll - v.placed)
+    let y = leaf_y(v, group, leaf) + inside.y - (v.scroll - v.placed)
     if y < 0.0 || y + inside.h > v.height { .None } else { .Some(y) }
 }
 
@@ -543,7 +648,7 @@ priv fn View.compose_active(mut v: View, d: bemd_core.Document, group: u64, leaf
         compose(mut v, SLOT_ACTIVE, d, group, leaf, start, offset, preedit)
         v.active = .Some(Active { group, leaf, caret: Rect {} })
         if keep { v.repaint_lines(group, leaf) }
-        v.paint_leaf(SLOT_ACTIVE, group, leaf)
+        v.paint_leaf(SLOT_ACTIVE, group, leaf, leaf_y(v, group, leaf), 0.0)
     }
     let .Some(a) = v.active else { return }
     let r = Shaper.caret(SLOT_ACTIVE, v.active_map.to_visible(offset).to_u32())
@@ -672,7 +777,9 @@ priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index
         release_strips(mut v.atlas, v.groups[group].leaves[index])
         v.groups[group].leaves[index].strips.clear()
     }
+    let before = leaf_height(v, v.groups[group].leaves[index], style)
     v.groups[group].leaves[index].fit(extent, v.rects)
+    v.grow(group, index, leaf_height(v, v.groups[group].leaves[index], style) - before)
     v.groups[group].leaves[index].picture = picture
 }
 
@@ -684,15 +791,16 @@ priv fn View.is_wide(v: View, group: u64, index: u64) -> bool {
     true
 }
 
-/// Pinta las franjas visibles que falten, desde `slot`. Falso si no caben en el atlas.
-priv fn View.paint_leaf(mut v: View, slot: u32, group: u64, index: u64) -> bool needs { Painter } {
+/// Pinta desde `slot` las franjas que falten a menos de `reach` píxeles de la ventana. `y` es la
+/// posición en pantalla de la hoja. Falso si no caben en el atlas.
+priv fn View.paint_leaf(mut v: View, slot: u32, group: u64, index: u64, y: f32, reach: f32) -> bool needs { Painter } {
     let pad = std.f32.round(PAD * v.scale)
     let height = v.groups[group].leaves[index].height
     let step = strip_step(v.groups[group].leaves[index])
     // La hoja activa ocupa la columna entera, para que su franja sirva aunque crezca la línea.
     let w = if slot == SLOT_ACTIVE { v.atlas.width } else { v.groups[group].leaves[index].width + pad.to_u32() * 2 }
     for i in 0..v.groups[group].leaves[index].strips.len() {
-        if !v.wants_strip(group, index, i) { continue }
+        if !v.wants_strip(group, index, i, y, reach) { continue }
         let y0 = i.to_u32() * step
         let h = std.num.min(height - y0, step)
         let .Some(s) = v.atlas.alloc(w, h) else { return false }
@@ -731,108 +839,146 @@ priv fn View.repaint_lines(mut v: View, group: u64, index: u64) needs { Painter 
     }
 }
 
-/// La franja `n` se ve y falta por pintar. Si ya está pintada, la marca como vista.
-priv fn View.wants_strip(mut v: View, group: u64, index: u64, n: u64) -> bool {
+/// La franja `n` está a menos de `reach` píxeles de la ventana y falta por pintar. Si ya está
+/// pintada, la marca como vista.
+priv fn View.wants_strip(mut v: View, group: u64, index: u64, n: u64, y: f32, reach: f32) -> bool {
     let step = strip_step(v.groups[group].leaves[index]).to_f32()
-    let top = v.groups[group].leaves[index].y + n.to_f32() * step
-    if top >= v.height || top + step <= 0.0 { return false }
+    let top = y + n.to_f32() * step
+    if top >= v.height + reach || top + step <= 0.0 - reach { return false }
     if v.groups[group].leaves[index].strips[n] is .Some(s) { !v.atlas.touch(s) } else { true }
 }
 
 /// Altura compuesta de una hoja, o una estimación a partir de su texto.
-priv fn View.leaf_height(v: View, leaf: Leaf, style: BlockStyle) -> f32 {
-    if leaf.height > 0 { return leaf.height.to_f32() }
+priv fn leaf_height(v: View, leaf: Leaf, style: BlockStyle) -> i64 {
+    if leaf.height > 0 { return leaf.height.to_i64() }
     let lines = std.num.max(leaf.part.lines.to_u64(), leaf.part.body / 80 + 1)
-    std.f32.round(style.para.line * v.scale) * lines.to_f32()
+    v.pixels(style.para.line) * lines.to_i64()
 }
 
-/// Sitúa las hojas y ajusta el desplazamiento: primero para dejar la línea del cursor a la altura
-/// `line`, y después para que se vea.
-priv fn View.place(mut v: View, line: Option<f32>) {
-    let y = TOP * v.scale
-    for i in 0..v.groups.len() {
-        let style = block_style(v.groups[i].kind)
-        if i > 0 { y += std.f32.round(style.before * v.scale) }
-        let gap = std.f32.round(style.gap * v.scale)
-        let last = v.groups[i].leaves.len() - 1
-        for n in 0..=last {
-            v.groups[i].leaves[n].y = y
-            y += v.leaf_height(v.groups[i].leaves[n], style)
-            if n < last { y += gap }
-        }
-        y += std.f32.round(style.after * v.scale)
-    }
+/// Las barras no siguen al zoom del texto.
+priv fn View.frame(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, v.ui_scale, ChromeParts { zen: v.zen }) }
+
+/// Ajusta el desplazamiento: primero para dejar la línea del cursor a la altura `line`, y después
+/// para que se vea.
+priv fn place(mut v: View, line: Option<f32>) {
+    let frame = v.frame()
     if v.active is .Some(a) {
         let margin = 60.0 * v.scale
-        let top = v.groups[a.group].leaves[a.leaf].y + a.caret.y
+        let top = leaf_y(v, a.group, a.leaf) + v.placed + a.caret.y
         let bottom = top + a.caret.h
         if line is .Some(here) { v.scroll = top - here }
         if v.follow && v.zen && !v.held {
-            v.scroll = (top + bottom - v.height) / 2.0
+            v.scroll = frame.zen_scroll(top, a.caret.h)
         } else if v.follow {
             if top - v.scroll < TOP * v.scale { v.scroll = top - TOP * v.scale }
             if bottom - v.scroll > v.height - margin { v.scroll = bottom - v.height + margin }
         }
     }
-    let limit = std.num.max(y + BOTTOM * v.scale - v.height, 0.0)
-    v.scroll = std.f32.round(std.num.clamp(v.scroll, 0.0, limit))
-    for g in mut v.groups {
-        for leaf in mut g.leaves { leaf.y -= v.scroll }
-    }
+    v.content = v.group_top(0) + (v.blocks.before(v.groups.len()) - v.pixels(block_style(v.groups[0].kind).before)).to_f32() + BOTTOM * v.scale
+    let (first, last) = frame.scroll_range(v.content)
+    v.scroll = std.f32.round(std.num.clamp(v.scroll, first, last))
     v.placed = v.scroll
+}
+
+/// Una hoja que empieza por encima de la ventana crece hacia arriba: lo que se ve no se mueve.
+/// Devuelve dónde queda.
+priv fn View.settle(mut v: View, y: f32, grown: f32) -> f32 {
+    if y >= 0.0 { return y }
+    v.scroll += grown
+    v.placed += grown
+    y - grown
 }
 
 /// Rellena `draws`. Falso si faltó sitio en el atlas.
 priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
     v.draws.clear()
-    let start: u64 = 0
-    // Lo que se han movido las hojas de debajo al saber la altura real de las de arriba.
-    let shift: f32 = 0.0
+    // Los adornos de un bloque sobresalen un poco de sus hojas.
+    let near = 60.0 * v.scale
     let far = v.height + 200.0 * v.scale
-    for i in 0..v.groups.len() {
-        if v.groups[i].leaves[0].y + shift > far { break }
+    let (i, skip) = leaf_above(v, 0.0 - near)
+    let start = d.blocks.start_of(i)
+    while i < v.groups.len() {
+        let y = leaf_y(v, i, skip)
+        if y > far { break }
         let style = block_style(v.groups[i].kind)
+        let gap = v.pixels(style.gap).to_f32()
         // La caja va debajo del texto, pero su altura se sabe después de componerlo.
         let panel = v.draws.len()
         if style.decor == .Panel {
             for _ in 0..2 { v.draws.push(Draw { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) }
         }
         let bottom = far
-        for n in 0..v.groups[i].leaves.len() {
-            v.groups[i].leaves[n].y += shift
-            let y = v.groups[i].leaves[n].y
+        for n in skip..v.groups[i].leaves.len() {
             if y > far {
                 bottom = far
                 break
             }
-            let est = v.leaf_height(v.groups[i].leaves[n], style)
-            if y + est + 60.0 * v.scale > 0.0 {
+            let est = leaf_height(v, v.groups[i].leaves[n], style).to_f32()
+            if y + est + near > 0.0 {
                 let active = v.active is .Some(a) && a.group == i && a.leaf == n
                 let stale = v.groups[i].leaves[n].dirty
                 for k in 0..v.groups[i].leaves[n].strips.len() {
-                    if v.wants_strip(i, n, k) { stale = true }
+                    if v.wants_strip(i, n, k, y, 0.0) { stale = true }
                 }
                 let from = start + v.groups[i].leaves[n].part.from
                 if stale && !active { compose(mut v, SLOT_LEAF, d, i, n, from, 0, "") }
-                let grown = v.leaf_height(v.groups[i].leaves[n], style) - est
-                if y < 0.0 {
-                    // Empieza por encima de la ventana: crece hacia arriba y lo que se ve no se mueve.
-                    v.groups[i].leaves[n].y -= grown
-                    v.scroll += grown
-                    v.placed += grown
-                } else {
-                    shift += grown
-                }
-                if !v.paint_leaf(if active { SLOT_ACTIVE } else { SLOT_LEAF }, i, n) { return false }
+                y = v.settle(y, leaf_height(v, v.groups[i].leaves[n], style).to_f32() - est)
+                if !v.paint_leaf(if active { SLOT_ACTIVE } else { SLOT_LEAF }, i, n, y, 0.0) { return false }
                 v.mark_leaf(d, i, n, from, active, stale)
-                if !v.emit_leaf(i, n, active) { return false }
+                if !v.emit_leaf(i, n, y, active) { return false }
             }
-            bottom = v.groups[i].leaves[n].y + v.leaf_height(v.groups[i].leaves[n], style)
+            bottom = y + leaf_height(v, v.groups[i].leaves[n], style).to_f32()
+            y = bottom + gap
         }
         v.emit_decor(i, style.decor, bottom, panel)
         start += d.blocks.get(i).len
+        i += 1
+        skip = 0
     }
     v.emit_bars()
+}
+
+/// Compone y pinta una hoja cercana que aún no se ve, para que desplazarse la encuentre hecha.
+/// Falso si no queda ninguna: entonces se puede dormir. Se llama entre un fotograma y el
+/// siguiente, una vez por cada rato sin eventos.
+pub fn View.prepare(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
+    if v.stale || v.restack || v.scroll != v.placed || v.active.is_none() { return false }
+    let reach = v.height
+    v.near.clear()
+    v.near_ids.clear()
+    let (group, leaf) = leaf_above(v, 0.0 - reach)
+    while group < v.groups.len() {
+        let y = leaf_y(v, group, leaf)
+        if y >= v.height + reach { break }
+        let style = block_style(v.groups[group].kind)
+        let gap = v.pixels(style.gap).to_f32()
+        while leaf < v.groups[group].leaves.len() && y < v.height + reach {
+            let height = leaf_height(v, v.groups[group].leaves[leaf], style).to_f32()
+            let ready = !v.groups[group].leaves[leaf].dirty
+            // De paso las marca como vistas, y así preparar una no desaloja a otra.
+            for k in 0..v.groups[group].leaves[leaf].strips.len() {
+                if v.wants_strip(group, leaf, k, y, reach) { ready = false }
+            }
+            v.near.push(LeafSpan { top: y + v.placed, height, ready })
+            v.near_ids.push((group, leaf))
+            y += height + gap
+            leaf += 1
+        }
+        group += 1
+        leaf = 0
+    }
+    v.plan.update(v.near, v.placed, v.height, v.downward)
+    if v.plan.queue.len() == 0 { return false }
+
+    let (i, n) = v.near_ids[v.plan.queue[0]]
+    let style = block_style(v.groups[i].kind)
+    let y = leaf_y(v, i, n)
+    // La del cursor sigue compuesta en su ranura.
+    if v.active is .Some(a) && a.group == i && a.leaf == n { return v.paint_leaf(SLOT_ACTIVE, i, n, y, reach) }
+    let est = leaf_height(v, v.groups[i].leaves[n], style)
+    compose(mut v, SLOT_LEAF, d, i, n, d.blocks.start_of(i) + v.groups[i].leaves[n].part.from, 0, "")
+    y = v.settle(y, (leaf_height(v, v.groups[i].leaves[n], style) - est).to_f32())
+    v.paint_leaf(SLOT_LEAF, i, n, y, reach)
 }
 
 priv fn View.rect(v: View, x: f32, y: f32, w: f32, h: f32, color: u32) -> Draw {
@@ -893,7 +1039,7 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
     let left = v.left()
     let col = column(v.width, k)
     // Recortado a la pantalla: un bloque de miles de líneas no necesita un rectángulo igual.
-    let top = std.num.max(v.groups[i].leaves[0].y, -100.0 * k)
+    let top = std.num.max(leaf_y(v, i, 0), -100.0 * k)
     let h = bottom - top
     if h <= 0.0 && bottom < 0.0 { return }
     match decor {
@@ -912,9 +1058,8 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
 }
 
 /// Falso si faltó sitio para las cifras de una lista numerada.
-priv fn View.emit_leaf(mut v: View, i: u64, index: u64, active: bool) -> bool needs { Shaper, Painter } {
+priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32, active: bool) -> bool needs { Shaper, Painter } {
     let k = v.scale
-    let y = v.groups[i].leaves[index].y
     let x = v.left() + v.indent(i, index)
     match v.groups[i].leaves[index].part.mark {
         .None => {}
@@ -955,20 +1100,35 @@ priv struct Digits {
 /// Separados para que el recorte de uno no toque al siguiente. El punto es el signo 10.
 const GLYPHS: str = "0 1 2 3 4 5 6 7 8 9 ."
 
+/// La franja de las cifras, pintada si hace falta. `.None` si no cabe en el atlas.
+priv fn paint_digits(mut g: Digits, mut atlas: Atlas, mut cost: StageCost, scale: f32) -> Option<Strip> needs { Shaper, Painter } {
+    if g.strip is .Some(old) && atlas.touch(old) { return g.strip }
+    let t0 = std.perf.now_ns()
+    let pad = std.f32.round(PAD * scale)
+    let e = Shaper.shape(SLOT_LABEL, GLYPHS, [], g.para.scaled(scale, 0.0))
+    g.edges.clear()
+    for i in 0..GLYPHS.len() + 1 { g.edges.push(Shaper.caret(SLOT_LABEL, i.to_u32()).x) }
+    cost.shape_ns += std.perf.now_ns() - t0
+    g.strip = atlas.alloc(e.width + pad.to_u32() * 2, e.height)
+    let .Some(s) = g.strip else { return .None }
+    paint_strip(s, pad, mut cost)
+    g.strip
+}
+
+/// Pinta en `s` lo compuesto en `SLOT_LABEL`.
+priv fn paint_strip(s: Strip, pad: f32, mut cost: StageCost) needs { Painter } {
+    let t0 = std.perf.now_ns()
+    Painter.paint(SLOT_LABEL, pad, 0, s.w, s.h)
+    let t1 = std.perf.now_ns()
+    Painter.upload(s.page, 0, s.y, s.w, s.h)
+    cost.paint_ns += t1 - t0
+    cost.upload_ns += std.perf.now_ns() - t1
+}
+
 /// Dibuja `value` y su punto, terminando en `right`.
 priv fn View.emit_number(mut v: View, value: u32, right: f32, y: f32) -> bool needs { Shaper, Painter } {
     let pad = std.f32.round(PAD * v.scale)
-    let painted = v.digits.strip is .Some(old) && v.atlas.touch(old)
-    if !painted {
-        let e = Shaper.shape(SLOT_LABEL, GLYPHS, [], v.digits.para.scaled(v.scale, 0.0))
-        v.digits.edges.clear()
-        for i in 0..GLYPHS.len() + 1 { v.digits.edges.push(Shaper.caret(SLOT_LABEL, i.to_u32()).x) }
-        let .Some(s) = v.atlas.alloc(e.width + pad.to_u32() * 2, e.height) else { return false }
-        Painter.paint(SLOT_LABEL, pad, 0, s.w, s.h)
-        Painter.upload(s.page, 0, s.y, s.w, s.h)
-        v.digits.strip = .Some(s)
-    }
-    let .Some(s) = v.digits.strip else { return false }
+    let .Some(s) = paint_digits(mut v.digits, mut v.atlas, mut v.cost, v.scale) else { return false }
     if y > v.height || y + s.h.to_f32() < 0.0 { return true }
     let x = right
     let glyph: u64 = 10
@@ -995,32 +1155,87 @@ priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
     let left = v.left()
     if !paint_label(mut v.gutter, mut v.atlas, mut v.cost, v.scale) { return false }
     if v.gutter.strip is .Some(s) && v.active is .Some(a) {
-        let y = v.groups[a.group].leaves[a.leaf].y + a.caret.y + std.f32.round((a.caret.h - s.h.to_f32()) / 2.0)
+        let y = leaf_y(v, a.group, a.leaf) + a.caret.y + std.f32.round((a.caret.h - s.h.to_f32()) / 2.0)
         v.push_strip(s, left - std.f32.round(14.0 * v.scale) + std.f32.round(PAD * v.scale) - s.w.to_f32(), y)
     }
+    // Encima del documento: primero los fondos de las barras y después sus textos.
+    let frame = v.frame()
+    v.chrome.zoom = std.f32.round(v.zoom * 100.0).to_u32()
+    v.chrome.update(frame, v.stats)
+    v.draws.append_copy(v.chrome.draws)
+    // Las cifras son los últimos textos de `labels`.
+    for i in 0..v.bars.len() {
+        if v.bars[i].para != v.chrome.labels[i].para {
+            v.bars[i].para = v.chrome.labels[i].para
+            v.bars[i].dirty = true
+        }
+        v.bars[i].set(v.chrome.labels[i].text)
+        if !paint_label(mut v.bars[i], mut v.atlas, mut v.cost, v.ui_scale) { return false }
+        if v.bars[i].strip is .Some(s) { v.draws.push(v.chrome.labels[i].draw(s, v.ui_scale)) }
+    }
+    for i in v.bars.len()..v.chrome.labels.len() { if !v.emit_figures(i) { return false } }
+    if frame.scrollbar(v.scroll, v.content, v.scrolling) is .Some(bar) { v.draws.push(bar) }
+    true
+}
+
+priv fn is_figures(slot: ChromeSlot) -> bool { slot is .Position | .Stats }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Dibuja un texto de la barra inferior cifra a cifra. Lo que hay entre dos números se repite, así
+/// que cada trozo se pinta una sola vez: mover el cursor no pinta nada.
+priv fn View.emit_figures(mut v: View, slot: u64) -> bool needs { Shaper, Painter } {
     let k = v.ui_scale
     let pad = std.f32.round(PAD * k)
-    if !v.zen && !v.emit_title(left, pad, k) { return false }
-    if !paint_label(mut v.notice, mut v.atlas, mut v.cost, k) { return false }
-    if v.notice.strip is .Some(s) {
-        v.fill(0.0, v.height - 28.0 * k, v.width, 28.0 * k, SUPERFICIE)
-        v.push_strip(s, left - pad, std.f32.round(v.height - 23.0 * k))
+    let .Some(digits) = paint_digits(mut v.figures, mut v.atlas, mut v.cost, k) else { return false }
+    v.pieces.clear()
+    let x: f32 = 0.0
+    let at: u64 = 0
+    let n = v.chrome.labels[slot].text.len()
+    while at < n {
+        let c = v.chrome.labels[slot].text.byte(at)
+        if is_digit(c) {
+            let glyph = (c - '0').to_u64()
+            let from = v.figures.edges[glyph * 2]
+            let w = v.figures.edges[glyph * 2 + 1] - from
+            // Un píxel de más por lado, como en `emit_number`.
+            v.pieces.push(Draw { page: digits.page.to_i32(), sx: pad + from - 1.0, sy: digits.y.to_f32(), x: x - 1.0, y: 0.0, w: w + 2.0, h: digits.h.to_f32() })
+            x += w
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < n && !is_digit(v.chrome.labels[slot].text.byte(end)) { end += 1 }
+        let word = v.word(slot, at, end)
+        if !paint_label(mut v.words[word], mut v.atlas, mut v.cost, k) { return false }
+        if v.words[word].strip is .Some(s) {
+            v.pieces.push(Draw { page: s.page.to_i32(), sy: s.y.to_f32(), x: x - pad, y: 0.0, w: s.w.to_f32(), h: s.h.to_f32() })
+            x += s.w.to_f32() - 2.0 * pad
+        }
+        at = end
+    }
+    // Se coloca y se recorta como si fuera una sola franja.
+    let whole = v.chrome.labels[slot].draw(Strip { page: 0, y: 0, w: (x + 2.0 * pad).to_u32(), h: digits.h, id: 0 }, k)
+    let left = whole.x - whole.sx + pad
+    for i in 0..v.pieces.len() {
+        let p = v.pieces[i]
+        let from = std.num.max(left + p.x, whole.x)
+        let to = std.num.min(left + p.x + p.w, whole.x + whole.w)
+        if from < to { v.draws.push(Draw { sx: p.sx + from - left - p.x, x: from, y: whole.y, w: to - from, ..p }) }
     }
     true
 }
 
-priv fn View.emit_title(mut v: View, left: f32, pad: f32, k: f32) -> bool needs { Shaper, Painter } {
-    v.fill(0.0, 0.0, v.width, TOP_BAR * k, VACIO)
-    if !paint_label(mut v.title, mut v.atlas, mut v.cost, k) { return false }
-    let y = std.f32.round(10.0 * k)
-    if v.title.strip is .Some(s) {
-        v.push_strip(s, left - pad, y)
-        if v.unsaved {
-            if !paint_label(mut v.drop, mut v.atlas, mut v.cost, k) { return false }
-            if v.drop.strip is .Some(drop) { v.push_strip(drop, left + s.w.to_f32(), y) }
-        }
+/// Posición en `words` del trozo `[from, to)` de un texto de las barras.
+priv fn View.word(mut v: View, slot: u64, from: u64, to: u64) -> u64 {
+    for i in 0..v.words.len() {
+        let known: [u8] = v.words[i].text
+        if std.slice.eq(known, v.chrome.labels[slot].text.view_range(from, to)) { return i }
     }
-    true
+    let l = Label.new(v.chrome.labels[slot].para)
+    l.set(v.chrome.labels[slot].text.view_range(from, to))
+    v.words.push(l)
+    v.words.len() - 1
 }
 
 priv fn paint_label(mut l: Label, mut atlas: Atlas, mut cost: StageCost, scale: f32) -> bool needs { Shaper, Painter } {
@@ -1035,15 +1250,10 @@ priv fn paint_label(mut l: Label, mut atlas: Atlas, mut cost: StageCost, scale: 
     if l.text.len() > 0 {
         let t0 = std.perf.now_ns()
         let e = Shaper.shape(SLOT_LABEL, l.text, [], l.para.scaled(scale, 0.0))
-        let t1 = std.perf.now_ns()
+        cost.shape_ns += std.perf.now_ns() - t0
         let pad = std.f32.round(PAD * scale)
         let .Some(s) = atlas.alloc(e.width + pad.to_u32() * 2, e.height) else { return false }
-        Painter.paint(SLOT_LABEL, pad, 0, s.w, s.h)
-        let t2 = std.perf.now_ns()
-        Painter.upload(s.page, 0, s.y, s.w, s.h)
-        cost.shape_ns += t1 - t0
-        cost.paint_ns += t2 - t1
-        cost.upload_ns += std.perf.now_ns() - t2
+        paint_strip(s, pad, mut cost)
         l.strip = .Some(s)
     }
     l.dirty = false
@@ -1057,27 +1267,18 @@ pub fn View.locate(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> u64 ne
 /// el espacio de `**a** b` son el offset de antes del `**` y el de después.
 pub fn View.locate_edges(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> (u64, u64) needs { Shaper } {
     sync_leaves(mut v, d)
-    let start: u64 = 0
-    let group: u64 = 0
-    let leaf: u64 = 0
-    // La última hoja que empieza antes de `y`; el hueco entre dos se reparte a medias.
-    let before: f32 = -1.0e9
-    let block: u64 = 0
-    for i in 0..v.groups.len() {
-        let style = block_style(v.groups[i].kind)
-        for n in 0..v.groups[i].leaves.len() {
-            let here = v.groups[i].leaves[n].y
-            if y < (before + here) / 2.0 {
-                return v.hit_leaf(d, group, leaf, start, x - v.left() - v.indent(group, leaf), y - v.groups[group].leaves[leaf].y)
-            }
-            before = here + v.leaf_height(v.groups[i].leaves[n], style)
-            group = i
+    let (group, leaf) = leaf_above(v, y)
+    // El hueco entre dos hojas se reparte a medias.
+    let last = leaf + 1 == v.groups[group].leaves.len()
+    if !last || group + 1 < v.groups.len() {
+        let (g, n) = if last { (group + 1, 0u64) } else { (group, leaf + 1) }
+        let bottom = leaf_y(v, group, leaf) + leaf_height(v, v.groups[group].leaves[leaf], block_style(v.groups[group].kind)).to_f32()
+        if y >= (bottom + leaf_y(v, g, n)) / 2.0 {
+            group = g
             leaf = n
-            start = block
         }
-        block += d.blocks.get(i).len
     }
-    v.hit_leaf(d, group, leaf, start, x - v.left() - v.indent(group, leaf), y - v.groups[group].leaves[leaf].y)
+    v.hit_leaf(d, group, leaf, d.blocks.start_of(group), x - v.left() - v.indent(group, leaf), y - leaf_y(v, group, leaf))
 }
 
 /// Offsets bajo un punto relativo a una hoja, a los dos lados de lo oculto. `block` es el offset
@@ -1141,7 +1342,7 @@ pub fn View.page(mut v: View, d: bemd_core.Document, caret: u64, down: bool) -> 
     // Quedan a la vista dos líneas de la página anterior.
     let step = std.num.max(v.height - TOP * v.scale - 60.0 * v.scale, 60.0 * v.scale)
     let dy = if down { step } else { 0.0 - step }
-    let y = v.groups[a.group].leaves[a.leaf].y + a.caret.y + a.caret.h / 2.0 + dy
+    let y = leaf_y(v, a.group, a.leaf) + a.caret.y + a.caret.h / 2.0 + dy
     let at = v.locate(d, v.left() + goal, y)
     if down && at <= caret { return d.buffer.len() }
     if !down && at >= caret { return 0 }
