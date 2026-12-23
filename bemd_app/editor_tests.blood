@@ -122,3 +122,346 @@ test "los argumentos se leen sin sorpresas" {
     assert parse_args(["--nada"]) is .Wrong(_)
     assert parse_args(["a.md", "b.md"]) is .Wrong(_)
 }
+
+// ---- Edición: `^` es el principio de la selección y `|` el cursor ----
+
+priv fn load_marked(marked: str) -> Editor needs { Platform } {
+    let anchor = marked.find("^") ?? std.u64.MAX
+    let head = marked.find("|") ?? 0
+    let text = marked.replace("^", "").replace("|", "")
+    let e = Editor.new(std.bytes.of_str(text), .None, window_size())
+    if anchor < head { head -= 1 } else if anchor != std.u64.MAX { anchor -= 1 }
+    e.selection = bemd_core.Selection { anchor: if anchor == std.u64.MAX { head } else { anchor }, head }
+    e
+}
+
+priv fn show_marked(e: Editor) -> str {
+    let text = text_of(e)
+    let s = e.selection
+    let from: view str = text[0..s.start()]
+    let inside: view str = text[s.start()..s.end()]
+    let rest: view str = text[s.end()..text.len()]
+    if s.is_empty() { "$from|$rest" } else if s.anchor < s.head { "$from^$inside|$rest" } else { "$from|$inside^$rest" }
+}
+
+priv fn tap(mut e: Editor, key: u32, mods: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    e.handle(Event { kind: EV_KEY, key, mods })
+    e.render()
+}
+
+/// Pulsa una tecla y devuelve cómo queda. Si cambió el texto, un solo deshacer lo devuelve.
+priv fn after_key(marked: str, key: u32, mods: u32) -> str needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    let e = load_marked(marked)
+    let before = text_of(e)
+    e.render()
+    tap(mut e, key, mods)
+    let out = show_marked(e)
+    if text_of(e) != before {
+        tap(mut e, 'z', MOD_CTRL)
+        assert text_of(e) == before
+        assert show_marked(e) == marked
+    }
+    out
+}
+
+test "Ctrl+B, Ctrl+I y Ctrl+K ponen y quitan formato" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("formato", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        // El mismo atajo va y vuelve.
+        for (off, on) in [
+            ("uno ^dos| tres", "uno **^dos|** tres"), ("uno |dos^ tres", "uno **|dos^** tres"), ("uno d|os tres", "uno **d|os** tres"),
+            ("uno | dos", "uno **|** dos"), ("|", "**|**"), ("^uno dos|", "**^uno dos|**"), ("a *d|os* b", "a ***d|os*** b"),
+            ("# T|ítulo", "# **T|ítulo**"), ("- a\n- ^b c|", "- a\n- **^b c|**"), ("> a ^ñu| b", "> a **^ñu|** b"),
+        ] {
+            assert after_key(off, 'b', MOD_CTRL) == on
+            assert after_key(on, 'b', MOD_CTRL) == off
+        }
+        for (off, on) in [
+            ("uno ^dos| tres", "uno *^dos|* tres"), ("d|os", "*d|os*"), ("**d|os**", "***d|os***"), ("**uno ^dos| tres**", "**uno *^dos|* tres**"),
+        ] {
+            assert after_key(off, 'i', MOD_CTRL) == on
+            assert after_key(on, 'i', MOD_CTRL) == off
+        }
+        // Casos que no son de ida y vuelta.
+        let b: u32 = 'b'
+        let i: u32 = 'i'
+        let k: u32 = 'k'
+        for (key, from, to) in [
+            (b, "**uno d|os** tres", "uno d|os tres"), (b, "__d|os__", "d|os"), (i, "a _d|os_", "a d|os"),
+            (b, "^**uno**| dos", "^uno| dos"), (b, "^uno **dos** tres|", "**^uno dos tres|**"),
+            (b, "**uno ^dos** tres| x", "**^uno dos tres|** x"), (b, "a^ uno |b", "a **^uno|** b"),
+            (b, "^- [ ] uno|", "- [ ] **^uno|**"), (b, "^## uno|", "## **^uno|**"), (b, "`a ^b| c`", "**^`a b c`|**"),
+            (b, "a ^b [c| d](u)", "a **^b [c d](u)|**"), (b, "a [b ^c| d](u)", "a [b **^c|** d](u)"),
+            // Donde no es formato, no hace nada.
+            (b, "```\n^x|\n```", "```\n^x|\n```"), (i, "---\na: ^b|\n---", "---\na: ^b|\n---"),
+            (b, "^uno\n\ndos|", "^uno\n\ndos|"), (b, "- ^uno\n- dos|", "- ^uno\n- dos|"), (b, "a^  |b", "a^  |b"),
+            (k, "uno ^dos| tres", "uno [dos](^url|) tres"), (k, "uno d|os tres", "uno [dos](^url|) tres"), (k, "|", "[](^url|)"),
+            (k, "a [b| c](http://x) d", "a [b c](^http://x|) d"), (k, "a ^**b** c|", "a [**b** c](^url|)"),
+        ] {
+            assert after_key(from, key, MOD_CTRL) == to
+        }
+
+        // Escribir la dirección sustituye `url`, y se deshace aparte de poner el enlace.
+        let e = load_marked("uno ^dos|")
+        e.render()
+        tap(mut e, 'k', MOD_CTRL)
+        send(mut e, EV_TEXT, 0, 0, "https://a.b")
+        assert text_of(e) == "uno [dos](https://a.b)"
+        tap(mut e, 'z', MOD_CTRL)
+        assert show_marked(e) == "uno [dos](^url|)"
+        tap(mut e, 'z', MOD_CTRL)
+        assert show_marked(e) == "uno ^dos|"
+        Platform.close()
+    }
+}
+
+test "Enter continúa y cierra listas; Tab y Shift+Tab cambian la sangría" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("listas", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        for (from, to) in [
+            ("- uno|", "- uno\n- |"), ("* uno|\n* dos", "* uno\n* |\n* dos"), ("+ u|no", "+ u\n+ |no"),
+            ("1. uno|", "1. uno\n2. |"), ("9) uno|", "9) uno\n10) |"), ("- [ ] uno|", "- [ ] uno\n- [ ] |"), ("- [x] uno|", "- [x] uno\n- [ ] |"),
+            ("- a\n  - b|", "- a\n  - b\n  - |"), ("-   uno|", "-   uno\n-   |"), ("- a\r\n- b|", "- a\r\n- b\r\n- |"),
+            ("- a ^b| c", "- a \n- | c"),
+            // Vacío: cierra la lista, y lo siguiente es un párrafo.
+            ("- a\n- |", "- a\n\n|"), ("1. a\n2. |\n", "1. a\n\n|\n"), ("- [ ] a\n- [ ] |", "- [ ] a\n\n|"), ("- |", "|"), ("- a\n\n- |", "- a\n\n|"),
+            // Fuera de una lista, o antes de su texto, es un salto normal.
+            ("uno|", "uno\n|"), ("|- uno", "\n|- uno"), ("```\n- a|\n```", "```\n- a\n|\n```"), ("- a\n  sigue|", "- a\n  sigue\n|"),
+        ] {
+            assert after_key(from, KEY_ENTER, 0) == to
+        }
+        for (from, to) in [
+            ("- a\n- b|", "- a\n  - b|"), ("- a\n- |b", "- a\n  - |b"), ("- a\n|- b", "- a\n  |- b"),
+            ("- a\n- ^b\n- c|\n- d", "- a\n  - ^b\n  - c|\n- d"), ("- |b\n- c^", "  - |b\n  - c^"),
+            ("- a\n^- b\n|- c", "- a\n  ^- b\n|- c"), ("^a\n\nb|", "  ^a\n\n  b|"),
+            ("a|b", "a    |b"), ("```\n|x\n```", "```\n    |x\n```"),
+        ] {
+            assert after_key(from, KEY_TAB, 0) == to
+        }
+        for (from, to) in [
+            ("- a\n  - b|", "- a\n- b|"), ("- a\n | - b", "- a\n|- b"), ("- a\n   - b|", "- a\n - b|"), ("- a\n\t- b|", "- a\n- b|"),
+            ("- a\n  - ^b\n  - c|", "- a\n- ^b\n- c|"), ("- a|", "- a|"), ("^  a\n    b|", "^a\n  b|"),
+        ] {
+            assert after_key(from, KEY_TAB, MOD_SHIFT) == to
+        }
+
+        let e = load_marked("- a\n- |")
+        e.render()
+        tap(mut e, KEY_ENTER, 0)
+        send(mut e, EV_TEXT, 0, 0, "x")
+        assert e.doc.blocks.len() == 2 && e.doc.blocks.get(1).kind is .Paragraph
+        Platform.close()
+    }
+}
+
+test "Shift extiende la selección, las flechas la recogen y borrar la quita" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("seleccion", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        for (from, key, mods, to) in [
+            ("a|bc", KEY_RIGHT, MOD_SHIFT, "a^b|c"), ("a^b|c", KEY_RIGHT, MOD_SHIFT, "a^bc|"), ("a^b|c", KEY_LEFT, MOD_SHIFT, "a|bc"),
+            ("ab|c", KEY_LEFT, MOD_SHIFT, "a|b^c"), ("a👨‍👩‍👧|b", KEY_LEFT, MOD_SHIFT, "a|👨‍👩‍👧^b"),
+            ("a^bc|d", KEY_LEFT, 0, "a|bcd"), ("a|bc^d", KEY_RIGHT, 0, "abc|d"), ("a^bc|d", KEY_RIGHT, 0, "abc|d"),
+            ("uno **d|os** x", KEY_HOME, MOD_SHIFT, "|uno **d^os** x"), ("uno **d|os** x", KEY_END, MOD_SHIFT, "uno **d^os** x|"),
+            ("uno\n\nd|os\n\ntres", KEY_HOME, MOD_SHIFT | MOD_CTRL, "|uno\n\nd^os\n\ntres"),
+            ("uno\n\nd|os\n\ntres", KEY_END, MOD_SHIFT | MOD_CTRL, "uno\n\nd^os\n\ntres|"),
+            ("|uno\n\nuno", KEY_DOWN, MOD_SHIFT, "^uno\n\n|uno"), ("uno\n\n|uno", KEY_UP, MOD_SHIFT, "|uno\n\n^uno"),
+            ("|uno\n\ndos", KEY_PAGE_DOWN, MOD_SHIFT, "^uno\n\n|dos"), ("uno\n\n|dos", KEY_PAGE_DOWN, 0, "uno\n\ndos|"), ("uno\n\n|dos", KEY_PAGE_UP, MOD_SHIFT, "|uno\n\n^dos"),
+            ("u|no\n\ndos", 'a', MOD_CTRL, "^uno\n\ndos|"),
+            ("a^bc|d", KEY_BACKSPACE, 0, "a|d"), ("a|bc^d", KEY_DELETE, 0, "a|d"), ("|abc", KEY_BACKSPACE, 0, "|abc"), ("abc|", KEY_DELETE, 0, "abc|"),
+        ] {
+            assert after_key(from, key, mods) == to
+        }
+
+        // Escribir sustituye lo seleccionado.
+        let e = load_marked("a ^b\n\nc| d")
+        e.render()
+        send(mut e, EV_TEXT, 0, 0, "x")
+        assert show_marked(e) == "a x| d"
+
+        // Moverse y volver al mismo sitio también separa lo tecleado en dos pasos.
+        let h = load_marked("|")
+        for c in ["a", "b"] { send(mut h, EV_TEXT, 0, 0, c) }
+        tap(mut h, KEY_LEFT, 0)
+        tap(mut h, KEY_RIGHT, 0)
+        send(mut h, EV_TEXT, 0, 0, "c")
+        tap(mut h, 'z', MOD_CTRL)
+        assert text_of(h) == "ab"
+
+        // Portapapeles: el Markdown tal cual, y nada que no sea UTF-8.
+        let c = load_marked("uno ^**dos**\n\n- t|res")
+        assert std.slice.eq(c.copy_text().view_of(), std.bytes.of_str("**dos**\n\n- t").view_of())
+        c.paste_text([0xffu8, 0xfe])
+        assert show_marked(c) == "uno ^**dos**\n\n- t|res"
+        c.paste_text(std.bytes.of_str("ñ\n"))
+        assert show_marked(c) == "uno ñ\n|res"
+        tap(mut c, 'z', MOD_CTRL)
+        assert show_marked(c) == "uno ^**dos**\n\n- t|res"
+        // Pegar nada es cortar.
+        c.paste_text("")
+        assert show_marked(c) == "uno |res" && c.copy_text().len() == 0
+        Platform.close()
+    }
+}
+
+// ---- Ratón ----
+
+priv fn mouse(mut e: Editor, kind: u32, x: f32, y: f32, clicks: u32, mods: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    e.handle(Event { kind, x, y, clicks, mods })
+    e.render()
+}
+
+priv fn click(mut e: Editor, x: f32, y: f32, clicks: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    mouse(mut e, EV_MOUSE_DOWN, x, y, clicks, 0)
+    mouse(mut e, EV_MOUSE_UP, x, y, clicks, 0)
+}
+
+/// Un punto que cae en `at`, tal como se ve ahora, un poco dentro de la letra que empieza ahí.
+priv fn point_of(mut e: Editor, at: u64) -> (f32, f32) needs { Platform, bemd_render.Shaper } {
+    for y in 0..e.view.height.to_u64() / 6 {
+        for x in 0..e.view.width.to_u64() / 2 {
+            let p = ((x * 2).to_f32(), (y * 6 + 3).to_f32())
+            if e.view.locate(e.doc, p.0, p.1) == at { return (p.0 + 1.0, p.1) }
+        }
+    }
+    (0.0 - 1.0, 0.0 - 1.0)
+}
+
+test "un clic cae junto al puntero, con la fuente real, y arrastrar, doble y triple clic seleccionan" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("raton", 900, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        let w = window_size()
+        // Un clic por toda la ventana: el cursor queda en la línea pulsada, a menos de una letra.
+        let text = "# Un **título**\n\nTexto con **negrita fuerte**, `código` y [enlace](https://ejemplo.com/ruta/muy/larga),\nen dos líneas del *archivo* y con texto de sobra para que la línea dé la vuelta.\n\n- uno **dos** tres\n  - cuatro `cinco`\n\n> cita *con* énfasis\n> y **más** cosas\n\n```blood\nlet x = 1\n```\n\nFin."
+        let e = Editor.new(std.bytes.of_str(text), .None, w)
+        e.render()
+        let close: u64 = 0
+        for i in 0..1500u64 {
+            let x = (i * 137 % w.width.to_u64()).to_f32()
+            let y = (i * 89 % w.height.to_u64()).to_f32()
+            mouse(mut e, EV_MOUSE_DOWN, x, y, 1, 0)
+            let r = e.view.caret_rect()
+            assert e.selection.is_empty()
+            if std.f32.abs(r.x - x) < r.h / 2.0 {
+                if y >= r.y && y <= r.y + r.h { close += 1 }
+            } else {
+                // Lejos del puntero solo si se pulsó fuera del texto: vale el extremo de la línea.
+                let edge = if x < r.x { 0.0 } else { 100000.0 }
+                assert e.view.locate(e.doc, edge, y) == e.selection.head
+            }
+            // Con el botón pulsado nada se mueve: el mismo punto sigue siendo el mismo byte.
+            assert e.view.locate(e.doc, x, y) == e.selection.head
+            mouse(mut e, EV_MOUSE_UP, x, y, 1, 0)
+            let after = e.view.caret_rect()
+            assert after.x >= 0.0 && after.h > 0.0
+        }
+        assert close > 100
+
+        // Arrastrar desde dentro de una negrita oculta.
+        let d = load_marked("|x\n\nuno **dos** tres cuatro")
+        d.render()
+        let a = point_of(mut d, 10)
+        let b = point_of(mut d, 19)
+        mouse(mut d, EV_MOUSE_DOWN, a.0, a.1, 1, 0)
+        mouse(mut d, EV_MOUSE_MOVE, a.0 + 1.0, a.1, 0, 0)
+        assert show_marked(d) == "x\n\nuno **d|os** tres cuatro"
+        mouse(mut d, EV_MOUSE_MOVE, b.0, b.1, 0, 0)
+        assert show_marked(d) == "x\n\nuno **d^os** tres| cuatro"
+        mouse(mut d, EV_MOUSE_UP, b.0, b.1, 1, 0)
+        assert show_marked(d) == "x\n\nuno **d^os** tres| cuatro"
+        // Sin el botón pulsado, mover el ratón no hace nada.
+        mouse(mut d, EV_MOUSE_MOVE, a.0, a.1, 0, 0)
+        assert show_marked(d) == "x\n\nuno **d^os** tres| cuatro"
+        // Hacia atrás, hasta el principio del documento.
+        mouse(mut d, EV_MOUSE_DOWN, a.0, a.1, 1, 0)
+        mouse(mut d, EV_MOUSE_MOVE, 0.0, 0.0, 0, 0)
+        assert d.selection.head == 0 && d.selection.anchor > 0
+        // Una tecla corta el arrastre.
+        tap(mut d, KEY_END, 0)
+        mouse(mut d, EV_MOUSE_MOVE, b.0, b.1, 0, 0)
+        assert d.selection.is_empty()
+
+        // Doble clic: el primero enseña los `**` y mueve el texto, pero vale la palabra pulsada.
+        for (marked, at, want) in [
+            ("|x\n\n**dos** tres", 5u64, "x\n\n**^dos|** tres"), ("|x\n\n**dos** tres", 10, "x\n\n**^dos|** tres"),
+            ("|x\n\nuno **dos**", 14, "x\n\nuno **^dos|**"), ("|x\n\na _dos_ b", 7, "x\n\na _^dos|_ b"),
+            ("|x\n\n¿ñandú?", 7, "x\n\n¿^ñandú|?"), ("|x\n\n[dos](u) y", 5, "x\n\n[^dos|](u) y"),
+        ] {
+            let k = load_marked(marked)
+            k.render()
+            let p = point_of(mut k, at)
+            assert p.0 >= 0.0
+            click(mut k, p.0, p.1, 1)
+            click(mut k, p.0, p.1, 2)
+            assert show_marked(k) == want
+            // Y el tercero, el bloque.
+            click(mut k, p.0, p.1, 3)
+            assert k.selection.start() == 3 && k.selection.end() == k.doc.buffer.len()
+        }
+
+        // Arrastrar tras un doble clic va de palabra en palabra, en los dos sentidos.
+        let m = load_marked("|uno dos tres cuatro")
+        m.render()
+        let p = point_of(mut m, 5)
+        let q = point_of(mut m, 10)
+        let z = point_of(mut m, 1)
+        click(mut m, p.0, p.1, 1)
+        mouse(mut m, EV_MOUSE_DOWN, p.0, p.1, 2, 0)
+        mouse(mut m, EV_MOUSE_MOVE, q.0, q.1, 0, 0)
+        assert show_marked(m) == "uno ^dos tres| cuatro"
+        mouse(mut m, EV_MOUSE_MOVE, z.0, z.1, 0, 0)
+        assert show_marked(m) == "|uno dos^ tres cuatro"
+        mouse(mut m, EV_MOUSE_UP, z.0, z.1, 2, 0)
+
+        // Shift + clic extiende; triple clic en una lista toma su línea.
+        click(mut m, z.0, z.1, 1)
+        mouse(mut m, EV_MOUSE_DOWN, q.0, q.1, 1, MOD_SHIFT)
+        mouse(mut m, EV_MOUSE_UP, q.0, q.1, 1, MOD_SHIFT)
+        assert show_marked(m) == "u^no dos tr|es cuatro"
+        let l = load_marked("|x\n\n- uno\n- dos")
+        l.render()
+        let r = point_of(mut l, 12)
+        click(mut l, r.0, r.1, 1)
+        click(mut l, r.0, r.1, 3)
+        assert show_marked(l) == "x\n\n- uno\n^- dos|"
+        Platform.close()
+    }
+}
+
+test "zen, zoom y Ctrl+A no pierden el sitio" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("modos", 900, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        let e = Editor.new(std.bytes.of_str(std.text.repeat("Un párrafo **con** texto.\n\n", 60)), .None, window_size())
+        e.render()
+        tap(mut e, KEY_F11, 0)
+        assert e.view.zen
+        tap(mut e, KEY_F11, 0)
+        assert !e.view.zen
+        let keys: [u32; 3] = ['+', '=', '-']
+        for key in keys {
+            tap(mut e, '0', MOD_CTRL)
+            assert e.view.zoom == 1.0
+            tap(mut e, key, MOD_CTRL)
+            assert (e.view.zoom > 1.0) == (key != keys[2]) && e.view.zoom != 1.0
+        }
+        tap(mut e, '0', MOD_CTRL)
+        mouse(mut e, EV_WHEEL, 0.0, 2.0, 0, MOD_CTRL)
+        assert e.view.zoom == 1.21
+        mouse(mut e, EV_WHEEL, 0.0, 0.0 - 2.0, 0, MOD_CTRL)
+        assert e.view.zoom == 1.0
+
+        // Ctrl+A selecciona todo sin saltar al final.
+        let top = e.view.locate(e.doc, 200.0, 300.0)
+        tap(mut e, 'a', MOD_CTRL)
+        assert e.view.locate(e.doc, 200.0, 300.0) == top
+        // Av Pág deja el cursor a la misma altura.
+        tap(mut e, KEY_HOME, MOD_CTRL)
+        for _ in 0..6 { tap(mut e, KEY_DOWN, 0) }
+        let y = e.view.caret_rect().y
+        tap(mut e, KEY_PAGE_DOWN, 0)
+        let head = e.selection.head
+        assert std.f32.abs(e.view.caret_rect().y - y) < 40.0 && head > 400
+        tap(mut e, KEY_PAGE_UP, 0)
+        assert e.selection.head < head
+        Platform.close()
+    }
+}

@@ -117,10 +117,17 @@ priv fn paeth(left: i32, up: i32, corner: i32) -> i32 {
 /// Pinta `markdown` con el cursor en un párrafo final, para que el elemento se vea en reposo, y
 /// compara el resultado con la imagen guardada.
 priv fn picture_of(name: str, markdown: str, dir: std.r#test.TempDir) -> Picture needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.compress.deflate.Error } {
+    picture_with(name, markdown, .None, dir)?
+}
+
+/// Como `picture_of`, con esa selección si se da.
+priv fn picture_with(name: str, markdown: str, selected: Option<bemd_core.Selection>, dir: std.r#test.TempDir) -> Picture needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.compress.deflate.Error } {
     let d = bemd_core.Document.from_bytes("$markdown\n\nFin.")
     let w = window_size()
     let v = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
-    v.render(d, d.buffer.len(), "")
+    let s = selected ?? bemd_core.Selection.at(d.buffer.len())
+    v.set_selection(s.anchor, s.head)
+    v.render(d, s.head, "")
     let shot = dir.join("$name.png") ?? "$name.png"
     assert Platform.snapshot(shot) == 0
     let bytes = std.sys.Fs.read(shot)?
@@ -153,11 +160,22 @@ test "cada elemento se ve como dice la sección 2 del diseño" {
         assert titles.find(bemd_render.CARMESI).count == 0
         assert titles.find(bemd_render.HUESO).count > 0 && titles.find(bemd_render.CENIZA).count > 0
 
-        // Texto: código en línea sobre `superficie_alta`, enlaces y marcadores con su color.
-        let body = picture_of("cuerpo", "Texto con `código`, **negrita**, *cursiva*, ~~tachado~~ y [un enlace](https://github.com).", dir)?
-        for color in [bemd_render.SUPERFICIE_ALTA, bemd_render.CODIGO_EN_LINEA, bemd_render.ENLACE, bemd_render.MARCADOR] {
+        // Texto: código en línea sobre `superficie_alta` y enlaces con su color, sin marcadores.
+        let inline = "Texto con `código`, **negrita**, *cursiva*, ~~tachado~~ y [un enlace](https://github.com)."
+        let body = picture_of("cuerpo", inline, dir)?
+        for color in [bemd_render.SUPERFICIE_ALTA, bemd_render.CODIGO_EN_LINEA, bemd_render.ENLACE] {
             assert body.find(color).count > 0
         }
+        assert body.find(bemd_render.MARCADOR).count == 0
+        // Con el cursor en la negrita aparecen sus `**`, y solo esos.
+        let bold = picture_with("cuerpo-activo", inline, .Some(bemd_core.Selection.at((inline.find("negrita") ?? 0) + 3)), dir)?
+        let stars = bold.find(bemd_render.MARCADOR)
+        assert stars.count > 0 && stars.w < 130 && stars.h < 20
+
+        // Selección: detrás del texto, también en las hojas donde no está el cursor.
+        let marked = "Texto con **negrita** y `código`.\n\n- uno\n- dos\n\nY un párrafo final."
+        let chosen = picture_with("seleccion", marked, .Some(bemd_core.Selection { anchor: 6, head: marked.len() - 7 }), dir)?
+        assert chosen.find(bemd_render.SELECCION).count > 1000 && chosen.find(bemd_render.HUESO).count > 0
 
         // Cita: barra carmesí de 2 px y texto con sangría de 26.
         let quote = picture_of("cita", "> La sangre no espera.\n> Y la mano tampoco.\n>\n> > Cita dentro de otra.", dir)?
@@ -179,6 +197,10 @@ test "cada elemento se ve como dice la sección 2 del diseño" {
 
         // Código y frontmatter: caja con relleno 16/20 y borde izquierdo `coagulo` de 2 px.
         let code = picture_of("codigo", "Antes.\n\n```blood\nlet x = 1\n```", dir)?
+        // Las vallas ocupan su línea aunque no se vean, y aparecen al entrar en el bloque.
+        assert code.find(bemd_render.MARCADOR).count == 0
+        let inside = picture_with("codigo-activo", "Antes.\n\n```blood\nlet x = 1\n```", .Some(bemd_core.Selection.at(20)), dir)?
+        assert inside.find(bemd_render.MARCADOR).count > 0 && inside.find(bemd_render.SUPERFICIE).h == code.find(bemd_render.SUPERFICIE).h
         let front = picture_of("frontmatter", "---\nname: demo\ndescription: >\n  Usar cuando: haga falta\nmetadata:\n  type: user\n---", dir)?
         assert front.find(bemd_render.CLAVE_YAML).count > 0 && front.find(bemd_render.HUESO_MEDIO).count > 0
         for (p, lines) in [(code, 3u64), (front, 7)] {
@@ -245,6 +267,36 @@ test "editar listas, citas y código partido deja los mismos píxeles que abrir 
             fresh.render(bemd_core.Document.from_bytes(texts[i]), carets[i], "")
             let opened = snapshot(dir.join("b.png")?)?
             assert std.slice.eq(edited[i].view_of(), opened.view_of())
+        }
+        Platform.close()
+    }
+}
+
+test "mover el cursor y seleccionar deja los mismos píxeles que abrir de nuevo" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("cursor", 900, 2000, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd-cursor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = window_size()
+        let text = "# Un **título**\n\nUno **dos** `tres`\ny [cuatro](https://ejemplo.com/una/ruta/bastante/larga/para/que/la/linea/de/la/vuelta).\n\n- a **b**\n  1. c *d*\n- e\n\n> f ~~g~~\n> h\n\n```c\nlet x = 1\n```\n\n---\n\nFin."
+        let d = bemd_core.Document.from_bytes(text)
+        let v = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
+        let stops: Vec<bemd_core.Selection> = []
+        let moved: Vec<Vec<u8>> = []
+        for i in 0..40u64 {
+            let head = snap(d.buffer, i * 67 % (text.len() + 1))
+            let anchor = if i % 3 == 0 { snap(d.buffer, i * 31 % (text.len() + 1)) } else { head }
+            stops.push(bemd_core.Selection { anchor, head })
+            v.set_selection(anchor, head)
+            v.render(d, head, "")
+            moved.push(snapshot(dir.join("a.png")?)?)
+        }
+        for i in 0..stops.len() {
+            let fresh = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
+            fresh.set_selection(stops[i].anchor, stops[i].head)
+            fresh.render(d, stops[i].head, "")
+            let opened = snapshot(dir.join("b.png")?)?
+            assert std.slice.eq(moved[i].view_of(), opened.view_of())
         }
         Platform.close()
     }

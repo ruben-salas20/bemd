@@ -55,11 +55,13 @@ pub service Painter {
 pub struct Cut {
     pub at: u64
     pub len: u64
+    /// Es un marcador en línea (`**`), no el principio de una línea.
+    pub inline: bool = false
 }
 
 /// Correspondencia entre una hoja en el archivo y el texto que recibe `Shaper`: un prefijo
-/// oculto, cortes al principio de las demás líneas y la composición en curso.
-/// La fase 2 añade cortes en línea; `to_visible` y `to_source` no cambian.
+/// oculto, cortes al principio de las demás líneas y en los marcadores en línea, y la
+/// composición en curso.
 pub struct TextMap {
     /// Bytes de la hoja que no se muestran al principio.
     pub hidden: u64 = 0
@@ -87,6 +89,25 @@ pub fn TextMap.to_visible(m: TextMap, offset: u64) -> u64 {
 
 /// Byte del texto visible → offset dentro de la hoja, siempre detrás de lo oculto.
 pub fn TextMap.to_source(m: TextMap, visible: u64) -> u64 {
+    let s = m.without_extra(visible)
+    for c in m.cuts {
+        if c.at > s { break }
+        s += c.len
+    }
+    m.hidden + s
+}
+
+/// Como `to_source`, pero delante de los marcadores en línea ocultos en ese punto.
+pub fn TextMap.to_source_start(m: TextMap, visible: u64) -> u64 {
+    let s = m.without_extra(visible)
+    for c in m.cuts {
+        if c.at > s || c.at == s && c.inline { break }
+        s += c.len
+    }
+    m.hidden + s
+}
+
+priv fn TextMap.without_extra(m: TextMap, visible: u64) -> u64 {
     let v = if visible <= m.extra_at || m.extra_len == 0 {
         visible
     } else if visible <= m.extra_at + m.extra_len {
@@ -94,12 +115,7 @@ pub fn TextMap.to_source(m: TextMap, visible: u64) -> u64 {
     } else {
         visible - m.extra_len
     }
-    let s = std.num.min(v, m.shown)
-    for c in m.cuts {
-        if c.at > s { break }
-        s += c.len
-    }
-    m.hidden + s
+    std.num.min(v, m.shown)
 }
 
 /// Prepara el texto visible de una hoja: mismo número de bytes, sin caracteres de control y
@@ -174,4 +190,336 @@ pub fn LineSums.update(mut s: LineSums, text: [u8], runs: Vec<Run>, compare: boo
         if s.end == 0 { s.first = i.to_u32() }
         s.end = i.to_u32() + 1
     }
+}
+
+/// Huella de todo lo que decide los píxeles de una hoja. Nunca es 0.
+priv fn picture_sum(text: [u8], runs: Vec<Run>, para: Para) -> u64 {
+    let h = std.hash.wyhash(text, para.width.to_bits().to_u64())
+    h = mix(h, para.font.to_u64() << 32 | para.color.to_u64())
+    h = mix(h, para.size.to_bits().to_u64() << 32 | para.flags.to_u64())
+    for r in runs {
+        h = mix(h, r.from.to_u64() << 32 | r.to.to_u64())
+        h = mix(h, r.font.to_u64() << 32 | r.color.to_u64())
+        h = mix(h, r.flags.to_u64() << 32 | r.line_color.to_u64())
+        h = mix(h, r.size.to_bits().to_u64())
+    }
+    std.num.max(h, 1)
+}
+
+// ---- Marcadores en línea ----
+
+/// Un tramo con estilo y sus dos marcadores: `[from, open)` abre y `[close, to)` cierra.
+@derive(Copy, Eq)
+pub struct Fragment {
+    pub from: u64
+    pub open: u64
+    pub close: u64
+    /// 0 si le falta el cierre.
+    pub to: u64
+    /// `STRONG`, `EMPHASIS`, `STRIKE`, `CODE` o `LINK`; 0 en un escape (`\*`).
+    pub style: u32
+    priv glyph: u8
+    priv shown: bool
+}
+
+pub fn Fragment.is_closed(f: Fragment) -> bool { f.to > 0 }
+
+/// Si se vaciara al ocultar los marcadores, como `[](url)`, no quedaría nada donde hacer clic.
+priv fn Fragment.can_hide(f: Fragment) -> bool { f.to > 0 && f.open < f.close }
+
+/// Lo toca el cursor o la selección `[lo, hi]`, contando los dos extremos.
+priv fn Fragment.touches(f: Fragment, lo: u64, hi: u64) -> bool { lo <= f.to && hi >= f.from }
+
+const NO_FRAGMENT: u32 = 0xffff_ffff
+
+/// Los fragmentos de un texto. `InlineScanner` da los marcadores sueltos; aquí se emparejan.
+pub struct Fragments {
+    pub items: Vec<Fragment>
+    /// Fragmento de cada tramo del analizador, o `NO_FRAGMENT` si no es un marcador.
+    priv owner: Vec<u32>
+    /// Fragmentos sin cerrar todavía.
+    priv stack: Vec<u32>
+}
+
+pub fn Fragments.new() -> Fragments { Fragments { items: [], owner: [], stack: [] } }
+
+/// Empareja los marcadores de `spans`, que son los tramos de `text`.
+pub fn Fragments.read(mut f: Fragments, text: [u8], spans: Vec<bemd_core.InlineSpan>) {
+    f.items.clear()
+    f.owner.clear()
+    f.stack.clear()
+    // Dentro de código o de `<...>` no hay más marcadores: el siguiente es el cierre.
+    let sealed = false
+    let bold: u32 = 0
+    let slanted: u32 = 0
+    let struck: u32 = 0
+    for s in spans {
+        if (s.style & bemd_core.MARKER) == 0 {
+            f.owner.push(NO_FRAGMENT)
+            continue
+        }
+        let at = s.start.to_u64()
+        let end = s.end.to_u64()
+        let c = text[at]
+        if sealed {
+            sealed = false
+            let last = f.items.len() - 1
+            f.close(last, at, end)
+        } else if c == '\\' {
+            f.owner.push(f.items.len().to_u32())
+            f.items.push(Fragment { from: at, open: end, close: end + 1, to: end + 1, style: 0, glyph: c, shown: false })
+        } else if c == '`' || c == '<' || c == '~' && end - at > 2 {
+            f.open(at, end, if c == '<' { bemd_core.LINK } else { bemd_core.CODE }, c)
+            sealed = true
+        } else if c == '[' || c == '!' {
+            f.open(at, end, bemd_core.LINK, '[')
+        } else if c == ']' {
+            f.close_last('[', 0, at, end)
+        } else if c == '*' || c == '_' || c == '~' {
+            let style = if c == '~' { bemd_core.STRIKE } else if end - at == 2 { bemd_core.STRONG } else { bemd_core.EMPHASIS }
+            let depth = if c == '~' { struck } else if end - at == 2 { bold } else { slanted }
+            let closes = closes_at(text, at, end, depth, (s.style & style) != 0)
+            if closes { f.close_last(c, end - at, at, end) } else { f.open(at, end, style, c) }
+            depth = if closes { depth - 1 } else { depth + 1 }
+            if c == '~' { struck = depth } else if end - at == 2 { bold = depth } else { slanted = depth }
+        } else {
+            // El resto de un marcador que cruza el `> ` de una cita anidada.
+            let last = if f.owner.len() > 0 { f.owner[f.owner.len() - 1] } else { NO_FRAGMENT }
+            f.owner.push(last)
+            if last != NO_FRAGMENT && f.items[last.to_u64()].is_closed() { f.items[last.to_u64()].to = end }
+        }
+    }
+    // Una valla sin cerrar llega hasta el final del texto.
+    if sealed && f.items.len() > 0 {
+        let last = f.items.len() - 1
+        f.items[last].close = text.len()
+        f.items[last].to = text.len()
+    }
+}
+
+/// Si una tira de énfasis cierra. `InlineScanner` da a cada marcador el estilo de fuera: con un
+/// solo tramo abierto basta mirarlo; con varios iguales, deciden los espacios de alrededor.
+priv fn closes_at(text: [u8], at: u64, end: u64, depth: u32, outside: bool) -> bool {
+    if depth < 2 { return depth == 1 && !outside }
+    if at > 0 && text[at - 1] <= ' ' { return false }
+    end == text.len() || text[end] <= ' ' || text[at - 1] >= 0x80 || std.text.is_ascii_alnum(text[at - 1])
+}
+
+priv fn Fragments.open(mut f: Fragments, at: u64, end: u64, style: u32, glyph: u8) {
+    let id = f.items.len().to_u32()
+    f.items.push(Fragment { from: at, open: end, close: 0, to: 0, style, glyph, shown: false })
+    f.owner.push(id)
+    f.stack.push(id)
+}
+
+priv fn Fragments.close(mut f: Fragments, index: u64, at: u64, end: u64) {
+    f.items[index].close = at
+    f.items[index].to = end
+    f.owner.push(index.to_u32())
+}
+
+/// Cierra el último abierto con `glyph`, de `len` bytes si no es 0.
+priv fn Fragments.close_last(mut f: Fragments, glyph: u8, len: u64, at: u64, end: u64) {
+    let k = f.stack.len()
+    while k > 0 {
+        k -= 1
+        let id = f.stack[k].to_u64()
+        let o = f.items[id]
+        if o.is_closed() || o.glyph != glyph || len > 0 && o.open - o.from != len { continue }
+        f.stack.truncate(k)
+        f.close(id, at, end)
+        return
+    }
+    f.owner.push(NO_FRAGMENT)
+}
+
+/// Pasa los extremos a offsets del archivo y decide qué fragmentos enseñan sus marcadores: los
+/// que toca `[lo, hi]`, o ninguno si `open` es falso. `lines` lleva los cortes de cada línea.
+pub fn Fragments.reveal(mut f: Fragments, lines: TextMap, open: bool, lo: u64, hi: u64) {
+    for x in mut f.items {
+        if !x.can_hide() { continue }
+        x.from = lines.to_source(x.from)
+        x.to = lines.to_source(x.to)
+        x.shown = open && x.touches(lo, hi)
+    }
+}
+
+/// Con esta selección se verían otros marcadores que los decididos en `reveal`.
+pub fn Fragments.differ(f: Fragments, open: bool, lo: u64, hi: u64) -> bool {
+    for x in f.items {
+        if x.can_hide() && x.shown != (open && x.touches(lo, hi)) { return true }
+    }
+    false
+}
+
+/// Los marcadores que no se enseñan, en orden.
+pub fn Fragments.hidden(f: Fragments, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Cut>) {
+    for i in 0..spans.len() {
+        if f.owner[i] == NO_FRAGMENT { continue }
+        let x = f.items[f.owner[i].to_u64()]
+        if x.can_hide() && !x.shown {
+            out.push(Cut { at: spans[i].start.to_u64(), len: (spans[i].end - spans[i].start).to_u64(), inline: true })
+        }
+    }
+}
+
+/// Marcadores y estilos de una hoja. `InlineScanner` solo ve las vallas que siguen a un `>` o a
+/// un `-`, y la hoja llega sin ellos: las vallas de una lista o una cita se buscan aquí.
+priv fn scan_leaf(kind: bemd_core.BlockKind, mut scanner: bemd_core.InlineScanner, text: [u8], mut piece: Vec<bemd_core.InlineSpan>, mut out: Vec<bemd_core.InlineSpan>) {
+    out.clear()
+    if is_single(kind) { return scanner.scan_leaf(text, mut out) }
+    let from: u64 = 0
+    let at: u64 = 0
+    let fence: u64 = 0
+    let glyph: u8 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let first = skip_spaces(text, start, end)
+        let run = if first - start > 3 { 0 } else { fence_at(text, first, end) }
+        if fence > 0 {
+            if run >= fence && text[first] == glyph && skip_spaces(text, first + run, end) == end {
+                out.push(bemd_core.InlineSpan { start: first.to_u32(), end: end.to_u32(), style: bemd_core.MARKER })
+                fence = 0
+                from = at
+            } else {
+                out.push(bemd_core.InlineSpan { start: start.to_u32(), end: at.to_u32(), style: bemd_core.CODE })
+            }
+        } else if run > 0 {
+            scan_piece(mut scanner, text, from, start, mut piece, mut out)
+            out.push(bemd_core.InlineSpan { start: first.to_u32(), end: end.to_u32(), style: bemd_core.MARKER })
+            fence = run
+            glyph = text[first]
+        }
+    }
+    if fence == 0 { scan_piece(mut scanner, text, from, text.len(), mut piece, mut out) }
+}
+
+priv fn scan_piece(mut scanner: bemd_core.InlineScanner, text: [u8], from: u64, to: u64, mut piece: Vec<bemd_core.InlineSpan>, mut out: Vec<bemd_core.InlineSpan>) {
+    if from >= to { return }
+    scanner.scan(text[from..to], mut piece)
+    let base = from.to_u32()
+    for s in piece { out.push(bemd_core.InlineSpan { start: base + s.start, end: base + s.end, style: s.style }) }
+}
+
+/// La valla que abre un bloque de código: su signo y cuántos lleva. 0 si es código con sangría.
+priv fn opening_fence(b: bemd_core.Buffer, start: u64, end: u64) -> (u8, u64) {
+    let i = start
+    while i < end && b.byte(i) == ' ' { i += 1 }
+    if i - start > 3 || i == end { return (0, 0) }
+    let glyph = b.byte(i)
+    if glyph != '`' && glyph != '~' { return (0, 0) }
+    let from = i
+    while i < end && b.byte(i) == glyph { i += 1 }
+    if i - from < 3 { (0, 0) } else { (glyph, i - from) }
+}
+
+/// Las líneas de valla de una hoja de código: la primera si `first`, y la que cierra si `last`.
+/// Se oculta su texto, no su salto: la línea sigue ocupando su sitio.
+priv fn hide_fences(text: [u8], first: bool, last: bool, glyph: u8, len: u64, mut out: Vec<Cut>) {
+    if len == 0 { return }
+    let opening: u64 = 0
+    if first {
+        opening = std.bytes.find_byte(text, 0, text.len(), '\n')
+        if opening > 0 { out.push(Cut { at: 0, len: opening, inline: true }) }
+    }
+    if !last { return }
+    let start = text.len()
+    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    if first && start <= opening { return }
+    let i = skip_spaces(text, start, text.len())
+    let from = i
+    while i < text.len() && text[i] == glyph { i += 1 }
+    if i - from >= len && skip_spaces(text, i, text.len()) == text.len() {
+        out.push(Cut { at: start, len: text.len() - start, inline: true })
+    }
+}
+
+/// Junta los cortes de principio de línea, en offsets del archivo, con los de `hide`, en offsets
+/// del texto que ya no lleva los primeros.
+priv fn merge_cuts(lines: Vec<Cut>, hide: Vec<Cut>, mut out: Vec<Cut>) {
+    out.clear()
+    let i: u64 = 0
+    let gone: u64 = 0
+    for h in hide {
+        let at = h.at
+        let end = h.at + h.len
+        while i < lines.len() && lines[i].at - gone <= at {
+            gone += lines[i].len
+            out.push(lines[i])
+            i += 1
+        }
+        while i < lines.len() && lines[i].at - gone < end {
+            let stop = lines[i].at - gone
+            out.push(Cut { at: at + gone, len: stop - at, inline: true })
+            gone += lines[i].len
+            out.push(lines[i])
+            i += 1
+            at = stop
+        }
+        out.push(Cut { at: at + gone, len: end - at, inline: true })
+    }
+    while i < lines.len() {
+        out.push(lines[i])
+        i += 1
+    }
+}
+
+/// Quita de `text` lo que dice `hide`.
+priv fn fold_text(hide: Vec<Cut>, mut text: std.bytes.Bytes) {
+    if hide.len() == 0 { return }
+    let write = hide[0].at
+    for i in 0..hide.len() {
+        let read = hide[i].at + hide[i].len
+        let end = if i + 1 < hide.len() { hide[i + 1].at } else { text.len() }
+        if end > read { text.copy_within(write, read, end - read) }
+        write += end - read
+    }
+    text.truncate(write)
+}
+
+/// Lleva offsets crecientes del texto completo al que deja `fold_text`.
+@derive(Copy)
+priv struct Folder {
+    next: u64 = 0
+    gone: u64 = 0
+}
+
+priv fn Folder.at(mut f: Folder, hide: Vec<Cut>, offset: u32) -> u32 {
+    let at = offset.to_u64()
+    while f.next < hide.len() && hide[f.next].at + hide[f.next].len <= at {
+        f.gone += hide[f.next].len
+        f.next += 1
+    }
+    let inside = if f.next < hide.len() { at.saturating_sub(hide[f.next].at) } else { 0 }
+    (at - f.gone - inside).to_u32()
+}
+
+/// Los tramos sobre el texto sin `hide`. Los que se quedan vacíos desaparecen.
+priv fn fold_spans(hide: Vec<Cut>, mut spans: Vec<bemd_core.InlineSpan>) {
+    if hide.len() == 0 { return }
+    let f = Folder {}
+    let n: u64 = 0
+    for i in 0..spans.len() {
+        let from = f.at(hide, spans[i].start)
+        let to = f.at(hide, spans[i].end)
+        if from == to { continue }
+        spans[n] = bemd_core.InlineSpan { start: from, end: to, style: spans[i].style }
+        n += 1
+    }
+    spans.truncate(n)
+}
+
+priv fn fold_runs(hide: Vec<Cut>, mut runs: Vec<Run>) {
+    if hide.len() == 0 { return }
+    let f = Folder {}
+    let n: u64 = 0
+    for i in 0..runs.len() {
+        let from = f.at(hide, runs[i].from)
+        let to = f.at(hide, runs[i].to)
+        if from == to { continue }
+        runs[n] = Run { from, to, ..runs[i] }
+        n += 1
+    }
+    runs.truncate(n)
 }

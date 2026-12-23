@@ -14,6 +14,39 @@ pub struct Editor {
     priv crlf: bool
     priv quit_armed: bool
     pub quit: bool
+    priv drag: Option<Drag>
+    /// Dónde cayó el último clic simple, a los dos lados de los marcadores ocultos.
+    priv clicked: (u64, u64)
+    priv scanner: bemd_core.InlineScanner
+    priv fragments: bemd_render.Fragments
+}
+
+/// Lo que abarca cada paso de un arrastre: depende de si empezó con uno, dos o tres clics.
+@derive(Copy, Eq)
+priv enum Unit { Letter, Word, Block }
+
+@derive(Copy)
+priv struct Drag {
+    unit: Unit
+    /// Lo seleccionado al pulsar, que nunca se pierde al arrastrar.
+    from: bemd_core.Selection
+    x: f32
+    y: f32
+    /// El puntero ya se apartó de donde se pulsó.
+    moving: bool
+}
+
+/// Píxeles lógicos que puede temblar el puntero durante un clic sin que cuente como arrastre.
+const DRAG_SLACK: f32 = 3.0
+const ZOOM_STEP: f32 = 1.1
+
+/// Un cambio dentro de una edición mayor: quita `removed` bytes en `at` y pone `text`.
+priv struct Patch {
+    at: u64
+    removed: u64
+    text: str
+    /// Un cursor que esté justo en `at` queda detrás de `text`.
+    pushes: bool
 }
 
 pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor {
@@ -26,7 +59,8 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         history: bemd_core.History.new()
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
-        quit_armed: false, quit: false
+        quit_armed: false, quit: false, drag: .None, clicked: (0, 0)
+        scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
     }
     // El cursor empieza en el texto, no antes del `# ` oculto.
     e.selection = bemd_core.Selection.at(e.doc.blocks.get(0).prefix)
@@ -42,17 +76,53 @@ priv fn Editor.refresh_title(mut e: Editor) {
 }
 
 /// Sustituye `[at, at + removed)` por `text`, lo anota y deja el cursor detrás.
-pub fn Editor.replace(mut e: Editor, at: u64, removed: u64, text: [u8]) {
+pub fn Editor.replace(mut e: Editor, at: u64, removed: u64, text: [u8]) { e.edit(at, removed, text, bemd_core.Selection.at(at + text.len())) }
+
+priv fn Editor.edit(mut e: Editor, at: u64, removed: u64, text: [u8], after: bemd_core.Selection) {
     let old = std.bytes.Bytes.new()
     e.doc.buffer.copy_into(at, at + removed, mut old)
     let before = e.selection
-    e.selection = bemd_core.Selection.at(at + text.len())
+    e.selection = after
     let inserted: Vec<u8> = []
     inserted.push_bytes(text)
-    e.history.record(bemd_core.Edit { at, removed: old.into_vec(), inserted, before, after: e.selection, time_ns: std.perf.now_ns() })
+    e.history.record(bemd_core.Edit { at, removed: old.into_vec(), inserted, before, after, time_ns: std.perf.now_ns() })
     let change = e.doc.splice(at, removed, text)
     e.view.apply(change)
     e.refresh_title()
+}
+
+/// Como `edit`, pero se deshace sola, sin arrastrar lo tecleado antes o después.
+priv fn Editor.edit_alone(mut e: Editor, at: u64, removed: u64, text: [u8], after: bemd_core.Selection) {
+    e.history.break_group()
+    e.edit(at, removed, text, after)
+    e.history.break_group()
+}
+
+/// Aplica varios cambios, ordenados y sin solaparse, como una sola edición. `s` es la selección
+/// antes de aplicarlos, y se mueve con el texto.
+priv fn Editor.apply_patches(mut e: Editor, patches: Vec<Patch>, s: bemd_core.Selection) {
+    if patches.len() == 0 { return }
+    let from = patches[0].at
+    let text = std.bytes.Bytes.new()
+    let at = from
+    for p in patches {
+        e.doc.buffer.copy_into(at, p.at, mut text)
+        text.push_str(p.text)
+        at = p.at + p.removed
+    }
+    e.edit_alone(from, at - from, text, bemd_core.Selection { anchor: moved(patches, s.anchor), head: moved(patches, s.head) })
+}
+
+/// Dónde queda `offset` después de aplicar los cambios.
+priv fn moved(patches: Vec<Patch>, offset: u64) -> u64 {
+    let gone: u64 = 0
+    let added: u64 = 0
+    for p in patches {
+        if offset < p.at || offset == p.at && !p.pushes { break }
+        gone += std.num.min(offset - p.at, p.removed)
+        added += p.text.len()
+    }
+    offset + added - gone
 }
 
 priv fn Editor.insert(mut e: Editor, text: [u8]) {
@@ -60,9 +130,40 @@ priv fn Editor.insert(mut e: Editor, text: [u8]) {
     e.replace(s.start(), s.end() - s.start(), text)
 }
 
-priv fn Editor.move_to(mut e: Editor, at: u64, keep_goal: bool) {
-    e.selection = bemd_core.Selection.at(at)
+priv fn Editor.move_to(mut e: Editor, at: u64, keep_goal: bool) { e.select(bemd_core.Selection.at(at), keep_goal) }
+
+priv fn Editor.select(mut e: Editor, s: bemd_core.Selection, keep_goal: bool) {
+    e.history.break_group()
+    e.selection = s
     e.view.reveal_caret(keep_goal)
+}
+
+/// Mueve el cursor; con `extend`, el otro extremo de la selección no se mueve.
+priv fn Editor.go(mut e: Editor, at: u64, extend: bool, keep_goal: bool) {
+    e.select(bemd_core.Selection { anchor: if extend { e.selection.anchor } else { at }, head: at }, keep_goal)
+}
+
+priv fn Editor.bytes(e: Editor, from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    e.doc.buffer.copy_into(from, to, mut out)
+    out.into_vec()
+}
+
+priv fn Editor.newline(e: Editor) -> str { if e.crlf { "\r\n" } else { "\n" } }
+
+/// El Markdown seleccionado, para el portapapeles. Vacío si no hay selección.
+pub fn Editor.copy_text(e: Editor) -> Vec<u8> { e.bytes(e.selection.start(), e.selection.end()) }
+
+/// Sustituye la selección por `bytes`. Si no son UTF-8 válido, avisa y no toca el documento.
+pub fn Editor.paste_text(mut e: Editor, bytes: [u8]) {
+    if !std.bytes.is_valid_utf8(bytes) {
+        e.view.set_notice("Lo copiado no es texto UTF-8; no lo pego para no dañar el archivo.")
+        return
+    }
+    e.release()
+    e.preedit.clear()
+    let s = e.selection
+    e.edit_alone(s.start(), s.end() - s.start(), bytes, bemd_core.Selection.at(s.start() + bytes.len()))
 }
 
 priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
@@ -75,6 +176,7 @@ priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
 pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     match ev.kind {
         EV_TEXT => {
+            e.release()
             e.take_text(ev)
             e.preedit.clear()
             let text = std.mem.take(mut e.incoming)
@@ -87,12 +189,16 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
             e.view.reveal_caret(false)
         }
         EV_KEY => { e.key(ev) }
-        EV_MOUSE_DOWN => {
-            e.preedit.clear()
-            let at = e.view.locate(e.doc, ev.x, ev.y)
-            e.move_to(at, false)
+        EV_MOUSE_DOWN => { e.press(ev) }
+        EV_MOUSE_MOVE => { e.drag_to(ev) }
+        EV_MOUSE_UP => { e.release() }
+        EV_WHEEL => {
+            if (ev.mods & MOD_CTRL) != 0 {
+                e.view.set_zoom(e.view.zoom * std.f32.pow(ZOOM_STEP, ev.y))
+            } else {
+                e.view.scroll_by(0.0 - ev.y * 90.0 * e.view.scale)
+            }
         }
-        EV_WHEEL => { e.view.scroll_by(0.0 - ev.y * 90.0 * e.view.scale) }
         EV_WINDOW => {
             let w = window_size()
             e.view.resize(w.width.to_f32(), w.height.to_f32(), w.scale)
@@ -140,7 +246,9 @@ priv fn Editor.save(mut e: Editor) needs { std.sys.Fs, std.os.Libc } {
 priv fn Editor.key(mut e: Editor, ev: Event) needs { bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     let ctrl = (ev.mods & MOD_CTRL) != 0
     let shift = (ev.mods & MOD_SHIFT) != 0
-    let head = e.selection.head
+    let s = e.selection
+    let head = s.head
+    e.release()
     if ctrl && ev.key == 'q' { return e.ask_quit() }
     if e.quit_armed {
         e.quit_armed = false
@@ -152,33 +260,412 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { bemd_render.Shaper, std.sys
             let step = if shift { e.history.redo(mut e.doc) } else { e.history.undo(mut e.doc) }
             e.step(step)
         }
+        'a' if ctrl => {
+            e.select(bemd_core.Selection { anchor: 0, head: e.doc.buffer.len() }, false)
+            // Seleccionar todo no es ir al final: la vista se queda donde está.
+            e.view.scroll_by(0.0)
+        }
+        'b' if ctrl => { e.toggle("**", bemd_core.STRONG) }
+        'i' if ctrl => { e.toggle("*", bemd_core.EMPHASIS) }
+        'k' if ctrl => { e.link() }
+        '0' if ctrl => { e.view.set_zoom(1.0) }
+        '+' | '=' if ctrl => { e.view.set_zoom(e.view.zoom * ZOOM_STEP) }
+        '-' if ctrl => { e.view.set_zoom(e.view.zoom / ZOOM_STEP) }
+        KEY_F11 => { e.view.set_zen(!e.view.zen) }
         KEY_BACKSPACE => {
-            let from = bemd_core.prev_boundary(e.doc.buffer, head)
-            if from < head { e.replace(from, head - from, "") }
+            let from = if s.is_empty() { bemd_core.prev_boundary(e.doc.buffer, head) } else { s.start() }
+            if from < s.end() { e.replace(from, s.end() - from, "") }
         }
         KEY_DELETE => {
-            let to = bemd_core.next_boundary(e.doc.buffer, head)
-            if to > head { e.replace(head, to - head, "") }
+            let to = if s.is_empty() { bemd_core.next_boundary(e.doc.buffer, head) } else { s.end() }
+            if to > s.start() { e.replace(s.start(), to - s.start(), "") }
         }
-        KEY_ENTER => { e.insert(if e.crlf { "\r\n" } else { "\n" }) }
-        KEY_TAB => { e.insert("    ") }
-        KEY_LEFT => { e.move_to(bemd_core.prev_boundary(e.doc.buffer, head), false) }
-        KEY_RIGHT => { e.move_to(bemd_core.next_boundary(e.doc.buffer, head), false) }
-        KEY_UP => {
-            let at = e.view.vertical(e.doc, head, false)
-            e.move_to(at, true)
+        KEY_ENTER => { e.break_line() }
+        KEY_TAB => { e.indent(shift) }
+        KEY_LEFT => { e.go(if shift || s.is_empty() { bemd_core.prev_boundary(e.doc.buffer, head) } else { s.start() }, shift, false) }
+        KEY_RIGHT => { e.go(if shift || s.is_empty() { bemd_core.next_boundary(e.doc.buffer, head) } else { s.end() }, shift, false) }
+        KEY_UP | KEY_DOWN => {
+            let at = e.view.vertical(e.doc, head, ev.key == KEY_DOWN)
+            e.go(at, shift, true)
         }
-        KEY_DOWN => {
-            let at = e.view.vertical(e.doc, head, true)
-            e.move_to(at, true)
+        KEY_PAGE_UP | KEY_PAGE_DOWN => {
+            let at = e.view.page(e.doc, head, ev.key == KEY_PAGE_DOWN)
+            e.go(at, shift, true)
         }
-        KEY_HOME => { e.move_to(if ctrl { 0 } else { e.view.line_edge(e.doc, head, false) }, false) }
-        KEY_END => { e.move_to(if ctrl { e.doc.buffer.len() } else { e.view.line_edge(e.doc, head, true) }, false) }
+        KEY_HOME => { e.go(if ctrl { 0 } else { e.view.line_edge(e.doc, head, false) }, shift, false) }
+        KEY_END => { e.go(if ctrl { e.doc.buffer.len() } else { e.view.line_edge(e.doc, head, true) }, shift, false) }
         _ => {}
     }
 }
 
+// ---- Ratón ----
+
+priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
+    e.preedit.clear()
+    e.release()
+    let unit: Unit = if ev.clicks >= 3 { .Block } else if ev.clicks == 2 { .Word } else { .Letter }
+    // El primer clic de un doble clic enseña los marcadores y mueve el texto: vale su sitio, no
+    // lo que haya ahora debajo del puntero.
+    if unit == .Letter { e.clicked = e.view.locate_edges(e.doc, ev.x, ev.y) }
+    let from = e.unit_at(unit, e.clicked)
+    let extend = unit == .Letter && (ev.mods & MOD_SHIFT) != 0
+    if extend { from = bemd_core.Selection.at(e.selection.anchor) }
+    e.drag = .Some(Drag { unit, from, x: ev.x, y: ev.y, moving: false })
+    e.select(if extend { reach(from, e.unit_at(unit, e.clicked)) } else { from }, false)
+    e.view.hold(true)
+}
+
+priv fn Editor.drag_to(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
+    let .Some(d) = e.drag else { return }
+    if !d.moving {
+        let slack = DRAG_SLACK * e.view.ui_scale
+        if std.f32.abs(ev.x - d.x) < slack && std.f32.abs(ev.y - d.y) < slack { return }
+        e.drag = .Some(Drag { moving: true, ..d })
+    }
+    let s = reach(d.from, e.unit_at(d.unit, e.view.locate_edges(e.doc, ev.x, ev.y)))
+    if s != e.selection { e.select(s, false) }
+}
+
+/// Se soltó el botón, o el teclado interrumpe el arrastre.
+priv fn Editor.release(mut e: Editor) {
+    if e.drag.is_none() { return }
+    e.drag = .None
+    e.view.hold(false)
+}
+
+/// Une lo que se pulsó con lo que hay bajo el puntero, con el cursor del lado del puntero.
+priv fn reach(from: bemd_core.Selection, to: bemd_core.Selection) -> bemd_core.Selection {
+    if to.start() < from.start() {
+        bemd_core.Selection { anchor: from.end(), head: to.start() }
+    } else {
+        bemd_core.Selection { anchor: from.start(), head: std.num.max(from.end(), to.end()) }
+    }
+}
+
+/// La letra, palabra o bloque de un punto. `edges` son los dos lados de los marcadores ocultos.
+priv fn Editor.unit_at(e: Editor, unit: Unit, edges: (u64, u64)) -> bemd_core.Selection {
+    match unit {
+        .Letter => bemd_core.Selection.at(bemd_core.floor_boundary(e.doc.buffer, edges.1))
+        .Word => {
+            let near = e.word_at(edges.0)
+            if e.is_word(near) { near } else { e.word_at(edges.1) }
+        }
+        .Block => {
+            let pos = e.doc.blocks.find(edges.1)
+            let b = e.doc.blocks.get(pos.index)
+            if b.kind is .Paragraph | .Heading(_) && edges.1 <= pos.start + b.body {
+                bemd_core.Selection { anchor: pos.start + b.prefix, head: pos.start + b.body }
+            } else {
+                bemd_core.Selection.line_at(e.doc.buffer, edges.1)
+            }
+        }
+    }
+}
+
+/// La palabra de `at`, sin los `_` de `_cursiva_`: fuera del código son marcadores.
+priv fn Editor.word_at(e: Editor, at: u64) -> bemd_core.Selection {
+    let s = bemd_core.Selection.word_at(e.doc.buffer, at)
+    if !has_inline(e.doc.blocks.get(e.doc.blocks.find(at).index).kind) { return s }
+    let from = s.start()
+    let to = s.end()
+    while to - from > 2 && e.doc.buffer.byte(from) == '_' && e.doc.buffer.byte(to - 1) == '_' {
+        from += 1
+        to -= 1
+    }
+    bemd_core.Selection { anchor: from, head: to }
+}
+
+priv fn Editor.is_word(e: Editor, s: bemd_core.Selection) -> bool {
+    if s.is_empty() { return false }
+    let text = std.text.from_utf8_lossy(e.bytes(s.start(), s.end()))
+    let c = std.text.decode_char(text, 0).c
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+// ---- Formato ----
+
+/// Bloques donde `**` y `[ ]( )` son formato y no texto.
+priv fn has_inline(kind: bemd_core.BlockKind) -> bool {
+    kind is .Blank | .Paragraph | .Heading(_) | .Quote | .Callout { .. } | .List
+}
+
+/// Lo que abarca un atajo de formato: la selección sin espacios en los bordes, o la palabra del
+/// cursor, o el propio cursor. `.None` si ahí no se puede dar formato. Deja en `fragments` los
+/// marcadores del bloque.
+priv fn Editor.target(mut e: Editor) -> Option<bemd_core.Selection> {
+    let s = e.selection
+    let a = s.start()
+    let b = s.end()
+    if s.is_empty() {
+        let word = e.word_at(a)
+        if e.is_word(word) {
+            a = word.start()
+            b = word.end()
+        }
+    }
+    while a < b && e.doc.buffer.byte(a) <= ' ' { a += 1 }
+    while a < b && e.doc.buffer.byte(b - 1) <= ' ' { b -= 1 }
+
+    let pos = e.doc.blocks.find(a)
+    let block = e.doc.blocks.get(pos.index)
+    if !has_inline(block.kind) { return .None }
+    // Los marcadores del principio de la línea se quedan fuera del formato.
+    let line = bemd_core.Selection.line_at(e.doc.buffer, a)
+    let start = line.start() + content_start(block.kind, e.bytes(line.start(), line.end()))
+    a = std.num.max(a, start)
+    b = std.num.max(a, b)
+    if !s.is_empty() && a == b { return .None }
+    let text = e.bytes(a, b)
+    let crosses = b > std.num.max(a, pos.start + block.body) || block.kind is .List && text.contains('\n')
+    if crosses {
+        e.view.set_notice("El formato no puede cruzar varios párrafos. Selecciona dentro de uno solo.")
+        return .None
+    }
+    let body = e.bytes(pos.start, pos.start + block.body)
+    let spans: Vec<bemd_core.InlineSpan> = []
+    e.scanner.scan(body, mut spans)
+    e.fragments.read(body, spans)
+    for f in mut e.fragments.items {
+        f.from += pos.start
+        f.open += pos.start
+        f.close += pos.start
+        if f.is_closed() { f.to += pos.start }
+    }
+    .Some(bemd_core.Selection { anchor: a, head: b })
+}
+
+/// Bytes de `> `, `- ` o `## ` al principio de una línea.
+priv fn content_start(kind: bemd_core.BlockKind, line: [u8]) -> u64 {
+    let i: u64 = 0
+    match kind {
+        .List => { if item_of(line) is .Some(item) { return item.content } }
+        .Quote | .Callout { .. } => { while i < line.len() && (line[i] == ' ' || line[i] == '>') { i += 1 } }
+        .Heading(_) => { while i < line.len() && (line[i] == ' ' || line[i] == '#') { i += 1 } }
+        _ => {}
+    }
+    i
+}
+
+/// El fragmento más interior de `style` que contiene `s`.
+priv fn Editor.enclosing(e: Editor, style: u32, s: bemd_core.Selection) -> Option<bemd_render.Fragment> {
+    let found: Option<bemd_render.Fragment> = .None
+    for f in e.fragments.items {
+        if !f.is_closed() || f.style != style { continue }
+        // Un cursor pegado por fuera a `**a**` no está dentro.
+        let inside = if s.is_empty() { f.open <= s.start() && s.end() <= f.close } else { f.from <= s.start() && s.end() <= f.to }
+        if inside { found = .Some(f) }
+    }
+    found
+}
+
+/// Ensancha `s` para no partir ningún fragmento ni escribir marcadores dentro de código.
+priv fn Editor.widen(e: Editor, s: bemd_core.Selection) -> bemd_core.Selection {
+    let a = s.start()
+    let b = s.end()
+    let changed = true
+    while changed {
+        changed = false
+        for f in e.fragments.items {
+            if !f.is_closed() || b <= f.from || a >= f.to || a <= f.from && b >= f.to { continue }
+            if f.style != bemd_core.CODE && f.style != 0 && a >= f.open && b <= f.close { continue }
+            a = std.num.min(a, f.from)
+            b = std.num.max(b, f.to)
+            changed = true
+        }
+    }
+    bemd_core.Selection { anchor: a, head: b }
+}
+
+/// Pone o quita `mark` alrededor de la selección o de la palabra del cursor.
+priv fn Editor.toggle(mut e: Editor, mark: str, style: u32) {
+    let n = mark.len()
+    let head = e.selection.head
+    // `**|**` recién puesto: el mismo atajo lo quita. Solo en su línea, `****` es una regla.
+    let kind = e.doc.blocks.get(e.doc.blocks.find(head).index).kind
+    if e.selection.is_empty() && (has_inline(kind) || kind is .Rule) && e.stars(head, false) == n && e.stars(head, true) == n {
+        e.edit_alone(head - n, n * 2, "", bemd_core.Selection.at(head - n))
+        return
+    }
+    let .Some(s) = e.target() else { return }
+    let patches: Vec<Patch> = []
+    let was_empty = e.selection.is_empty()
+    if e.enclosing(style, s) is .Some(f) {
+        patches.push(Patch { at: f.from, removed: f.open - f.from, text: "", pushes: true })
+        patches.push(Patch { at: f.close, removed: f.to - f.close, text: "", pushes: true })
+        e.apply_patches(patches, if was_empty { e.selection } else { e.facing(s) })
+        return
+    }
+    if s.is_empty() {
+        e.edit_alone(s.head, 0, "$mark$mark", bemd_core.Selection.at(s.head + n))
+        return
+    }
+    let wide = e.widen(s)
+    patches.push(Patch { at: wide.start(), removed: 0, text: mark.clone(), pushes: true })
+    for f in e.fragments.items {
+        // Lo que ya tenía el estilo dentro de la selección pasa a tenerlo por fuera.
+        if f.is_closed() && f.style == style && f.from >= wide.start() && f.to <= wide.end() {
+            patches.push(Patch { at: f.from, removed: f.open - f.from, text: "", pushes: true })
+            patches.push(Patch { at: f.close, removed: f.to - f.close, text: "", pushes: true })
+        }
+    }
+    patches.push(Patch { at: wide.end(), removed: 0, text: mark.clone(), pushes: false })
+    patches.sort_by { a, b => a.at.cmp(b.at) }
+    e.apply_patches(patches, if was_empty { e.selection } else { e.facing(wide) })
+}
+
+/// `s` en el mismo sentido que la selección actual.
+priv fn Editor.facing(e: Editor, s: bemd_core.Selection) -> bemd_core.Selection {
+    if e.selection.anchor > e.selection.head { bemd_core.Selection { anchor: s.end(), head: s.start() } } else { s }
+}
+
+/// Asteriscos seguidos delante o detrás de `at`.
+priv fn Editor.stars(e: Editor, at: u64, after: bool) -> u64 {
+    let n: u64 = 0
+    if after {
+        while at + n < e.doc.buffer.len() && e.doc.buffer.byte(at + n) == '*' { n += 1 }
+    } else {
+        while n < at && e.doc.buffer.byte(at - n - 1) == '*' { n += 1 }
+    }
+    n
+}
+
+/// `[texto](url)` con `url` seleccionado, para escribir la dirección encima. Dentro de un enlace,
+/// selecciona su dirección.
+priv fn Editor.link(mut e: Editor) {
+    let .Some(s) = e.target() else { return }
+    if e.enclosing(bemd_core.LINK, s) is .Some(f) {
+        if f.to - f.close > 2 && e.doc.buffer.byte(f.close + 1) == '(' {
+            e.select(bemd_core.Selection { anchor: f.close + 2, head: f.to - 1 }, false)
+        }
+        return
+    }
+    let wide = if s.is_empty() { s } else { e.widen(s) }
+    let text = std.bytes.Bytes.new()
+    text.push_str("[")
+    e.doc.buffer.copy_into(wide.start(), wide.end(), mut text)
+    text.push_str("](url)")
+    let end = wide.start() + text.len()
+    e.edit_alone(wide.start(), wide.end() - wide.start(), text, bemd_core.Selection { anchor: end - 4, head: end - 1 })
+}
+
+// ---- Listas ----
+
+/// Lo que abre un elemento de lista en un renglón.
+@derive(Copy)
+priv struct Item {
+    /// Bytes de sangría.
+    indent: u64
+    /// Dónde acaba `-` o `1.`.
+    marker: u64
+    /// Dónde empieza el texto, detrás de la casilla si la hay.
+    content: u64
+    number: Option<u64>
+    checkbox: bool
+    /// No hay texto.
+    empty: bool
+}
+
+priv fn item_of(line: [u8]) -> Option<Item> {
+    let n = line.len()
+    let indent: u64 = 0
+    while indent < n && (line[indent] == ' ' || line[indent] == '\t') { indent += 1 }
+    if indent == n { return .None }
+    let i = indent
+    let number: Option<u64> = .None
+    if line[i] == '-' || line[i] == '*' || line[i] == '+' {
+        i += 1
+    } else {
+        let value: u64 = 0
+        while i < n && i < indent + 9 && line[i] >= '0' && line[i] <= '9' {
+            value = value * 10 + (line[i] - '0').to_u64()
+            i += 1
+        }
+        if i == indent || i == n || line[i] != '.' && line[i] != ')' { return .None }
+        number = .Some(value)
+        i += 1
+    }
+    let marker = i
+    while i < n && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    if i == marker && i < n { return .None }
+    // Con cinco espacios o más es código con sangría: solo el primero es del marcador.
+    let content = if i - marker > 4 { marker + 1 } else { i }
+    let checkbox = content + 3 <= n && line[content] == '[' && line[content + 2] == ']' && (content + 3 == n || line[content + 3] == ' ')
+        && (line[content + 1] == ' ' || line[content + 1] == 'x' || line[content + 1] == 'X')
+    if checkbox { content = std.num.min(content + 4, n) }
+    let end = content
+    while end < n && (line[end] == ' ' || line[end] == '\t') { end += 1 }
+    .Some(Item { indent, marker, content, number, checkbox, empty: end == n })
+}
+
+/// `Enter`: en una lista abre el elemento siguiente, y en uno vacío la cierra.
+priv fn Editor.break_line(mut e: Editor) {
+    let s = e.selection
+    let at = s.start()
+    let line = bemd_core.Selection.line_at(e.doc.buffer, at)
+    let text = e.bytes(line.start(), line.end())
+    let listed = e.doc.blocks.get(e.doc.blocks.find(at).index).kind is .List
+    let item: Option<Item> = if listed { item_of(text) } else { .None }
+    let .Some(it) = item else { return e.insert(e.newline()) }
+    if at < line.start() + it.content { return e.insert(e.newline()) }
+    if it.empty && s.is_empty() {
+        // Sin una línea vacía en medio, lo que se escriba seguiría siendo del elemento anterior.
+        let from = line.start()
+        let glued = from > 0 && !bemd_core.Selection.line_at(e.doc.buffer, from - 1).is_empty()
+        let gap = if glued { e.newline() } else { "" }
+        e.edit_alone(from, line.end() - from, gap, bemd_core.Selection.at(from + gap.len()))
+        return
+    }
+    let next = std.bytes.Bytes.new()
+    next.push_str(e.newline())
+    next.push_bytes(text.view_of()[0..it.indent])
+    if it.number is .Some(n) {
+        next.push_u64(n + 1)
+        next.push_byte(text[it.marker - 1])
+    } else {
+        next.push_byte(text[it.indent])
+    }
+    let gap = it.marker
+    while gap < it.content && (text[gap] == ' ' || text[gap] == '\t') { gap += 1 }
+    if gap == it.marker { next.push_byte(' ') } else { next.push_bytes(text.view_of()[it.marker..gap]) }
+    if it.checkbox { next.push_str("[ ] ") }
+    e.insert(next)
+}
+
+const INDENT: str = "  "
+
+/// `Tab` y `Shift+Tab`: cambian la sangría de los renglones seleccionados o del elemento de lista.
+/// Fuera de una lista y en un solo renglón, `Tab` escribe cuatro espacios.
+priv fn Editor.indent(mut e: Editor, out: bool) {
+    let s = e.selection
+    let listed = e.doc.blocks.get(e.doc.blocks.find(s.start()).index).kind is .List
+    let from = bemd_core.Selection.line_at(e.doc.buffer, s.start()).start()
+    // Una selección que acaba al principio de un renglón no lo incluye.
+    let last = if s.end() > s.start() && e.doc.buffer.byte(s.end() - 1) == '\n' { s.end() - 1 } else { s.end() }
+    let end = std.num.max(bemd_core.Selection.line_at(e.doc.buffer, last).end(), from)
+    let text = e.bytes(from, end)
+    let single = !text.contains('\n')
+    if !out && single && (!listed || text.len() == 0) { return e.insert("    ") }
+
+    let patches: Vec<Patch> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let stop = std.bytes.next_line(text, mut at)
+        if stop == start { continue }
+        if !out {
+            patches.push(Patch { at: from + start, removed: 0, text: INDENT.clone(), pushes: true })
+            continue
+        }
+        let n: u64 = 0
+        while start + n < stop && n < INDENT.len() && text[start + n] == ' ' { n += 1 }
+        if n == 0 && text[start] == '\t' { n = 1 }
+        if n > 0 { patches.push(Patch { at: from + start, removed: n, text: "", pushes: true }) }
+    }
+    e.apply_patches(patches, s)
+}
+
 /// Dibuja el estado actual, sin presentarlo.
 pub fn Editor.render(mut e: Editor) needs { Platform, bemd_render.Shaper, bemd_render.Painter } {
+    e.view.set_selection(e.selection.anchor, e.selection.head)
     e.view.render(e.doc, e.selection.head, e.preedit)
 }
