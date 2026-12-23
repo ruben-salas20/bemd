@@ -34,6 +34,11 @@ pub const EV_MOUSE_MOVE: u32 = 8
 pub const EV_WHEEL: u32 = 9
 pub const EV_DROP_FILE: u32 = 10
 pub const EV_GPU_RESET: u32 = 11
+/// La ruta elegida está en `event_text`. Vacía, se canceló; con `key == 1`, el diálogo falló.
+pub const EV_DIALOG_OPEN: u32 = 12
+pub const EV_DIALOG_SAVE: u32 = 13
+/// Algo pasó con el archivo vigilado. Puede ser un guardado propio: lo aclara `FileTracker.check`.
+pub const EV_FILE_CHANGED: u32 = 14
 
 pub const KEY_BACKSPACE: u32 = 0x100
 pub const KEY_DELETE: u32 = 0x101
@@ -65,6 +70,12 @@ pub extern service Platform {
     fn event_text(mut out: [u8]) -> u32 = "bp_event_text"
     fn text_area(x: f32, y: f32, h: f32) = "bp_text_area"
     fn inject(kind: u32, key: u32, mods: u32, text: [u8]) = "bp_inject"
+    fn clipboard_get(mut out: [u8]) -> u32 = "bp_clipboard_get"
+    fn clipboard_set(text: [u8]) -> i32 = "bp_clipboard_set"
+    fn dialog_open(default_dir: [u8]) = "bp_dialog_open"
+    fn dialog_save(default_path: [u8]) = "bp_dialog_save"
+    fn watch_file(path: [u8]) -> i32 = "bp_watch_file"
+    fn unwatch_file() = "bp_unwatch_file"
     fn shape(slot: u32, text: [u8], runs: [bemd_render.Run], para: bemd_render.Para, mut out: bemd_render.Extent) = "bp_shape"
     fn caret(slot: u32, at: u32, mut out: bemd_render.Rect) = "bp_caret"
     fn hit(slot: u32, x: f32, y: f32) -> u32 = "bp_hit"
@@ -124,6 +135,34 @@ pub fn driver_name() -> str needs { Platform } {
     let n = Platform.driver(mut buf.slice_mut(0, 96))
     std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
 }
+
+/// El texto del último evento leído. Hay que pedirlo antes de leer otro.
+pub fn event_string(ev: Event) -> str needs { Platform } {
+    let n = ev.text_len.to_u64()
+    let buf = std.bytes.Bytes.zeroed(n)
+    let _ = Platform.event_text(mut buf.slice_mut(0, n))
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Texto del portapapeles, vacío si no hay. `.None` si no es UTF-8: insertarlo dañaría el archivo.
+pub fn clipboard_text() -> Option<str> needs { Platform } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    loop {
+        let room = buf.len()
+        let n = Platform.clipboard_get(mut buf.slice_mut(0, room)).to_u64()
+        // Si creció entre dos lecturas, se pide otra vez.
+        if n > room {
+            buf.resize(n, 0)
+            continue
+        }
+        buf.resize(n, 0)
+        if !std.bytes.is_valid_utf8(buf.view_of()) { return .None }
+        return .Some(std.text.from_utf8_lossy(buf.view_of()))
+    }
+}
+
+/// Falso si no se pudo copiar; `last_error` dice por qué.
+pub fn set_clipboard(text: [u8]) -> bool needs { Platform } { Platform.clipboard_set(text) == 0 }
 
 pub fn window_size() -> Window needs { Platform } {
     let w = Window {}

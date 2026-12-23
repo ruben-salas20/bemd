@@ -1,11 +1,20 @@
 #include "bemd_platform.h"
 
 #include <SDL3/SDL.h>
+#include <errno.h>
 #include <math.h>
 #include <pango/pangocairo.h>
+#include <poll.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(BpWindow) == 12 && sizeof(BpEvent) == 32, "espejo de ffi.blood");
+_Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 && offsetof(BpEvent, cursor) == 28,
+               "espejo de ffi.blood");
+_Static_assert(BP_EV_DROP_FILE == 10 && BP_EV_GPU_RESET == 11 && BP_EV_DIALOG_OPEN == 12 && BP_EV_DIALOG_SAVE == 13 &&
+                   BP_EV_FILE_CHANGED == 14, "constantes EV_* de ffi.blood");
 _Static_assert(sizeof(BpPara) == 28 && sizeof(BpRun) == 28, "espejo de style.blood");
 _Static_assert(sizeof(BpExtent) == 12 && sizeof(BpRect) == 16, "espejo de layout.blood");
 _Static_assert(sizeof(BpDraw) == 32, "espejo de scene.blood");
@@ -49,6 +58,16 @@ static struct {
     char error[256];
 } g;
 
+/* Fuera de `g`: también los usan el hilo que vigila y el de los diálogos. */
+static Uint32 app_event; /* tipo de SDL para los eventos propios; user.code es el BP_EV_* */
+static SDL_AtomicInt change_queued;
+
+static struct {
+    SDL_Thread *thread;
+    int inotify, stop;
+    char *name; /* nombre del archivo dentro de su carpeta */
+} watcher;
+
 static const char *const FAMILIES[] = {
     "Noto Serif Display", "Noto Serif", "Adwaita Sans", "JetBrainsMono Nerd Font"};
 
@@ -77,6 +96,8 @@ static int32_t open_window(const char *title, int w, int h) {
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     if (g.flags & BP_OFFSCREEN) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!SDL_Init(SDL_INIT_VIDEO)) return fail("SDL_Init", SDL_GetError());
+    app_event = SDL_RegisterEvents(1);
+    if (!app_event) return fail("SDL_RegisterEvents", SDL_GetError());
 
     SDL_WindowFlags wf = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (g.flags & BP_HIDDEN) wf |= SDL_WINDOW_HIDDEN;
@@ -126,7 +147,16 @@ int32_t bp_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, fl
     return 0;
 }
 
+/* Los eventos propios sin leer guardan texto con g_strdup. */
+static void drop_app_events(void) {
+    SDL_Event e;
+    while (app_event && SDL_PeepEvents(&e, 1, SDL_GETEVENT, app_event, app_event) == 1) g_free(e.user.data1);
+    SDL_SetAtomicInt(&change_queued, 0);
+}
+
 void bp_close(void) {
+    bp_unwatch_file();
+    if (g.window) drop_app_events();
     for (int i = 0; i < BP_SLOTS; i++)
         if (g.slots[i].layout) g_object_unref(g.slots[i].layout);
     for (int i = 0; i < g.ndescs; i++) pango_font_description_free(g.descs[i].desc);
@@ -203,10 +233,43 @@ static void set_text(BpEvent *out, const char *s) {
     out->text_len = (uint32_t)g.event_text->len;
 }
 
+/* `text` pasa a ser del evento. Se puede llamar desde cualquier hilo: despierta a SDL_WaitEvent. */
+static bool push_app_event(uint32_t kind, char *text, bool failed) {
+    SDL_Event e = {0};
+    e.type = app_event;
+    e.user.code = (Sint32)kind;
+    e.user.data1 = text;
+    e.user.data2 = failed ? &app_event : NULL;
+    bool ok = SDL_PushEvent(&e);
+    if (!ok) g_free(text);
+    return ok;
+}
+
+static void push_file_changed(void) {
+    /* Con uno en la cola basta: quien lo lea mirará el archivo tal como esté entonces. */
+    if (SDL_SetAtomicInt(&change_queued, 1)) return;
+    if (!push_app_event(BP_EV_FILE_CHANGED, NULL, false)) SDL_SetAtomicInt(&change_queued, 0);
+}
+
+static void translate_app_event(const SDL_UserEvent *e, BpEvent *out) {
+    out->kind = (uint32_t)e->code;
+    if (out->kind == BP_EV_FILE_CHANGED) SDL_SetAtomicInt(&change_queued, 0);
+    if (e->data2) {
+        out->key = 1;
+        fail("diálogo de archivos", e->data1);
+    }
+    set_text(out, e->data2 ? NULL : e->data1);
+    g_free(e->data1);
+}
+
 static bool translate(const SDL_Event *e, BpEvent *out) {
     float d = g.window ? SDL_GetWindowPixelDensity(g.window) : 1.0f;
     if (d <= 0) d = 1.0f;
     *out = (BpEvent){.cursor = -1};
+    if (app_event && e->type == app_event) {
+        translate_app_event(&e->user, out);
+        return true;
+    }
     switch (e->type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: out->kind = BP_EV_QUIT; return true;
@@ -289,7 +352,7 @@ void bp_text_area(float x, float y, float h) {
 
 void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, size_t len) {
     /* SDL no copia el texto: debe vivir hasta que se lea el evento. */
-    static char ring[16][64];
+    static char ring[16][4096]; /* cabe una ruta */
     static unsigned at;
     char *t = ring[at++ % SDL_arraysize(ring)];
     if (len >= sizeof ring[0]) len = sizeof ring[0] - 1;
@@ -314,10 +377,151 @@ void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, 
         e.key.key = key_to_sdl(key);
         e.key.mod = (mods & BP_SHIFT ? SDL_KMOD_LSHIFT : 0) | (mods & BP_CTRL ? SDL_KMOD_LCTRL : 0) |
                     (mods & BP_ALT ? SDL_KMOD_LALT : 0);
+    } else if (kind == BP_EV_DROP_FILE) {
+        e.type = SDL_EVENT_DROP_FILE;
+        e.drop.windowID = id;
+        e.drop.data = t;
+    } else if (kind == BP_EV_DIALOG_OPEN || kind == BP_EV_DIALOG_SAVE) {
+        push_app_event(kind, g_strdup(t), key == 1);
+        return;
+    } else if (kind == BP_EV_FILE_CHANGED) {
+        push_file_changed();
+        return;
     } else {
         return;
     }
     SDL_PushEvent(&e);
+}
+
+/* ---- portapapeles y diálogos ---- */
+
+uint32_t bp_clipboard_get(uint8_t *out, size_t cap) {
+    char *text = SDL_GetClipboardText();
+    if (!text) return 0;
+    size_t n = strlen(text);
+    if (n > UINT32_MAX) n = 0;
+    copy_out(text, n, out, cap);
+    SDL_free(text);
+    return (uint32_t)n;
+}
+
+int32_t bp_clipboard_set(const uint8_t *text, size_t len) {
+    if (len && memchr(text, 0, len)) return fail("portapapeles", "el texto contiene un byte nulo");
+    char *t = g_strndup((const char *)text, len);
+    bool ok = SDL_SetClipboardText(t);
+    g_free(t);
+    return ok ? 0 : fail("SDL_SetClipboardText", SDL_GetError());
+}
+
+/* Deben seguir vivos hasta que responda el diálogo. */
+static const SDL_DialogFileFilter FILTERS[] = {{"Markdown", "md;markdown"}, {"Todos los archivos", "*"}};
+
+/* SDL puede llamarla desde otro hilo: aquí no se toca `g`. */
+static void SDLCALL dialog_done(void *kind, const char *const *files, int filter) {
+    (void)filter;
+    const char *text = !files ? SDL_GetError() : files[0] ? files[0] : "";
+    push_app_event((uint32_t)(uintptr_t)kind, g_strdup(text), !files);
+}
+
+void bp_dialog_open(const uint8_t *default_dir, size_t len) {
+    void *kind = (void *)(uintptr_t)BP_EV_DIALOG_OPEN;
+    const char *none[] = {NULL};
+    if (g.flags & BP_OFFSCREEN) return dialog_done(kind, none, -1);
+    /* Para SDL, solo lo que acaba en / es una carpeta. */
+    char *dir = len ? g_strdup_printf("%.*s%s", (int)len, (const char *)default_dir,
+                                      default_dir[len - 1] == '/' ? "" : "/") : NULL;
+    SDL_ShowOpenFileDialog(dialog_done, kind, g.window, FILTERS, SDL_arraysize(FILTERS), dir, false);
+    g_free(dir);
+}
+
+void bp_dialog_save(const uint8_t *default_path, size_t len) {
+    void *kind = (void *)(uintptr_t)BP_EV_DIALOG_SAVE;
+    const char *none[] = {NULL};
+    if (g.flags & BP_OFFSCREEN) return dialog_done(kind, none, -1);
+    char *path = len ? g_strndup((const char *)default_path, len) : NULL;
+    SDL_ShowSaveFileDialog(dialog_done, kind, g.window, FILTERS, SDL_arraysize(FILTERS), path);
+    g_free(path);
+}
+
+/* ---- vigilancia del archivo ---- */
+
+/* Sin IN_MODIFY ni IN_CREATE: avisarían con el archivo a medio escribir. */
+enum {
+    WATCH_FOLDER = IN_DELETE_SELF | IN_MOVE_SELF,
+    WATCH_MASK = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | WATCH_FOLDER | IN_ONLYDIR,
+};
+
+/* Vacía inotify. Verdadero si algo afecta al archivo. */
+static bool drain_inotify(void) {
+    _Alignas(struct inotify_event) char buf[4096];
+    bool hit = false;
+    for (;;) {
+        ssize_t n = read(watcher.inotify, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return hit;
+        for (char *p = buf; p < buf + n;) {
+            const struct inotify_event *e = (const struct inotify_event *)p;
+            /* Con la cola desbordada no se sabe qué se perdió: mejor mirar de más. */
+            if (e->mask & (IN_Q_OVERFLOW | WATCH_FOLDER) || (e->len && !strcmp(e->name, watcher.name))) hit = true;
+            p += sizeof *e + e->len;
+        }
+    }
+}
+
+static int SDLCALL watch_loop(void *unused) {
+    (void)unused;
+    struct pollfd fds[] = {{.fd = watcher.stop, .events = POLLIN}, {.fd = watcher.inotify, .events = POLLIN}};
+    for (;;) {
+        if (poll(fds, SDL_arraysize(fds), -1) < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (fds[0].revents) return 0;
+        if (drain_inotify()) push_file_changed();
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+    }
+}
+
+static void free_watcher(void) {
+    if (watcher.inotify >= 0) close(watcher.inotify);
+    if (watcher.stop >= 0) close(watcher.stop);
+    g_free(watcher.name);
+    memset(&watcher, 0, sizeof watcher);
+}
+
+void bp_unwatch_file(void) {
+    if (!watcher.thread) return;
+    uint64_t one = 1;
+    while (write(watcher.stop, &one, sizeof one) < 0 && errno == EINTR) {}
+    SDL_WaitThread(watcher.thread, NULL);
+    free_watcher();
+}
+
+static int32_t watch_failed(const char *what, const char *why) {
+    int32_t rc = fail(what, why);
+    free_watcher();
+    return rc;
+}
+
+int32_t bp_watch_file(const uint8_t *path, size_t len) {
+    bp_unwatch_file();
+    if (!g.window) return fail("bp_watch_file", "no hay ventana abierta");
+    if (!len || path[len - 1] == '/') return fail("bp_watch_file", "la ruta no nombra un archivo");
+    watcher.inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    watcher.stop = eventfd(0, EFD_CLOEXEC);
+    if (watcher.inotify < 0 || watcher.stop < 0) return watch_failed("inotify", g_strerror(errno));
+
+    char *file = g_strndup((const char *)path, len);
+    char *dir = g_path_get_dirname(file);
+    watcher.name = g_path_get_basename(file);
+    int wd = inotify_add_watch(watcher.inotify, dir, WATCH_MASK);
+    int why = errno;
+    g_free(dir);
+    g_free(file);
+    if (wd < 0) return watch_failed("inotify", g_strerror(why));
+
+    watcher.thread = SDL_CreateThread(watch_loop, "bemd-inotify", NULL);
+    return watcher.thread ? 0 : watch_failed("SDL_CreateThread", SDL_GetError());
 }
 
 /* ---- composición ---- */
