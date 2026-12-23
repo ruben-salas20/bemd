@@ -19,19 +19,37 @@ pub const MARCADOR: u32 = 0xcf6377ff
 pub const COAGULO: u32 = 0x7a1020ff
 pub const SELECCION: u32 = 0x3d121aff
 pub const HALLAZGO: u32 = 0x5c1a26ff
-pub const CODIGO_EN_LINEA: u32 = 0xf0b8b0ff
-pub const CODIGO: u32 = 0xd8d5cfff
-pub const CLAVE_YAML: u32 = 0xd1bc8cff
+
+// Estados. El error usa ARTERIAL y lleva siempre texto.
 pub const CORRECTO: u32 = 0x8fb573ff
 pub const AVISO: u32 = 0xd1bc8cff
 
-/// Barra y etiqueta de cada callout de GitHub.
+// Callouts de GitHub: barra y etiqueta.
+pub const NOTA: u32 = 0x7d98b8ff
+pub const CONSEJO: u32 = CORRECTO
+pub const IMPORTANTE: u32 = 0xc46b88ff
+pub const ADVERTENCIA: u32 = AVISO
+pub const PRECAUCION: u32 = ARTERIAL
+
+// Código y frontmatter. Los tonos por lenguaje los usará `pkg/syntax` en la fase 3.
+pub const CODIGO: u32 = 0xd8d5cfff
+pub const CODIGO_EN_LINEA: u32 = 0xf0b8b0ff
+pub const CLAVE_YAML: u32 = 0xd1bc8cff
+pub const TONO_PALABRA_CLAVE: u32 = ENLACE
+pub const TONO_TIPO: u32 = CLAVE_YAML
+pub const TONO_CADENA: u32 = 0xe0876cff
+pub const TONO_NUMERO: u32 = 0xc98aa0ff
+pub const TONO_FUNCION: u32 = HUESO_VIVO
+pub const TONO_COMENTARIO: u32 = CENIZA
+pub const TONO_ANADIDO: u32 = CORRECTO
+pub const TONO_QUITADO: u32 = ENLACE
+
 pub fn callout_color(tone: bemd_core.CalloutTone) -> u32 {
     match tone {
-        .Note => 0x7d98b8ff
-        .Tip => CORRECTO
-        .Important => 0xc46b88ff
-        .Warning => AVISO
-        .Caution => ARTERIAL
+        .Note => NOTA
+        .Tip => CONSEJO
+        .Important => IMPORTANTE
+        .Warning => ADVERTENCIA
+        .Caution => PRECAUCION
     }
 }

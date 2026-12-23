@@ -1,0 +1,137 @@
+namespace bemd_render
+
+priv layer NoGpu: Painter {
+    fn paint(slot: u32, pad: f32, y0: u32, w: u32, h: u32) {}
+    fn page(page: u32, w: u32, h: u32) {}
+    fn upload(page: u32, x: u32, y: u32, w: u32, h: u32) {}
+    fn draw(draws: [Draw], clear: u32) {}
+}
+
+/// Celdas ocupadas, tras comprobar que los tramos cubren cada página sin solaparse.
+priv fn used(a: Atlas) -> u32 needs { std.test.Asserts } {
+    let total: u32 = 0
+    let at: u32 = 0
+    while at < CELLS {
+        let c = a.cells[at.to_u64()]
+        assert c.span > 0 && at / PAGE_CELLS == (at + c.span - 1) / PAGE_CELLS
+        if c.id != 0 { total += c.span }
+        at += c.span
+    }
+    assert at == CELLS
+    total
+}
+
+/// Llena el atlas con 16 franjas de 512 px.
+priv fn full(mut a: Atlas) -> Vec<Strip> needs { Painter, std.test.Asserts } {
+    let out: Vec<Strip> = []
+    for _ in 0..16 {
+        let s = a.alloc(900, 512)
+        assert s.is_some()
+        if s is .Some(x) { out.push(x) }
+    }
+    out
+}
+
+test "el atlas reutiliza el hueco más ajustado y une los contiguos" {
+    provide { NoGpu } {
+        let a = Atlas.new(900)
+        let s = full(mut a)
+        assert used(a) == CELLS && s[15].page == 3
+        a.release(s[2])
+        a.release(s[3])
+        // Los dos huecos seguidos valen por uno de 1024.
+        assert a.alloc(700, 1000) is .Some(x) && x.page == 0 && x.y == 1024 && x.w == 700 && x.h == 1000
+        assert used(a) == CELLS
+
+        a.release(s[9])
+        assert a.alloc(2000, 100) is .Some(x) && x.page == 2 && x.y == 512 && x.w == 900
+        assert a.alloc(10, 40) is .Some(x) && x.y == 512 + 128
+        assert a.alloc(10, 2049) is .None
+    }
+}
+
+test "al llenarse, el atlas desaloja primero la franja que lleva más tiempo sin verse" {
+    provide { NoGpu } {
+        let a = Atlas.new(900)
+        let s = full(mut a)
+        a.begin_frame()
+        // Se ven todas menos la 5 y la 11; la 11, un fotograma después.
+        for i in 0..16u64 { if i != 5 && i != 11 { assert a.touch(s[i]) } }
+        a.begin_frame()
+        a.touch(s[11])
+        a.begin_frame()
+        assert a.alloc(900, 512) is .Some(x) && x.page == s[5].page && x.y == s[5].y
+        assert !a.holds(s[5]) && !a.touch(s[5])
+        for i in 0..16u64 { if i != 5 { assert a.holds(s[i]) } }
+        // Después, por orden de uso: la 0 y la 1.
+        assert a.alloc(900, 512) is .Some(x) && x.y == s[0].y && x.page == 0
+        assert a.alloc(900, 512) is .Some(x) && x.y == s[1].y && x.page == 0
+        assert a.holds(s[11])
+        // Soltar una franja desalojada no toca a la que ocupa su sitio.
+        a.release(s[5])
+        assert used(a) == CELLS
+    }
+}
+
+test "lo que se ve en el fotograma en curso no se desaloja" {
+    provide { NoGpu } {
+        let a = Atlas.new(900)
+        let s = full(mut a)
+        a.begin_frame()
+        for i in 0..15u64 { a.touch(s[i]) }
+        assert a.alloc(900, 512) is .Some(x) && x.y == s[15].y && x.page == 3
+        assert a.alloc(900, 32) is .None
+        a.begin_frame()
+        assert a.alloc(900, 32).is_some()
+    }
+}
+
+test "miles de peticiones al azar no pierden sitio y dan siempre el mismo reparto" (seed: u64) {
+    provide { NoGpu } {
+        let a = Atlas.new(900)
+        let b = Atlas.new(900)
+        let live: Vec<Strip> = []
+        let rng = seed * 104729 + 7
+        for step in 0..3000u64 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            if step % 20 == 0 {
+                a.begin_frame()
+                b.begin_frame()
+            }
+            if live.len() > 0 && rng / 64 % 3 == 0 {
+                let s = live[rng / 256 % live.len()]
+                if rng / 1024 % 2 == 0 {
+                    a.release(s)
+                    b.release(s)
+                } else {
+                    assert a.touch(s) == b.touch(s)
+                }
+            } else {
+                let h = (rng / 512 % 512).to_u32() + 1
+                let x = a.alloc(900, h)
+                let y = b.alloc(900, h)
+                // 20 franjas por fotograma caben de sobra.
+                assert x is .Some(p) && y is .Some(q) && p.page == q.page && p.y == q.y && p.id == q.id
+                if x is .Some(p) { live.push(p) }
+            }
+            live.retain { s => a.holds(s) }
+        }
+        let cells: u32 = 0
+        for s in live { cells += (s.h + STEP - 1) / STEP }
+        assert used(a) == cells
+        for s in live { a.release(s) }
+        assert used(a) == 0
+        assert a.alloc(900, 2048) is .Some(s) && s.page == 0 && s.y == 0
+    }
+}
+
+test "perder las texturas invalida las franjas y vuelve a crear las páginas" {
+    provide { NoGpu } {
+        let a = Atlas.new(900)
+        let s = full(mut a)
+        a.forget(1200)
+        assert used(a) == 0 && a.created == 0 && !a.holds(s[0])
+        assert a.alloc(2000, 512) is .Some(x) && x.w == 1200 && x.y == 0
+        assert a.created == 1 && !a.holds(s[0])
+    }
+}

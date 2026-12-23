@@ -12,9 +12,10 @@ priv layer GridShaper: Shaper {
     fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>) {
         out.push(Rect { x: from.to_f32() * 10.0, y: 0.0, w: (to - from).to_f32() * 10.0, h: 20.0 })
     }
+    /// No recuerda el texto: como si todo estuviera en la última línea.
     fn lines(slot: u32, count: u32, mut out: Vec<u32>) {
         out.clear()
-        for i in 0..count { out.push(i * 4) }
+        for _ in 0..count { out.push(0) }
     }
 }
 
@@ -44,12 +45,12 @@ test "editar un bloque recompone solo ese bloque" {
         let d = bemd_core.Document.from_bytes("# Uno\n\nPárrafo.\n\nOtro.\n")
         let v = View.new(1920.0, 1200.0, 1.25)
         v.render(d, 2, "")
-        let kept = v.leaves[2].strips[0]
+        let kept = v.groups[2].leaves[0].strips[0]
         v.apply(d.splice(8, 0, "x"))
-        assert v.leaves[1].dirty && !v.leaves[0].dirty && !v.leaves[2].dirty
+        assert v.groups[1].stale && !v.groups[0].stale && !v.groups[2].stale
         v.render(d, 9, "")
-        assert !v.leaves[1].dirty
-        assert kept is .Some(a) && v.leaves[2].strips[0] is .Some(b) && a.y == b.y && a.page == b.page
+        assert !v.groups[1].stale && !v.groups[1].leaves[0].dirty
+        assert kept is .Some(a) && v.groups[2].leaves[0].strips[0] is .Some(b) && a.y == b.y && a.page == b.page
     }
 }
 
@@ -60,10 +61,10 @@ test "partir y unir párrafos mantiene una hoja por bloque" {
         v.render(d, 3, "")
         v.apply(d.splice(3, 0, "\n\n"))
         v.render(d, 5, "")
-        assert v.leaves.len() == 3 && d.blocks.len() == 3
+        assert v.groups.len() == 3 && d.blocks.len() == 3
         v.apply(d.splice(3, 2, ""))
         v.render(d, 3, "")
-        assert v.leaves.len() == 2 && d.blocks.len() == 2
+        assert v.groups.len() == 2 && d.blocks.len() == 2
     }
 }
 
@@ -88,22 +89,8 @@ test "un clic lleva al byte que toca, contando el prefijo oculto" {
         let v = View.new(1920.0, 1200.0, 1.25)
         v.render(d, 0, "")
         // La columna de 900 px empieza en (1920 - 900) / 2.
-        assert v.locate(d, 541.0, v.leaves[1].y + 5.0) == 14
-        assert v.locate(d, 510.0, v.leaves[0].y + 5.0) == 2
-    }
-}
-
-test "el atlas reutiliza el hueco liberado" {
-    provide { NoPainter } {
-        let a = Atlas.new(900)
-        let first = a.alloc(500, 300)
-        a.alloc(500, 300)
-        assert first is .Some(s) && s.y == 0
-        if first is .Some(s) { a.release(s) }
-        assert a.alloc(700, 310) is .Some(s) && s.y == 0 && s.w == 700 && s.h == 310
-        let full = false
-        for _ in 0..40 { if a.alloc(10, 512) is .None { full = true } }
-        assert full
+        assert v.locate(d, 541.0, v.groups[1].leaves[0].y + 5.0) == 14
+        assert v.locate(d, 510.0, v.groups[0].leaves[0].y + 5.0) == 2
     }
 }
 
@@ -121,4 +108,224 @@ test "la huella señala solo las líneas que cambian" {
     assert s.first == 1 && s.end == 2
     s.update("una des tras", [plain_run(para, 4, 7, HUESO)], true)
     assert s.first == 0 && s.end == 3
+}
+
+priv fn repeated(line: str, n: u64) -> str { std.text.repeat(line, n) }
+
+/// Rectángulos de un color en el último fotograma.
+priv fn boxes(v: View, color: u32) -> Vec<Draw> {
+    let out: Vec<Draw> = []
+    for x in v.draws { if x.page < 0 && x.color == color { out.push(x) } }
+    out
+}
+
+/// Pinta `text` a escala 1 con el cursor al final. La columna empieza en 100.
+priv fn shown(text: str) -> View needs { Shaper, Painter } {
+    let d = bemd_core.Document.from_bytes(text)
+    let v = View.new(920.0, 3000.0, 1.0)
+    v.render(d, d.buffer.len(), "")
+    v
+}
+
+test "un bloque de código largo se parte cada 64 líneas y una lista, por elementos" {
+    provide { GridShaper, NoPainter } {
+        let v = shown("```\n${repeated("x\n", 198)}```\n\nFin.")
+        let code = v.groups[0].leaves
+        assert code.len() == 4
+        let lines: u64 = 0
+        let at: u64 = 0
+        for leaf in code {
+            assert leaf.part.lines <= 64 && leaf.part.from == at
+            lines += leaf.part.lines.to_u64()
+            at += leaf.part.len
+        }
+        assert lines == 200 && at == 4 + 198 * 2 + 5
+        // Las hojas van seguidas, sin hueco: 22 px por línea.
+        assert code[1].y == code[0].y + (code[0].part.lines * 22).to_f32()
+
+        assert shown("```\n${repeated("x\n", 62)}```\n\nFin.").groups[0].leaves.len() == 1
+        assert shown("${repeated("- x\n", 300)}\nFin.").groups[0].leaves.len() == 300
+        assert shown("---\n${repeated("a: 1\n", 100)}---\n\nFin.").groups[0].leaves.len() == 2
+        assert shown("${repeated("> x\n", 100)}\nFin.").groups[0].leaves.len() == 2
+    }
+}
+
+test "editar un elemento o una línea solo recompone su hoja" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("- uno\n- dos\n- tres\n- cuatro\n")
+        let v = View.new(920.0, 2000.0, 1.0)
+        v.render(d, 10, "")
+        v.apply(d.splice(11, 0, "x"))
+        sync_leaves(mut v, d)
+        for i in 0..4u64 { assert v.groups[0].leaves[i].dirty == (i == 1) }
+
+        // Añadir un elemento deja los demás como estaban, aunque cambien de sitio.
+        v.render(d, 12, "")
+        v.apply(d.splice(12, 0, "\n- "))
+        sync_leaves(mut v, d)
+        assert v.groups[0].leaves.len() == 5
+        for i in 0..5u64 { assert v.groups[0].leaves[i].dirty == (i == 2) }
+        assert v.groups[0].leaves[4].part.from == d.buffer.len() - 9
+
+        // En un bloque largo, insertar una línea no desplaza los cortes de las demás hojas.
+        let c = bemd_core.Document.from_bytes("```\n${repeated("x\n", 400)}```\n")
+        let w = View.new(920.0, 20000.0, 1.0)
+        w.render(c, 0, "")
+        let before = w.groups[0].leaves.len()
+        w.apply(c.splice(300, 0, "nueva\n"))
+        sync_leaves(mut w, c)
+        let dirty: u64 = 0
+        for leaf in w.groups[0].leaves { if leaf.dirty { dirty += 1 } }
+        assert w.groups[0].leaves.len() - before <= 1 && dirty <= 2
+    }
+}
+
+test "el reparto en hojas cubre el bloque exacto tras ediciones al azar" (seed: u64) {
+    let pieces = ["\n", "- ", "> ", "  ", "```\n", "x", "1. ", "\n\n", "* a\n", "~~~\n", "\t", "\r\n"]
+    let rng = seed * 7919 + 13
+    provide { GridShaper, NoPainter } {
+        for base in ["```\n${repeated("linea\n", 150)}```\n", repeated("- a\n  1. b\n     c\n", 30), "> [!TIP]\n${repeated("> t\n", 90)}", "---\n${repeated("k: v\n", 90)}---\n"] {
+            let d = bemd_core.Document.from_bytes(base)
+            let v = View.new(920.0, 900.0, 1.0)
+            for _ in 0..60 {
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let at = rng / 64 % (d.buffer.len() + 1)
+                let removed = std.num.min(rng / 7 % 9 * (rng / 3 % 2), d.buffer.len() - at)
+                v.apply(d.splice(at, removed, pieces[rng / 32 % 12]))
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                v.render(d, rng / 16 % (d.buffer.len() + 1), "")
+                assert v.groups.len() == d.blocks.len()
+                for i in 0..v.groups.len() {
+                    let b = d.blocks.get(i)
+                    let at: u64 = 0
+                    for leaf in v.groups[i].leaves {
+                        let p = leaf.part
+                        assert p.from == at && p.prefix <= p.body && p.body <= p.len && p.lines <= 64
+                        assert p.first == (at == 0)
+                        at += p.len
+                    }
+                    assert at == b.len
+                }
+            }
+        }
+    }
+}
+
+test "una lista anidada da a cada elemento su nivel y su marca" {
+    let parts: Vec<Part> = []
+    let levels: Vec<u64> = []
+    let text = "- a\n  sigue\n  - b\n    3. no abre\n\n    3. c\n\n  otro párrafo de a\n- ```\n  - código\n  ```\n2) d\n- * * *\n-\n"
+    split_list(text, text.len() - 1, mut levels, mut parts)
+    let want: Vec<(str, u32, Mark)> = [
+        ("a\n  sigue", 1, .Bullet), ("b\n    3. no abre", 2, .Bullet), ("c", 3, .Number(3)), ("otro párrafo de a", 1, .None),
+        ("```\n  - código\n  ```", 1, .Bullet), ("d", 1, .Number(2)), ("* * *", 1, .Bullet), ("", 1, .Bullet),
+    ]
+    assert parts.len() == want.len()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        assert text[p.from + p.prefix..p.from + p.body] == want[i].0
+        assert p.depth == want[i].1 && p.mark == want[i].2
+    }
+}
+
+test "los marcadores de cita y la sangría de lista se ocultan en todas las líneas" {
+    let cuts: Vec<Cut> = []
+    let text = std.bytes.Bytes.new()
+    text.push_str("uno\n> dos\n>\n> > tres")
+    hide_line_starts(.Quote, 0, mut text, mut cuts)
+    assert (text.to_str() ?? "") == "uno\ndos\n\n> tres"
+    let m = TextMap { hidden: 2, shown: text.len(), cuts }
+    // Cada byte visible vuelve al suyo, y lo oculto lleva al principio de su línea.
+    for i in 0..text.len() + 1 { assert m.to_visible(m.to_source(i)) == i }
+    assert m.to_source(4) == 8 && m.to_visible(6) == 4 && m.to_visible(7) == 4 && m.to_visible(8) == 4
+
+    let item = std.bytes.Bytes.new()
+    item.push_str("a\n  b\n      c\nd")
+    let more: Vec<Cut> = []
+    hide_line_starts(.List, 2, mut item, mut more)
+    assert (item.to_str() ?? "") == "a\nb\n    c\nd"
+}
+
+test "un clic en una hoja del medio lleva a su byte, y las flechas cruzan de hoja en hoja" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("- abc\n- def\n  - ghi\n\nFin.")
+        let v = View.new(920.0, 900.0, 1.0)
+        v.render(d, 2, "")
+        let y1 = v.groups[0].leaves[1].y
+        let y2 = v.groups[0].leaves[2].y
+        // El texto empieza en 100 + 32 por nivel.
+        assert v.locate(d, 142.0, y1 + 5.0) == 9
+        assert v.locate(d, 184.0, y2 + 5.0) == 18
+
+        let at = v.vertical(d, 2, true)
+        assert at == 8
+        v.reveal_caret(true)
+        v.render(d, at, "")
+        // Un nivel más adentro, la misma columna cae al principio del texto.
+        assert v.vertical(d, at, true) == 16
+        assert v.vertical(d, at, false) == 2
+        assert v.line_edge(d, at, false) == 8
+    }
+}
+
+test "los adornos miden lo que dice la sección 2" {
+    provide { GridShaper, NoPainter } {
+        let h1 = shown("# T\n\nFin.")
+        let rule = boxes(h1, CARMESI)
+        assert rule.len() == 1 && rule[0].x == 100.0 && rule[0].w == 56.0 && rule[0].h == 3.0
+        assert rule[0].y == h1.groups[0].leaves[0].y + 54.0 + 10.0
+
+        // Una sola barra aunque la cita ocupe varias hojas.
+        let quote = shown("${repeated("> x\n", 70)}\nFin.")
+        let bar = boxes(quote, CARMESI)
+        assert bar.len() == 1 && bar[0].x == 100.0 && bar[0].w == 2.0 && bar[0].h == 70.0 * 30.0 - 2.0
+        // El texto, a 26 px de la barra; la franja lleva 6 de margen.
+        for x in quote.draws { if x.page == 0 && x.y == bar[0].y - 1.0 { assert x.x == 100.0 + 26.0 - 6.0 } }
+
+        for (name, color) in [("NOTE", NOTA), ("TIP", CONSEJO), ("IMPORTANT", IMPORTANTE), ("WARNING", ADVERTENCIA), ("CAUTION", PRECAUCION)] {
+            let callout = shown("> [!$name]\n> x\n\nFin.")
+            let mark = boxes(callout, color)
+            assert mark.len() > 0 && mark[0].x == 100.0 && mark[0].w == 2.0 && mark[0].h == 58.0
+        }
+
+        for text in ["```\nx\n```\n\nFin.", "---\na: 1\n---\n\nFin."] {
+            let v = shown(text)
+            let y = v.groups[0].leaves[0].y
+            let panel = boxes(v, SUPERFICIE)
+            assert panel[0].x == 80.0 && panel[0].w == 760.0 && panel[0].y == y - 16.0 && panel[0].h == 66.0 + 32.0
+            let border = boxes(v, COAGULO)
+            assert border[0].x == 80.0 && border[0].w == 2.0 && border[0].h == panel[0].h
+        }
+
+        let list = shown("- a\n  - b\n\nFin.")
+        let dots = boxes(list, CARMESI)
+        assert dots.len() == 2 && dots[0].w == 5.0 && dots[0].h == 5.0 && dots[1].x - dots[0].x == 32.0
+        assert dots[0].x > 100.0 && dots[0].x + 5.0 < 132.0
+        assert list.groups[0].leaves[1].y - list.groups[0].leaves[0].y == 34.0
+
+        let line = boxes(shown("a\n\n---\n\nFin."), COAGULO)
+        assert line.len() == 1 && line[0].w == 120.0 && line[0].h == 1.0 && line[0].x == 400.0
+
+        assert boxes(shown("a `b` c\n\nFin."), SUPERFICIE_ALTA).len() > 0
+    }
+}
+
+test "el frontmatter distingue claves de frases con dos puntos" {
+    let para = block_style(.Frontmatter).para
+    assert para.color == HUESO_MEDIO
+    let runs: Vec<Run> = []
+    let text = "---\nname: a\nd: >\n  usar: así\nm:\n  - tipo: b\n  una frase: no\n---"
+    line_runs(.Frontmatter, para, text, true, mut runs)
+    let keys: Vec<str> = []
+    for r in runs { if r.color == CLAVE_YAML { keys.push(text[r.from.to_u64()..r.to.to_u64()].clone()) } }
+    assert keys == ["name", "d", "m", "tipo"]
+}
+
+test "la paleta es la de la sección 2.1" {
+    assert [VACIO, PANEL, SUPERFICIE, SUPERFICIE_ALTA, LINEA] == [0x0a0a0affu32, 0x0e0d0cff, 0x141312ff, 0x1c1a18ff, 0x24211fff]
+    assert [HUESO_VIVO, HUESO, HUESO_MEDIO, CENIZA, CENIZA_BAJA] == [0xf2f2f2ffu32, 0xe3e1ddff, 0xc9c5beff, 0x9a958dff, 0x787570ff]
+    assert [CARMESI, ARTERIAL, ENLACE, MARCADOR, COAGULO] == [0xdc1f3affu32, 0xff4258ff, 0xff5a6cff, 0xcf6377ff, 0x7a1020ff]
+    assert [SELECCION, HALLAZGO, CORRECTO, AVISO] == [0x3d121affu32, 0x5c1a26ff, 0x8fb573ff, 0xd1bc8cff]
+    assert [NOTA, CONSEJO, IMPORTANTE, ADVERTENCIA, PRECAUCION] == [0x7d98b8ffu32, 0x8fb573ff, 0xc46b88ff, 0xd1bc8cff, 0xff4258ff]
+    assert [CODIGO, CODIGO_EN_LINEA, CLAVE_YAML, TONO_CADENA, TONO_NUMERO] == [0xd8d5cfffu32, 0xf0b8b0ff, 0xd1bc8cff, 0xe0876cff, 0xc98aa0ff]
 }
