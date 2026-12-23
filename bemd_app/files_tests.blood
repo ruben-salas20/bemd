@@ -1,0 +1,625 @@
+namespace bemd_app
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o7777
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn holds(path: str, text: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.slice.eq(std.sys.Fs.read(path)?.view_of(), text)
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Trunca y escribe sobre el mismo archivo, como hacen muchos programas.
+priv fn write_in_place(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// 0 si guardó; si no, el código del error.
+priv fn save_code(path: str, text: str) -> i32 needs { std.sys.Fs, std.os.Libc } {
+    try {
+        write_document(path, bemd_core.Buffer.from_bytes(text))?
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+test "guardar escribe los bytes exactos, sin temporales de sobra" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        for text in ["a\r\nb\r\n", "sin salto final", "", "\n", "\u{feff}# ñ\t \r\n\n€ 👩‍👩‍👧  ", "a\0b"] {
+            assert save_code(file, text) == 0
+            assert holds(file, text)?
+        }
+        // El hueco del búfer, en medio del texto.
+        let b = bemd_core.Buffer.from_bytes("uno\r\ntres")
+        b.splice(5, 0, "dós\r\n")
+        assert b.before().len() > 0 && b.after().len() > 0
+        write_document(file, b)?
+        assert holds(file, "uno\r\ndós\r\ntres")?
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "guardar conserva permisos y enlaces" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("lejos")?)?
+        let file = dir.join("lejos/real.md")?
+        for mode in [0o600u32, 0o640, 0o755, 0o666] {
+            std.os.replace_file_bytes_with_mode(file, "x", .RenameOnly, 0o600)?
+            set_mode(file, mode)?
+            assert save_code(file, "y") == 0
+            assert mode_of(file)? == mode
+        }
+
+        // Una cadena de enlaces relativos: se escribe al final y los enlaces siguen siéndolo.
+        let a = dir.join("a.md")?
+        let b = dir.join("b.md")?
+        std.os.symlink("b.md", a)?
+        std.os.symlink("lejos/real.md", b)?
+        assert save_code(a, "por el enlace") == 0
+        assert holds(file, "por el enlace")?
+        assert std.sys.Fs.lstat(a)?.kind == .Symlink && std.sys.Fs.lstat(b)?.kind == .Symlink
+
+        // Un enlace a algo que aún no existe lo crea.
+        let hanging = dir.join("colgado.md")?
+        std.os.symlink("lejos/nuevo.md", hanging)?
+        assert save_code(hanging, "nuevo") == 0
+        assert holds(dir.join("lejos/nuevo.md")?, "nuevo")?
+        assert std.sys.Fs.lstat(hanging)?.kind == .Symlink
+
+        // Un bucle de enlaces no tiene destino: falla y no se toca.
+        let looped = dir.join("bucle.md")?
+        std.os.symlink("bucle.md", looped)?
+        assert save_code(looped, "x") != 0
+        assert std.sys.Fs.lstat(looped)?.kind == .Symlink
+
+        assert save_code(dir.join("lejos")?, "x") == std.os.EISDIR
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Create, Write, Sync, Rename, SyncDir }
+
+/// El disco real, salvo que falla en un paso. Con `dead`, además nada de lo posterior ocurre,
+/// como si el proceso hubiera muerto ahí: ni siquiera se borra el temporal.
+priv layer Broken(stage: Stage, dead: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if stage == .Create { fail std.sys.io_of(std.os.EACCES, "") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if stage == .Write {
+            // El disco se llena a mitad de la escritura.
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+            fail std.sys.io_of(std.os.ENOSPC, "")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if stage == .Sync { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if stage == .Rename { fail std.sys.io_of(std.os.EXDEV, "") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if stage == .SyncDir { fail std.sys.io_of(std.os.EINVAL, "") }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if dead { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.remove_os(path)?
+    }
+    ..
+}
+
+priv fn save_broken(stage: Stage, dead: bool, path: str, text: str) -> i32 needs { std.sys.Fs, std.os.Libc } {
+    provide { Broken(stage, dead) } { save_code(path, text) }
+}
+
+test "si el guardado falla o se interrumpe en cualquier paso, el archivo anterior sigue entero" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        assert save_code(file, "lo de antes\r\n") == 0
+        let steps = [(Stage.Create, std.os.EACCES), (Stage.Write, std.os.ENOSPC), (Stage.Sync, std.os.EIO), (Stage.Rename, std.os.EXDEV)]
+        for (stage, code) in steps {
+            assert save_broken(stage, false, file, "lo nuevo, que no llega") == code
+            assert holds(file, "lo de antes\r\n")?
+            assert std.sys.Fs.list(dir.path())?.len() == 1
+        }
+        for (stage, _) in steps {
+            assert save_broken(stage, true, file, "lo nuevo, que no llega") != 0
+            assert holds(file, "lo de antes\r\n")?
+        }
+        // Los restos de una interrupción no estorban al siguiente guardado.
+        assert std.sys.Fs.list(dir.path())?.len() == 4
+        assert save_code(file, "por fin") == 0
+        assert holds(file, "por fin")?
+
+        // Si solo falla asegurar la carpeta, el archivo ya cambió: no es un error de guardado.
+        assert save_broken(.SyncDir, false, file, "publicado") == 0
+        assert holds(file, "publicado")?
+    }
+}
+
+test "una carpeta sin permiso de escritura no daña el archivo" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let locked = dir.join("cerrada")?
+        std.sys.Fs.create_dir(locked)?
+        let file = dir.join("cerrada/a.md")?
+        put(file, "intacto")?
+        set_mode(locked, 0o500)?
+        let code = save_code(file, "x")
+        set_mode(locked, 0o700)?
+        assert code == std.os.EACCES
+        assert holds(file, "intacto")?
+    }
+}
+
+test "no se abre lo que no es UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("malo.md")?
+        let latin1: Vec<u8> = [0x61, 0xf1, 0x6f]
+        let cut: Vec<u8> = [0x61, 0xe2, 0x82]
+        let surrogate: Vec<u8> = [0xed, 0xa0, 0x80]
+        for bad in [latin1, cut, surrogate] {
+            std.sys.Fs.write(file, bad)?
+            let refused = try {
+                read_document(file)?
+                false
+            } catch {
+                OpenError.NotText { path } => path == file
+                OpenError.Io { .. } => false
+            }
+            assert refused
+            assert holds(file, bad)?
+        }
+        let is_folder = try {
+            read_document(dir.path())?
+            false
+        } catch {
+            OpenError.Io { .. } => true
+            OpenError.NotText { .. } => false
+        }
+        assert is_folder
+    }
+}
+
+/// `check` como texto: lo recargado, o el estado en que queda.
+priv fn look(mut t: FileTracker, text: str, unsaved: bool) -> str needs { std.sys.Fs } {
+    match t.check(bemd_core.Buffer.from_bytes(text), unsaved) {
+        .Reload { bytes } => std.text.from_utf8_lossy(bytes)
+        .Keep => match t.state {
+            .Synced => "="
+            .Conflict => "conflicto"
+            .Missing => "falta"
+        }
+    }
+}
+
+test "los guardados propios no son cambios externos" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "uno")?
+        let t = FileTracker.new(file, "uno")
+        assert look(mut t, "uno", false) == "="
+        assert look(mut t, "uno y más", true) == "="
+
+        // Guardar y seguir tecleando antes de que llegue el aviso.
+        assert save_code(file, "dos") == 0
+        t.saved(bemd_core.Buffer.from_bytes("dos"))
+        assert look(mut t, "dos y pico", true) == "="
+
+        // Reescribir lo mismo, por ejemplo con `touch`, tampoco cuenta.
+        put(file, "dos")?
+        assert look(mut t, "dos y pico", true) == "="
+
+        // Alguien escribe entre nuestro guardado y el aviso: eso sí es ajeno.
+        assert save_code(file, "tres") == 0
+        t.saved(bemd_core.Buffer.from_bytes("tres"))
+        put(file, "ajeno")?
+        assert look(mut t, "tres y pico", true) == "conflicto"
+    }
+}
+
+test "un cambio externo se recarga sin ediciones y espera decisión con ellas" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "uno")?
+        let t = FileTracker.new(file, "uno")
+
+        // Mismo tamaño: el tamaño solo no basta para verlo.
+        put(file, "dos")?
+        assert look(mut t, "uno", false) == "dos"
+        assert look(mut t, "dos", false) == "="
+
+        // Con ediciones: conflicto, y no se va solo aunque lleguen más avisos.
+        put(file, "tres")?
+        assert look(mut t, "dos mío", true) == "conflicto"
+        assert look(mut t, "dos mío", true) == "conflicto"
+
+        // «Conservar lo mío»: se acepta esa versión, no las siguientes.
+        t.keep_mine()
+        assert look(mut t, "dos mío", true) == "="
+        put(file, "cuatro")?
+        assert look(mut t, "dos mío", true) == "conflicto"
+
+        // «Cargar lo del disco».
+        assert std.text.from_utf8_lossy(t.load_disk()?) == "cuatro"
+        assert look(mut t, "cuatro", false) == "="
+
+        // Si ya es igual a lo que se edita, no hay nada que decidir.
+        put(file, "cinco")?
+        assert look(mut t, "cinco", true) == "="
+
+        // Un cambio a algo que no es texto nunca se carga ni se pisa sin preguntar.
+        let bad: Vec<u8> = [0xff]
+        std.sys.Fs.write(file, bad)?
+        assert look(mut t, "cinco", false) == "conflicto"
+        let loaded = try {
+            t.load_disk()?
+            true
+        } catch { OpenError.NotText { .. } | OpenError.Io { .. } => false }
+        assert !loaded && t.state == .Conflict
+    }
+}
+
+test "un archivo borrado se avisa y no vacía el documento" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        // Uno que aún no se ha creado no falta.
+        let t = FileTracker.new(file, "")
+        assert look(mut t, "", false) == "="
+        put(file, "uno")?
+        assert look(mut t, "", false) == "uno"
+        std.sys.Fs.remove(file)?
+        assert look(mut t, "uno", false) == "falta"
+        put(file, "uno")?
+        assert look(mut t, "uno", false) == "="
+        std.sys.Fs.remove(file)?
+        assert look(mut t, "uno", false) == "falta"
+        put(file, "otro")?
+        assert look(mut t, "uno", false) == "otro"
+        assert t.state == .Synced
+    }
+}
+
+test "el autoguardado espera 800 ms sin teclear y está apagado de fábrica" {
+    let ms: u64 = 1_000_000
+    let t = FileTracker.new("a.md", "")
+    t.typed(1000 * ms, true)
+    assert t.autosave_wait(5000 * ms).is_none()
+    t.autosave_enabled = true
+    assert t.autosave_wait(1000 * ms) == .Some(800 * ms)
+    assert t.autosave_wait(1799 * ms) == .Some(ms)
+    assert t.autosave_wait(1800 * ms) == .Some(0)
+    // Cada tecla vuelve a empezar la cuenta.
+    t.typed(1500 * ms, true)
+    assert t.autosave_wait(1800 * ms) == .Some(500 * ms)
+    // Con un conflicto, o con el archivo borrado, decide la persona.
+    t.state = .Conflict
+    assert t.autosave_wait(9000 * ms).is_none()
+    t.state = .Missing
+    assert t.autosave_wait(9000 * ms).is_none()
+    t.state = .Synced
+    t.saved(bemd_core.Buffer.new())
+    assert t.autosave_wait(9000 * ms).is_none()
+    // Deshacer hasta lo guardado deja de contar.
+    t.typed(1000 * ms, true)
+    t.typed(1100 * ms, false)
+    assert t.autosave_wait(9000 * ms).is_none()
+}
+
+test "la diferencia entre dos textos los convierte y no parte letras" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let pieces = ["a", "b", "ñ", "é", "è", "€", "\r\n", "\n", "👩", " "]
+    for _ in 0..200 {
+        let old = ""
+        let new = ""
+        for _ in 0..rng.below(12) {
+            let p = pieces[rng.below(10)]
+            if rng.below(4) != 0 { old.push(p) }
+            if rng.below(4) != 0 { new.push(p) }
+        }
+        let b = bemd_core.Buffer.from_bytes(old)
+        b.splice(old.floor_char_boundary(old.len() / 2), 0, "")
+        let d = difference(b, new)
+        assert old.is_char_boundary(d.at) && old.is_char_boundary(d.at + d.removed)
+        assert new.is_char_boundary(d.at) && new.is_char_boundary(d.at + d.added)
+        b.splice(d.at, d.removed, new[d.at..d.at + d.added])
+        assert "${std.text.from_utf8_lossy(b.before())}${std.text.from_utf8_lossy(b.after())}" == new
+        for pos in 0..=old.len() { assert d.map(pos) <= new.len() }
+    }
+    let b = bemd_core.Buffer.from_bytes("uno dos tres")
+    let d = difference(b, "uno DOSCIENTOS tres")
+    assert d == Difference { at: 4, removed: 3, added: 10 }
+    assert d.map(2) == 2 && d.map(12) == 19 && d.map(6) == 6
+}
+
+test "rutas del título y aviso de archivo grande" {
+    let home: Option<str> = .Some("/home/ana/")
+    assert display_path("/home/ana/notas/./x/../a.md", home) == "~/notas/a.md"
+    assert display_path("/home/anabel/a.md", home) == "/home/anabel/a.md"
+    assert display_path("a.md", home) == "a.md"
+    assert display_path("/tmp/a.md", .None) == "/tmp/a.md"
+    assert display_path("/tmp/a.md", .Some("/")) == "/tmp/a.md"
+    assert large_file_notice(LARGE_FILE_LIMIT).is_none()
+    assert large_file_notice(LARGE_FILE_LIMIT + 1) is .Some(n) && n.contains("10 MB")
+}
+
+// ---- con la plataforma real, sin conectarse al escritorio ----
+
+/// Lee eventos hasta que llega uno de `kind` o pasan `ms`.
+priv fn await_event(kind: u32, ms: u64) -> Option<Event> needs { Platform } {
+    let ev = Event {}
+    let end = std.perf.now_ns() + ms * 1_000_000
+    loop {
+        let now = std.perf.now_ns()
+        if now >= end { return .None }
+        if Platform.next_event(mut ev, ((end - now) / 1_000_000 + 1).to_i32()) == 1 && ev.kind == kind { return .Some(ev) }
+    }
+}
+
+priv fn changed() -> bool needs { Platform } { await_event(EV_FILE_CHANGED, 3000).is_some() }
+
+/// Comprueba también que no llega un segundo aviso rezagado.
+priv fn quiet() -> bool needs { Platform } { await_event(EV_FILE_CHANGED, 150).is_none() }
+
+test "portapapeles, diálogos, arrastrar e inotify reales" {
+    provide { Platform, std.sys.Host, std.os.Libc } {
+        assert Platform.open("archivos", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        assert set_clipboard("# Título\r\n\tñ € 👩‍👩‍👧")
+        assert clipboard_text() == .Some("# Título\r\n\tñ € 👩‍👩‍👧")
+        let long = std.text.repeat("áb", 5000)
+        assert set_clipboard(long)
+        assert clipboard_text() == .Some(long)
+        let bad: Vec<u8> = [0x61, 0xff]
+        assert set_clipboard(bad)
+        assert clipboard_text().is_none()
+        assert !set_clipboard("a\0b")
+        assert last_error().contains("byte nulo")
+        assert set_clipboard("")
+        assert clipboard_text() == .Some("")
+
+        // La ruta arrastrada llega entera, aunque sea larga y tenga espacios y acentos.
+        let far = "/tmp/${std.text.repeat("carpeta ñ/", 40)}a b.md"
+        Platform.inject(EV_DROP_FILE, 0, 0, far)
+        assert await_event(EV_DROP_FILE, 1000) is .Some(ev) && event_string(ev) == far
+        Platform.inject(EV_DIALOG_OPEN, 0, 0, far)
+        assert await_event(EV_DIALOG_OPEN, 1000) is .Some(ev) && ev.key == 0 && event_string(ev) == far
+        Platform.inject(EV_DIALOG_SAVE, 1, 0, "sin portal")
+        assert await_event(EV_DIALOG_SAVE, 1000) is .Some(ev) && ev.key == 1 && ev.text_len == 0
+        assert last_error().contains("sin portal")
+        Platform.dialog_open(dir.path())
+        assert await_event(EV_DIALOG_OPEN, 1000) is .Some(ev) && ev.key == 0 && ev.text_len == 0
+        Platform.dialog_save("")
+        assert await_event(EV_DIALOG_SAVE, 1000) is .Some(ev) && ev.text_len == 0
+
+        // inotify: crear, modificar, sustituir por renombrado, borrar. Los vecinos no cuentan.
+        let file = dir.join("vigilado.md")?
+        let other = dir.join("vigilado.md.tmp")?
+        assert Platform.watch_file(file) == 0
+        assert quiet()
+        write_in_place(file, "nuevo")?
+        assert changed() && quiet()
+        write_in_place(other, "vecino")?
+        assert quiet()
+        std.sys.Fs.rename(other, file)?
+        assert changed() && quiet()
+        assert save_code(file, "guardado propio") == 0
+        assert changed() && quiet()
+        std.sys.Fs.remove(file)?
+        assert changed() && quiet()
+
+        // Muchos cambios seguidos caben en un aviso.
+        for i in 0..200u64 { write_in_place(file, "$i")? }
+        assert changed()
+
+        // Vigilar otro archivo deja el primero, y dejar de vigilar calla.
+        assert Platform.watch_file(other) == 0
+        while await_event(EV_FILE_CHANGED, 50).is_some() {}
+        write_in_place(file, "ya no")?
+        assert quiet()
+        write_in_place(other, "ahora sí")?
+        assert changed()
+        Platform.unwatch_file()
+        Platform.unwatch_file()
+        write_in_place(other, "nadie mira")?
+        assert quiet()
+        assert Platform.watch_file(dir.join("no/existe/a.md")?) != 0
+        assert Platform.watch_file("") != 0
+
+        // Cerrar con el hilo activo y avisos sin leer, y volver a empezar.
+        for _ in 0..20 {
+            assert Platform.watch_file(file) == 0
+            write_in_place(file, "x")?
+            Platform.inject(EV_DIALOG_OPEN, 0, 0, far)
+            Platform.close()
+            assert Platform.open("archivos", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        }
+        Platform.close()
+        assert Platform.watch_file(file) != 0
+    }
+}
+
+priv fn content(s: Session) -> str {
+    let out = std.bytes.Bytes.new()
+    s.editor.doc.buffer.copy_into(0, s.editor.doc.buffer.len(), mut out)
+    out.to_str() ?? "<utf-8 inválido>"
+}
+
+priv fn push(mut s: Session, kind: u32, key: u32, mods: u32, text: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    Platform.inject(kind, key, mods, text)
+    drain(mut s)
+}
+
+priv fn drain(mut s: Session) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    let ev = Event {}
+    // Con espera 0, SDL puede dar por vacía la cola una vez de más tras haber esperado eventos.
+    while Platform.next_event(mut ev, 1) == 1 { s.handle(ev) }
+}
+
+/// Escribe como otro programa y espera a que el aviso de inotify pase por la sesión.
+priv fn outside(mut s: Session, path: str, text: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    drain(mut s)
+    write_in_place(path, text)?
+    if await_event(EV_FILE_CHANGED, 3000) is .Some(ev) { s.handle(ev) }
+}
+
+test "abrir, guardar y resolver conflictos de principio a fin" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("sesión", 800, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let second = dir.join("b.md")?
+        put(file, "uno\n\ndos\n\ntres")?
+        put(second, "otro")?
+        let s = Session.new(read_document(file)?, .Some(file.clone()), .None)
+        s.editor.render()
+
+        // Sin ediciones: recarga, y el cursor sigue junto al mismo texto.
+        s.editor.selection = bemd_core.Selection.at(5)
+        outside(mut s, file, "cabecera\n\nuno\n\ndos\n\ntres")?
+        s.editor.render()
+        assert content(s) == "cabecera\n\nuno\n\ndos\n\ntres"
+        assert s.editor.selection.head == 15 && !s.editor.unsaved()
+
+        // Un guardado propio no molesta, aunque se siga tecleando.
+        push(mut s, EV_TEXT, 0, 0, "A")
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert !s.editor.unsaved()
+        push(mut s, EV_TEXT, 0, 0, "B")
+        // El aviso pudo llegar ya, mezclado con las teclas.
+        if await_event(EV_FILE_CHANGED, 200) is .Some(ev) { s.handle(ev) }
+        assert s.tracker.state == .Synced
+        assert holds(file, "cabecera\n\nuno\n\nAdos\n\ntres")?
+
+        // Con ediciones: conflicto, y Ctrl+S no pisa el disco.
+        outside(mut s, file, "ajeno")?
+        assert s.tracker.state == .Conflict
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert holds(file, "ajeno")? && s.editor.unsaved()
+        assert content(s) == "cabecera\n\nuno\n\nABdos\n\ntres"
+        // «Conservar lo mío» no escribe; el siguiente Ctrl+S, sí.
+        push(mut s, EV_KEY, 'm', MOD_ALT, "")
+        assert holds(file, "ajeno")?
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert holds(file, "cabecera\n\nuno\n\nABdos\n\ntres")?
+
+        // El aviso de inotify puede perderse: Ctrl+S mira el disco igualmente.
+        push(mut s, EV_TEXT, 0, 0, "C")
+        Platform.unwatch_file()
+        write_in_place(file, "sin aviso")?
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert s.tracker.state == .Conflict && holds(file, "sin aviso")?
+        // «Cargar lo del disco», que se puede deshacer.
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert content(s) == "sin aviso" && !s.editor.unsaved() && s.tracker.state == .Synced
+        push(mut s, EV_KEY, 'z', MOD_CTRL, "")
+        assert content(s) == "cabecera\n\nuno\n\nABCdos\n\ntres" && s.editor.unsaved()
+
+        // Arrastrar con cambios pregunta: Esc cancela, Ctrl+S guarda y abre.
+        push(mut s, EV_DROP_FILE, 0, 0, second)
+        assert s.editor.path == .Some(file.clone())
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert s.editor.path == .Some(file.clone())
+        push(mut s, EV_DROP_FILE, 0, 0, second)
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert s.editor.path == .Some(second.clone()) && content(s) == "otro"
+        assert holds(file, "cabecera\n\nuno\n\nABCdos\n\ntres")?
+        // Alt+D descarta.
+        push(mut s, EV_TEXT, 0, 0, "X")
+        push(mut s, EV_DIALOG_OPEN, 0, 0, file)
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert s.editor.path == .Some(file.clone()) && holds(second, "otro")?
+        // Lo que no existe o no es texto no se abre. Cancelar un diálogo no hace nada.
+        push(mut s, EV_DROP_FILE, 0, 0, dir.join("no.md")?)
+        let bad: Vec<u8> = [0xff]
+        std.sys.Fs.write(second, bad)?
+        push(mut s, EV_DROP_FILE, 0, 0, second)
+        push(mut s, EV_KEY, 'p', MOD_CTRL, "")
+        assert s.editor.path == .Some(file.clone())
+
+        // Guardar como: la vigilancia pasa al archivo nuevo.
+        let third = dir.join("c.md")?
+        push(mut s, EV_DIALOG_SAVE, 0, 0, third)
+        assert s.editor.path == .Some(third.clone()) && holds(third, content(s))?
+        drain(mut s)
+        outside(mut s, third, "cambiado")?
+        assert content(s) == "cambiado"
+        // Si no se puede guardar ahí, el documento conserva su archivo.
+        push(mut s, EV_DIALOG_SAVE, 0, 0, dir.join("no/existe.md")?)
+        assert s.editor.path == .Some(third.clone())
+
+        // Borrado por fuera: el texto sigue y Ctrl+S lo recrea.
+        std.sys.Fs.remove(third)?
+        assert changed()
+        s.handle(Event { kind: EV_FILE_CHANGED })
+        assert s.tracker.state == .Missing && content(s) == "cambiado"
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert holds(third, "cambiado")? && s.tracker.state == .Synced
+
+        // Autoguardado: apagado no despierta el bucle; encendido, guarda al cumplirse el plazo.
+        push(mut s, EV_TEXT, 0, 0, "Z")
+        assert s.timeout_ms(std.perf.now_ns()) == -1
+        s.tracker.autosave_enabled = true
+        let now = std.perf.now_ns()
+        let wait = s.timeout_ms(now)
+        assert wait > 0 && wait <= 800
+        s.tick(now)
+        assert s.editor.unsaved()
+        s.tick(now + AUTOSAVE_DELAY_NS)
+        assert !s.editor.unsaved() && holds(third, content(s))?
+        assert s.timeout_ms(now) == -1
+
+        // «Cerrar» a medias y luego guardar: el aviso vuelve a empezar para cambios nuevos.
+        push(mut s, EV_TEXT, 0, 0, "Y")
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        push(mut s, EV_TEXT, 0, 0, "W")
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.quit
+
+        // Sin archivo, Ctrl+S pide uno; aquí el diálogo responde «cancelado».
+        let fresh = Session.new("", .None, .None)
+        push(mut fresh, EV_TEXT, 0, 0, "hola")
+        push(mut fresh, EV_KEY, 's', MOD_CTRL, "")
+        assert fresh.editor.unsaved()
+        let fourth = dir.join("d.md")?
+        push(mut fresh, EV_DIALOG_SAVE, 0, 0, fourth)
+        assert holds(fourth, "hola")? && !fresh.editor.unsaved()
+        Platform.close()
+    }
+}

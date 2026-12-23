@@ -5,6 +5,11 @@ const HEIGHT: i32 = 960
 /// Escala fija de las capturas y medidas, para que no dependan del monitor.
 const TEST_SCALE: f32 = 1.25
 
+const VERSION: str = "bemd 0.1.0 (Blood 0.0.20)\n"
+
+const CONFLICT_NOTICE: str = "Otro programa cambió este archivo. Alt+M: conservar lo mío. Alt+D: cargar lo del disco."
+const MISSING_NOTICE: str = "El archivo ya no está en el disco. Ctrl+S lo vuelve a crear."
+
 const HELP: str = """
     bemd: editor de Markdown
 
@@ -61,23 +66,256 @@ priv fn load(path: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.S
     }
 }
 
-priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+/// El editor junto con su archivo: abrir, guardar, vigilar y avisar. El teclado y el ratón pasan
+/// de largo hasta `Editor`; aquí se queda lo que toca el disco.
+pub struct Session {
+    pub editor: Editor
+    /// Solo cuenta si `editor.path` existe.
+    pub tracker: FileTracker
+    /// Archivo que espera respuesta, porque abrirlo descartaría cambios.
+    priv pending: Option<str>
+    priv home: Option<str>
+}
+
+/// Necesita la ventana abierta. Empieza a vigilar `path`.
+pub fn Session.new(bytes: [u8], move path: Option<str>, move home: Option<str>) -> Session needs { Platform, std.sys.Fs } {
+    let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
+    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home }
+    if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
+    s.follow_file()
+    s
+}
+
+/// Pone el título y la vigilancia de acuerdo con la ruta actual.
+priv fn Session.follow_file(mut s: Session) needs { Platform, std.sys.Fs } {
+    let .Some(path) = s.editor.path else {
+        Platform.set_title("bemd")
+        Platform.unwatch_file()
+        return
+    }
+    Platform.set_title("${display_path(path, s.home)} · bemd")
+    // Los cambios ocurren en la carpeta del destino, no en la del enlace.
+    if Platform.watch_file(std.path.resolve(path) ?? path.clone()) != 0 {
+        s.editor.view.set_notice("No puedo avisar si otro programa cambia este archivo: ${last_error()}")
+    }
+    // Pudo cambiar entre la lectura y la vigilancia.
+    let _ = s.sync_disk()
+}
+
+/// La ruta y la marca de «sin guardar» de la barra superior.
+priv fn Session.refresh_bar(mut s: Session) {
+    let unsaved = s.editor.unsaved()
+    if s.editor.path is .Some(p) { s.editor.view.set_title(p, unsaved) } else { s.editor.view.set_title("sin título", unsaved) }
+}
+
+pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    match ev.kind {
+        EV_FILE_CHANGED => { let _ = s.sync_disk() }
+        EV_DROP_FILE => { s.request_open(event_string(ev)) }
+        EV_DIALOG_OPEN | EV_DIALOG_SAVE => {
+            let path = event_string(ev)
+            if ev.key == 1 {
+                s.editor.view.set_notice("No pude mostrar el diálogo: ${last_error()}")
+            } else if path.len() > 0 {
+                if ev.kind == EV_DIALOG_OPEN { s.request_open(path) } else { s.save_as(path) }
+            }
+        }
+        _ => {
+            if ev.kind == EV_KEY && s.shortcut(ev) { return }
+            if (ev.kind == EV_TEXT || ev.kind == EV_KEY) && s.pending.is_some() { s.cancel_open() }
+            s.editor.handle(ev)
+            if ev.kind == EV_TEXT || ev.kind == EV_KEY || ev.kind == EV_PREEDIT {
+                s.tracker.typed(std.perf.now_ns(), s.editor.unsaved())
+            }
+        }
+    }
+}
+
+/// Atajos de archivo. Falso si la tecla no es suya.
+priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    let ctrl = (ev.mods & MOD_CTRL) != 0
+    let alt = (ev.mods & MOD_ALT) != 0 && !ctrl
+    let conflict = s.tracker.state is .Conflict
+    match ev.key {
+        's' if ctrl => { if (ev.mods & MOD_SHIFT) != 0 { s.ask_save_as() } else { s.save() } }
+        'p' if ctrl => { Platform.dialog_open(if s.editor.path is .Some(p) { folder_of(p) } else { "" }) }
+        'd' if alt && s.pending.is_some() => {
+            if s.pending is .Some(path) { s.open(path.clone()) }
+        }
+        KEY_ESCAPE if s.pending.is_some() => { s.cancel_open() }
+        'm' if alt && conflict => {
+            s.tracker.keep_mine()
+            s.show_state()
+        }
+        'd' if alt && conflict => { s.load_disk() }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn folder_of(path: str) -> str needs { std.sys.Fs } {
+    let full = std.path.resolve(path) ?? path.clone()
+    std.path.parent(full) ?? ""
+}
+
+priv fn Session.show_state(mut s: Session) {
+    s.editor.view.set_notice(match s.tracker.state {
+        .Synced => ""
+        .Conflict => CONFLICT_NOTICE
+        .Missing => MISSING_NOTICE
+    })
+}
+
+/// Compara con el disco y recarga si procede. Verdadero si recargó.
+priv fn Session.sync_disk(mut s: Session) -> bool needs { std.sys.Fs } {
+    if s.editor.path.is_none() { return false }
+    let before = s.tracker.state
+    let action = s.tracker.check(s.editor.doc.buffer, s.editor.unsaved())
+    if s.tracker.state != before { s.show_state() }
+    match action {
+        .Keep => false
+        .Reload { bytes } => {
+            s.adopt(bytes)
+            true
+        }
+    }
+}
+
+/// Muestra `bytes`, que es lo que hay en el disco. Entra como una edición normal: conserva la
+/// posición y se puede deshacer.
+priv fn Session.adopt(mut s: Session, bytes: [u8]) {
+    let d = difference(s.editor.doc.buffer, bytes)
+    if d.removed > 0 || d.added > 0 {
+        let was = s.editor.selection
+        s.editor.history.break_group()
+        s.editor.replace(d.at, d.removed, bytes[d.at..d.at + d.added])
+        let moved = bemd_core.Selection { anchor: d.map(was.anchor), head: d.map(was.head) }
+        s.editor.selection = moved.normalized(s.editor.doc.buffer)
+        // `replace` pide que se vea el cursor; aquí manda lo que se estaba leyendo.
+        s.editor.view.scroll_by(0.0)
+    }
+    s.editor.history.mark_saved()
+    s.refresh_bar()
+}
+
+priv fn Session.load_disk(mut s: Session) needs { std.sys.Fs } {
+    try {
+        let bytes = s.tracker.load_disk()?
+        s.adopt(bytes)
+        s.show_state()
+    } catch {
+        OpenError.NotText { .. } => s.editor.view.set_notice("El archivo del disco no es texto UTF-8. Alt+M: conservar lo mío.")
+        OpenError.Io { .. } => s.editor.view.set_notice("No pude leer el archivo del disco. Alt+M: conservar lo mío.")
+    }
+}
+
+priv fn Session.ask_save_as(mut s: Session) needs { Platform, std.sys.Fs } {
+    Platform.dialog_save(if s.editor.path is .Some(p) { std.path.resolve(p) ?? p.clone() } else { "" })
+}
+
+priv fn Session.save(mut s: Session) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    let .Some(path) = s.editor.path.clone() else { return s.ask_save_as() }
+    if s.sync_disk() { return }
+    if s.tracker.state is .Conflict {
+        s.pending = .None
+        s.show_state()
+        return
+    }
+    if !s.write(path) { return }
+    if std.mem.take(mut s.pending) is .Some(next) { s.open(next) }
+}
+
+/// Guarda en `path` y lo adopta como archivo del documento. El diálogo ya preguntó si existía.
+priv fn Session.save_as(mut s: Session, path: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    if !s.write(path) { return }
+    let autosave = s.tracker.autosave_enabled
+    s.editor.path = .Some(path.clone())
+    s.refresh_bar()
+    s.tracker = FileTracker.new(path, "")
+    s.tracker.autosave_enabled = autosave
+    s.tracker.saved(s.editor.doc.buffer)
+    s.follow_file()
+    if std.mem.take(mut s.pending) is .Some(next) { s.open(next) }
+}
+
+priv fn Session.write(mut s: Session, path: str) -> bool needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    let code = try {
+        write_document(path, s.editor.doc.buffer)?
+        0
+    } catch { std.os.Errno { code } => code }
+    if code != 0 {
+        // Sin esto, el autoguardado reintentaría sin parar.
+        s.tracker.typed(0, false)
+        s.editor.view.set_notice("No se pudo guardar $path (error $code). El archivo anterior sigue intacto.")
+        return false
+    }
+    // Una tecla sin efecto anula un «cerrar sin guardar» a medias, que ya no viene al caso.
+    s.editor.handle(Event { kind: EV_KEY })
+    s.editor.history.mark_saved()
+    s.refresh_bar()
+    s.tracker.saved(s.editor.doc.buffer)
+    s.show_state()
+    true
+}
+
+/// Abre `path`, o pregunta antes si hay cambios sin guardar.
+priv fn Session.request_open(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
+    if !s.editor.unsaved() { return s.open(path) }
+    s.editor.view.set_notice("Hay cambios sin guardar. Ctrl+S: guardar y abrir ${display_path(path, s.home)}. Alt+D: descartarlos. Esc: cancelar.")
+    s.pending = .Some(path.clone())
+}
+
+priv fn Session.cancel_open(mut s: Session) {
+    s.pending = .None
+    s.show_state()
+}
+
+/// Sustituye el documento. Si no se puede leer, se queda el que había.
+priv fn Session.open(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
+    s.pending = .None
+    let problem = try {
+        // `read_document` abre vacío lo que no existe, y aquí eso sería una errata.
+        if std.sys.Fs.exists(path)? {
+            let autosave = s.tracker.autosave_enabled
+            s = Session.new(read_document(path)?, .Some(path.clone()), s.home.clone())
+            s.tracker.autosave_enabled = autosave
+            ""
+        } else { "No encuentro $path" }
+    } catch {
+        OpenError.NotText { .. } => "$path no es texto UTF-8; no lo abro para no dañarlo"
+        OpenError.Io { .. } | std.sys.IoError { .. } => "No pude leer $path"
+    }
+    if problem.len() > 0 { s.editor.view.set_notice(problem) }
+}
+
+/// Cuánto puede dormir el bucle: hasta el próximo autoguardado, o sin límite (-1).
+pub fn Session.timeout_ms(s: Session, now_ns: u64) -> i32 {
+    let .Some(ns) = s.tracker.autosave_wait(now_ns) else { return -1 }
+    ((ns + 999_999) / 1_000_000).to_i32()
+}
+
+/// Autoguarda si toca.
+pub fn Session.tick(mut s: Session, now_ns: u64) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    if s.editor.path.is_some() && s.tracker.autosave_wait(now_ns) is .Some(ns) && ns == 0 { s.save() }
+}
+
+priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
     let .Some(bytes) = load(path) else { return 1 }
-    let title = if path is .Some(p) { "$p · bemd" } else { "bemd" }
-    if !open_window(title, 0.0, 0) { return 1 }
-    let e = Editor.new(bytes, path.clone(), window_size())
+    if !open_window("bemd", 0.0, 0) { return 1 }
+    let s = Session.new(bytes, path.clone(), std.sys.Env.var("HOME"))
     let ev = Event {}
-    e.render()
+    s.editor.render()
     Platform.present()
-    while !e.quit {
+    while !s.editor.quit {
         // Espera dormido y luego vacía la cola: muchos eventos, un solo fotograma.
-        let more = Platform.next_event(mut ev, -1)
+        let more = Platform.next_event(mut ev, s.timeout_ms(std.perf.now_ns()))
         while more == 1 {
-            e.handle(ev)
+            s.handle(ev)
             more = Platform.next_event(mut ev, 0)
         }
-        e.render()
-        let r = e.view.caret_rect()
+        s.tick(std.perf.now_ns())
+        s.editor.render()
+        let r = s.editor.view.caret_rect()
         Platform.text_area(r.x, r.y, r.h)
         Platform.present()
     }
@@ -130,7 +368,7 @@ pub fn main() -> u8 {
                 0
             }
             .Version => {
-                std.sys.Stdio.write_out("bemd 0.1.0\n") ?? ()
+                std.sys.Stdio.write_out(VERSION) ?? ()
                 0
             }
             .Wrong(why) => {

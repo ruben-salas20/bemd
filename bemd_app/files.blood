@@ -6,6 +6,12 @@ pub enum OpenError {
     Io { path: str }
 }
 
+/// Por encima de esto se avisa al abrir.
+pub const LARGE_FILE_LIMIT: u64 = 10 * 1024 * 1024
+
+/// Lo que se espera sin teclear antes de autoguardar.
+pub const AUTOSAVE_DELAY_NS: u64 = 800_000_000
+
 /// Bytes exactos del archivo. Uno que no existe se abre vacío y se crea al guardar.
 pub fn read_document(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OpenError } {
     let bytes = try { std.sys.Fs.read(path)? } catch {
@@ -16,13 +22,270 @@ pub fn read_document(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OpenErro
     bytes
 }
 
-/// Escribe el búfer tal cual: temporal, `fsync` y renombrado. Conserva los permisos y, si
-/// `path` es un enlace simbólico, escribe en su destino en vez de sustituir el enlace.
+/// Escribe el búfer tal cual: temporal en la misma carpeta, `fsync` y renombrado. Conserva los
+/// permisos y, si `path` es un enlace simbólico, escribe en su destino en vez de sustituirlo.
+///
+/// Si falla, el archivo anterior sigue entero y el temporal se borra. Si el proceso muere a
+/// medias, también sigue entero, pero el temporal puede quedar en la carpeta.
 pub fn write_document(path: str, buffer: bemd_core.Buffer) needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
-    let target = std.path.resolve(path) ?? path.clone()
-    let bytes = std.bytes.Bytes.with_capacity(buffer.len())
-    bytes.push_bytes(buffer.before())
-    bytes.push_bytes(buffer.after())
-    let mode: u32 = 438 // 0o666, que el umask recorta
-    std.os.replace_file_bytes_with_mode(target, bytes, .Synced, mode)?
+    try { replace_file(path, buffer)? } catch {
+        std.sys.IoError { kind, .. } => fail std.os.Errno { code: errno_of(kind) }
+    }
+}
+
+priv fn replace_file(path: str, buffer: bemd_core.Buffer) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    // Sin destino claro (un bucle de enlaces) no se escribe: renombrar encima rompería el enlace.
+    let target = std.path.resolve(path)?
+    let old_mode = regular_file_mode(target)?
+    // Mientras se escribe, nadie más puede leer la copia de un archivo privado.
+    let f = std.sys.AtomicFile.create(target, if old_mode.is_some() { 0o600 } else { 0o666 })?
+    let staged = try {
+        std.sys.AtomicFile.write_all(f, buffer.before())?
+        std.sys.AtomicFile.write_all(f, buffer.after())?
+        if old_mode is .Some(mode) { std.os.fchmod(f.borrow_fd().raw_fd(), mode)? }
+        Option<std.sys.IoError>.None
+    } catch {
+        std.sys.IoError { kind, path: at } => .Some(std.sys.IoError { kind, path: at })
+        std.os.Errno { code } => .Some(std.sys.io_of(code, target))
+    }
+    if staged is .Some(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    let failed = try {
+        std.sys.AtomicFile.commit_durable_staged(move f, .Stable)?
+        Option<std.sys.IoError>.None
+    } catch {
+        // Falló asegurar la carpeta, pero el archivo nuevo ya está en su sitio: decir que no se
+        // guardó sería falso.
+        std.sys.AtomicCommitError.SyncDir { .. } => .None
+        std.sys.AtomicCommitError.Sync { error }
+        | std.sys.AtomicCommitError.Close { error }
+        | std.sys.AtomicCommitError.Rename { error } => .Some(error)
+    }
+    if failed is .Some(e) { fail e }
+}
+
+/// Permisos del archivo, o `.None` si aún no existe. Solo se sustituyen archivos normales:
+/// renombrar encima de una tubería o un dispositivo lo borraría.
+priv fn regular_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => { return .None }
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at }
+    }
+    match st.kind {
+        .File => .Some(st.mode.to_u32() & 0o7777)
+        .Dir => fail std.sys.io_of(std.os.EISDIR, path)
+        _ => fail std.sys.io_of(std.os.EINVAL, path)
+    }
+}
+
+priv fn errno_of(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .UnexpectedEof => std.os.EIO
+        .Other { code } => code
+    }
+}
+
+/// Qué relación hay entre lo que se edita y lo que hay en el disco.
+@derive(Copy, Eq, Show)
+pub enum FileState {
+    Synced
+    /// Otro programa cambió el archivo y aquí hay ediciones. Lo resuelve la persona.
+    Conflict
+    /// El archivo ya no está. Guardar lo vuelve a crear.
+    Missing
+}
+
+pub enum DiskAction {
+    Keep
+    /// Cambió por fuera y aquí no hay ediciones: hay que mostrar estos bytes.
+    Reload { bytes: Vec<u8> }
+}
+
+/// Lo que cambia siempre que cambia el archivo. Si coincide, no hace falta leerlo.
+@derive(Copy, Eq)
+priv struct Stamp {
+    id: Option<std.sys.FileId>
+    len: u64
+    modified: std.time.Timestamp
+    changed: std.time.Timestamp
+}
+
+/// Sigue el archivo abierto para distinguir los guardados propios de los cambios ajenos.
+pub struct FileTracker {
+    pub path: str
+    pub state: FileState
+    pub autosave_enabled: bool
+    /// Resumen de la última versión del disco que se dio por conocida.
+    priv digest: [u8; 32]
+    priv stamp: Option<Stamp>
+    /// Última pulsación con cambios sin guardar.
+    priv typed_at: Option<u64>
+}
+
+/// `bytes` es lo que se leyó de `path`, vacío si no existía.
+pub fn FileTracker.new(path: str, bytes: [u8]) -> FileTracker {
+    FileTracker {
+        path: path.clone(), state: .Synced, autosave_enabled: false
+        digest: std.hash.blake3(bytes), stamp: .None, typed_at: .None
+    }
+}
+
+priv fn digest_of(buffer: bemd_core.Buffer) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(buffer.before())
+    h.update(buffer.after())
+    h.finish()
+}
+
+/// Apunta que `buffer` acaba de guardarse aquí.
+pub fn FileTracker.saved(mut t: FileTracker, buffer: bemd_core.Buffer) {
+    t.digest = digest_of(buffer)
+    // Se toma del disco en el próximo `check`: si alguien escribió justo después, su contenido
+    // no coincidirá con el resumen y se verá el cambio.
+    t.stamp = .None
+    t.state = .Synced
+    t.typed_at = .None
+}
+
+/// Mira el disco y aplica la política de cambios externos. Llamarla de más no hace daño.
+///
+/// Con ediciones locales nunca elige: deja `state` en `.Conflict`.
+pub fn FileTracker.check(mut t: FileTracker, buffer: bemd_core.Buffer, unsaved: bool) -> DiskAction needs { std.sys.Fs } {
+    let stamp = try { stamp_of(t.path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            t.stamp = .None
+            if !(kind is .NotFound) {
+                t.state = .Conflict
+            } else if t.digest != std.hash.blake3("") {
+                t.state = .Missing
+            }
+            return .Keep
+        }
+    }
+    if t.stamp is .Some(known) && known == stamp { return .Keep }
+    let bytes = try { read_document(t.path)? } catch {
+        // Cambió a algo que no se puede mostrar. Se conserva lo de aquí, pero guardar encima es
+        // decisión de la persona.
+        OpenError.NotText { .. } | OpenError.Io { .. } => {
+            t.stamp = .Some(stamp)
+            t.state = .Conflict
+            return .Keep
+        }
+    }
+    t.stamp = .Some(stamp)
+    let digest = std.hash.blake3(bytes)
+    if digest == t.digest {
+        if t.state is .Missing { t.state = .Synced }
+        return .Keep
+    }
+    t.digest = digest
+    if digest == digest_of(buffer) {
+        t.state = .Synced
+        return .Keep
+    }
+    if unsaved {
+        t.state = .Conflict
+        return .Keep
+    }
+    t.state = .Synced
+    .Reload { bytes }
+}
+
+priv fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    Stamp { id: st.file_id(), len: st.len, modified: st.modified, changed: st.changed }
+}
+
+/// «Conservar lo mío»: el próximo guardado puede sustituir la versión del disco que se avisó.
+/// No escribe nada.
+pub fn FileTracker.keep_mine(mut t: FileTracker) {
+    if t.state is .Conflict { t.state = .Synced }
+}
+
+/// «Cargar lo del disco»: devuelve lo que hay ahora. Si no se puede leer, el conflicto sigue.
+pub fn FileTracker.load_disk(mut t: FileTracker) -> Vec<u8> needs { std.sys.Fs } fails { OpenError } {
+    let stamp = try { stamp_of(t.path)? } catch {
+        std.sys.IoError { .. } => fail OpenError.Io { path: t.path.clone() }
+    }
+    let bytes = read_document(t.path)?
+    t.stamp = .Some(stamp)
+    t.digest = std.hash.blake3(bytes)
+    t.state = .Synced
+    t.typed_at = .None
+    bytes
+}
+
+/// Apunta una pulsación, para el autoguardado.
+pub fn FileTracker.typed(mut t: FileTracker, time_ns: u64, unsaved: bool) {
+    t.typed_at = if unsaved { .Some(time_ns) } else { .None }
+}
+
+/// Lo que falta para autoguardar; 0 si ya toca. `.None` si no hay nada que esperar: apagado, sin
+/// cambios, o con el archivo en conflicto o borrado, que son decisiones de la persona.
+pub fn FileTracker.autosave_wait(t: FileTracker, now_ns: u64) -> Option<u64> {
+    if !t.autosave_enabled || t.state != .Synced { return .None }
+    let .Some(at) = t.typed_at else { return .None }
+    let due = at + AUTOSAVE_DELAY_NS
+    .Some(if now_ns >= due { 0 } else { due - now_ns })
+}
+
+/// Un trozo distinto entre dos textos: `[at, at + removed)` pasa a ser `added` bytes.
+@derive(Copy, Eq, Show)
+pub struct Difference {
+    pub at: u64
+    pub removed: u64
+    pub added: u64
+}
+
+/// El menor trozo seguido que convierte `buffer` en `bytes`, en fronteras de carácter.
+/// Recargar solo ese trozo mantiene el cursor, el desplazamiento y el historial.
+pub fn difference(buffer: bemd_core.Buffer, bytes: [u8]) -> Difference {
+    let old = buffer.len()
+    let new = bytes.len()
+    let shared = std.num.min(old, new)
+    let at: u64 = 0
+    while at < shared && buffer.byte(at) == bytes[at] { at += 1 }
+    while at > 0 && (at < old && is_inside_char(buffer.byte(at)) || at < new && is_inside_char(bytes[at])) { at -= 1 }
+    let tail: u64 = 0
+    while tail < shared - at && buffer.byte(old - 1 - tail) == bytes[new - 1 - tail] { tail += 1 }
+    while tail > 0 && is_inside_char(bytes[new - tail]) { tail -= 1 }
+    Difference { at, removed: old - at - tail, added: new - at - tail }
+}
+
+priv fn is_inside_char(b: u8) -> bool { (b & 0xc0) == 0x80 }
+
+/// Dónde queda el cursor `pos` tras aplicar `d`.
+pub fn Difference.map(d: Difference, pos: u64) -> u64 {
+    if pos <= d.at { return pos }
+    if pos >= d.at + d.removed { return pos - d.removed + d.added }
+    std.num.min(pos, d.at + d.added)
+}
+
+/// Ruta corta para el título: sin `.` ni `..`, y con la carpeta personal como `~`.
+pub fn display_path(path: str, home: Option<str>) -> str {
+    let clean = std.path.normalize(path)
+    if home is .Some(raw) {
+        let h = std.path.normalize(raw)
+        if h.len() > 1 && clean == h { return "~" }
+        if h.len() > 1 && clean.starts_with("$h/") { return "~${clean[h.len()..clean.len()]}" }
+    }
+    clean
+}
+
+/// Aviso para un archivo de `len` bytes, si pasa de `LARGE_FILE_LIMIT`.
+pub fn large_file_notice(len: u64) -> Option<str> {
+    if len <= LARGE_FILE_LIMIT { return .None }
+    .Some("Archivo grande (${len / (1024 * 1024)} MB): editar puede ir lento.")
 }

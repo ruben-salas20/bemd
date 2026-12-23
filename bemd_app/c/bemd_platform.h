@@ -35,6 +35,9 @@ enum {
     BP_EV_WHEEL,
     BP_EV_DROP_FILE,
     BP_EV_GPU_RESET, /* las texturas perdieron su contenido */
+    BP_EV_DIALOG_OPEN, /* ruta elegida; texto vacío = cancelado, y si además key es 1, bp_error explica el fallo */
+    BP_EV_DIALOG_SAVE, /* igual */
+    BP_EV_FILE_CHANGED, /* algo pasó con el archivo vigilado; puede ser un guardado propio */
 };
 
 /* BpEvent.key: ASCII en minúscula para letras; estas constantes para el resto */
@@ -113,8 +116,26 @@ int32_t bp_next_event(BpEvent *out, int32_t timeout_ms);
 uint32_t bp_event_text(uint8_t *out, size_t cap);
 void bp_text_area(float x, float y, float h);
 /* Encola en SDL un evento sintético, para pruebas y medidas: recorre la traducción real.
+ * Admite teclas, texto, composición, archivo arrastrado, diálogos y cambio de archivo.
  * Hay que leerlo antes de encolar otros 16. */
 void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, size_t len);
+
+/* Copia hasta cap bytes y devuelve el tamaño total: si pasa de cap, hay que repetir con más sitio.
+ * El texto viene de otro programa: puede no ser UTF-8 válido. */
+uint32_t bp_clipboard_get(uint8_t *out, size_t cap);
+/* 0 si se copió. Falla con un byte nulo, porque SDL cortaría ahí el texto. */
+int32_t bp_clipboard_set(const uint8_t *text, size_t len);
+
+/* Vuelven enseguida; la respuesta llega como BP_EV_DIALOG_OPEN o BP_EV_DIALOG_SAVE.
+ * Con BP_OFFSCREEN no abren nada y responden «cancelado». */
+void bp_dialog_open(const uint8_t *default_dir, size_t len);
+void bp_dialog_save(const uint8_t *default_path, size_t len);
+
+/* Vigila un solo archivo y sustituye al anterior. Observa su carpeta, así que detecta también los
+ * guardados por renombrado y un archivo que aún no existe. No sigue un enlace simbólico final:
+ * hay que pasar su destino. 0 si fue bien. */
+int32_t bp_watch_file(const uint8_t *path, size_t len);
+void bp_unwatch_file(void);
 
 void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs, size_t nruns,
               const BpPara *para, BpExtent *out);
