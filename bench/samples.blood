@@ -11,6 +11,8 @@ pub fn Series.new(move name: str, budget_ns: u64) -> Series { Series { name, bud
 
 pub fn Series.push(mut s: Series, ns: u64) { s.values.push(ns) }
 
+pub fn Series.len(s: Series) -> u64 { s.values.len() }
+
 /// Percentil por rango más cercano. 0 sin muestras.
 pub fn Series.percentile(s: Series, percent: u64) -> u64 {
     let n = s.values.len()
@@ -48,6 +50,143 @@ pub fn table(series: Vec<Series>) -> str {
     for s in series {
         let budget = if s.budget_ns > 0 { millis(s.budget_ns) } else { "-" }
         out.push("${pad(s.name, 26, false)}${pad(millis(s.median()), 9, true)}${pad(millis(s.p99()), 9, true)}${pad(budget, 10, true)}\n")
+    }
+    out
+}
+
+/// Tamaño del documento con el que se mide el scroll (docs/DESIGN.md, fase 2C).
+pub const LARGE_BYTES: u64 = 1_460_000
+
+const HEAD: str = """
+    ---
+    name: hemostasia-clinica
+    description: Documento de prueba con la forma de un SKILL.md largo. Úsalo para medir el scroll.
+    metadata:
+      version: 3
+      idioma: es
+    ---
+
+    # Hemostasia: manual completo
+
+    """
+
+const TOPICS: [str; 8] = ["Corte limpio", "Presión sostenida", "Coagulación y tiempo", "Señales de alarma", "Instrumental básico", "Revisión de la herida", "Registro de cambios", "Pequeñas urgencias"]
+
+/// Cada una mide distinto, para que los párrafos ocupen de una a ocho líneas.
+const SENTENCES: [str; 12] = [
+    "La sangre no espera, y quien escribe tampoco.",
+    "Un editor que tarda en responder obliga a la mano a esperar al ojo, y en esa espera **se pierde la frase**.",
+    "Cada tecla cuesta `0.25 ms` o menos; el resto lo pone la pantalla.",
+    "Conviene repasar la [guía de primeros auxilios](https://example.com/guia/auxilios) antes de seguir.",
+    "El *pingüino* cruzó la plaza sin prisa — nadie supo explicar por qué.",
+    "Si la presión no basta, eleva la zona y vuelve a medir a los cinco minutos.",
+    "Anota la hora con `date +%H:%M` y guarda el registro en `~/notas/turno.md`, que se copia cada noche.",
+    "Los tejidos responden mejor cuando el gesto es ***firme y breve*** que cuando se repite.",
+    "Hay excepciones: ~~el torniquete siempre~~ el torniquete solo como último recurso.",
+    "En 1920, un cirujano de Cádiz describió el mismo problema con otras palabras y llegó a la misma conclusión.",
+    "¿Y si el paciente se marea? Túmbalo, afloja la ropa y consulta el [protocolo 7](protocolos/7.md \"Mareos\").",
+    "No hay atajos.",
+]
+
+const ITEMS: [str; 6] = [
+    "Medir de tecla a fotograma, con la ventana oculta"
+    "Lavar con **suero** y secar sin frotar"
+    "Revisar `estado.json` y anotar la diferencia"
+    "Cambiar el apósito cada ocho horas, o antes si está húmedo; nunca lo arranques en seco porque reabre la herida"
+    "Avisar a [enfermería](https://example.com/turnos)"
+    "Descansar"
+]
+
+const TONES: [str; 5] = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"]
+
+const CODE: [str; 3] = [
+    """
+    ```blood
+    pub fn repintar(mut v: Vista, id: u32) {
+        // Solo la hoja tocada.
+        let hoja = v.hojas[id]
+        if hoja.sucia { v.franjas.subir(hoja, "sucio") }
+    }
+    ```
+
+    """
+    """
+    ```sh
+    set -eu
+    for f in notas/*.md; do
+        printf '%s\\n' "$$f"
+        wc -w "$$f" | sort -n >> total.txt
+    done
+    ```
+
+    """
+    """
+    ```json
+    {
+      "turno": "noche",
+      "camas": [4, 7, 12],
+      "nota": "revisión a las 03:00",
+      "urgente": false
+    }
+    ```
+
+    """
+]
+
+/// Sucesión fija (generador congruencial): el mismo documento en cada ejecución y máquina.
+@overflow(wrap)
+priv fn next_pick(mut state: u64, count: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % count
+}
+
+priv fn push_prose(mut out: str, mut state: u64, sentences: u64) {
+    for i in 0..sentences {
+        if i > 0 { out.push(" ") }
+        out.push(SENTENCES[next_pick(mut state, 12)])
+    }
+}
+
+/// Un apartado de unos 4 KB con todos los elementos que `bemd` compone.
+priv fn push_section(mut out: str, mut state: u64, number: u64) {
+    let topic = TOPICS[number % 8]
+    if number % 24 == 23 { out.push("# Parte ${number / 24 + 2}\n\n") }
+    out.push("## $number. $topic\n\n")
+    push_prose(mut out, mut state, 4)
+    out.push("\n\n")
+    let sentences = 1 + next_pick(mut state, 7)
+    push_prose(mut out, mut state, sentences)
+    out.push("\n\n### Preparación\n\n")
+    for i in 0..3 + next_pick(mut state, 5) {
+        out.push("- ${ITEMS[next_pick(mut state, 6)]}\n")
+        if i % 3 == 1 { out.push("  - ${ITEMS[next_pick(mut state, 6)]}\n  - ${ITEMS[next_pick(mut state, 6)]}\n") }
+    }
+    out.push("\n")
+    push_prose(mut out, mut state, 3)
+    out.push("\n\n> [!${TONES[number % 5]}]\n> ")
+    push_prose(mut out, mut state, 2)
+    out.push("\n\n#### Pasos\n\n")
+    for i in 0..4u64 { out.push("${i + 1}. ${ITEMS[next_pick(mut state, 6)]}\n") }
+    out.push("\n${CODE[number % 3]}##### Observaciones\n\n")
+    push_prose(mut out, mut state, 5)
+    out.push("\n\n> ")
+    push_prose(mut out, mut state, 1)
+    out.push("\n> ")
+    push_prose(mut out, mut state, 1)
+    out.push("\n\n###### Pendiente\n\n- [x] ${ITEMS[next_pick(mut state, 6)]}\n- [ ] ${ITEMS[next_pick(mut state, 6)]}\n\n")
+    if number % 4 == 3 { out.push("| Hora | Presión | Nota |\n|---|---|---|\n| 08:00 | 12/8 | estable |\n| 16:00 | 13/9 | revisión |\n\n") }
+    if number % 6 == 5 { out.push("---\n\n") }
+}
+
+/// Markdown determinista con la forma de un documento real. Mide `target` bytes o como mucho un
+/// apartado más, porque nunca corta uno por la mitad.
+pub fn large_document(target: u64) -> str {
+    let out = HEAD.clone()
+    let state: u64 = 1628
+    let number: u64 = 1
+    while out.len() < target {
+        push_section(mut out, mut state, number)
+        number += 1
     }
     out
 }

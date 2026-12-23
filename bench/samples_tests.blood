@@ -13,3 +13,36 @@ test "los milisegundos conservan los ceros" {
     assert millis(5_400) == "0.005"
     assert millis(1_045_600) == "1.046"
 }
+
+test "el documento grande mide 1.46 MB y es UTF-8 válido" {
+    let text = large_document(LARGE_BYTES)
+    assert text.len() >= LARGE_BYTES && text.len() < LARGE_BYTES + 10_000
+    assert std.bytes.is_valid_utf8(text)
+    // Con acentos: hay más bytes que caracteres.
+    let chars: u64 = 0
+    for _ in text.chars() { chars += 1 }
+    assert chars < text.len()
+}
+
+test "el documento grande es siempre el mismo" {
+    assert large_document(200_000) == large_document(200_000)
+    // Pedir más solo añade al final.
+    assert large_document(200_000).starts_with(large_document(50_000))
+}
+
+test "el documento grande contiene todos los elementos" {
+    let text = large_document(LARGE_BYTES)
+    assert text.starts_with("---\nname: hemostasia-clinica\n")
+    for want in [
+        "\n---\n\n# ", "\n# Parte 2\n", "\n## 1. ", "\n### ", "\n#### ", "\n##### ", "\n###### "
+        "**se pierde", "](https://", "`0.25 ms`", "*pingüino*", "~~el", "\n- ", "\n  - ", "\n1. ", "\n- [x] ", "\n- [ ] "
+        "\n> [!NOTE]\n", "\n> [!TIP]\n", "\n> [!IMPORTANT]\n", "\n> [!WARNING]\n", "\n> [!CAUTION]\n", "\n> "
+        "\n```blood\n", "\n```sh\n", "\n```json\n", "\n| Hora |", "\n---\n\n## "
+    ] {
+        if !text.contains(want) { std.test.fail_msg("falta «$want»") }
+    }
+    // Cada valla abierta se cierra: si no, medio documento sería código.
+    let fences: u64 = 0
+    for line in text.lines() { if line.starts_with("```") { fences += 1 } }
+    assert fences > 100 && fences % 2 == 0
+}

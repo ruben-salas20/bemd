@@ -1,0 +1,395 @@
+namespace bemd_render
+
+priv fn layout(width: f32, height: f32, scale: f32) -> ChromeLayout { ChromeLayout.new(width, height, scale, ChromeParts {}) }
+
+priv fn zen(width: f32, height: f32, scale: f32) -> ChromeLayout { ChromeLayout.new(width, height, scale, ChromeParts { zen: true }) }
+
+/// Ninguna barra real mide 0, así que las comprobaciones fallan si no hay.
+const NO_BAR: Draw = Draw { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+priv fn shown_text(c: Chrome, slot: ChromeSlot) -> str { c.label(slot).text.to_str() ?? "<utf-8 inválido>" }
+
+priv fn buffer_of(text: str) -> bemd_core.Buffer { bemd_core.Buffer.from_bytes(text) }
+
+priv fn stats_of(text: str, caret: u64) -> DocStats {
+    let s = DocStats.new()
+    s.scan(buffer_of(text), caret)
+    s
+}
+
+test "a 1536×960 las barras miden 36 y 28 px y la columna, 720 centrada" {
+    let l = layout(1536.0, 960.0, 1.0)
+    assert l.top == Rect { x: 0.0, y: 0.0, w: 1536.0, h: 36.0 }
+    assert l.bottom == Rect { x: 0.0, y: 932.0, w: 1536.0, h: 28.0 }
+    assert l.body == Rect { x: 0.0, y: 36.0, w: 1536.0, h: 896.0 }
+    assert l.page == Rect { x: 408.0, y: 36.0, w: 720.0, h: 896.0 }
+    assert l.side.w == 0.0
+}
+
+test "a escala 1.25 las medidas crecen y caen en píxeles enteros" {
+    let l = layout(1920.0, 1200.0, 1.25)
+    assert l.top.h == 45.0 && l.bottom.h == 35.0 && l.bottom.y == 1165.0
+    assert l.page.w == 900.0 && l.page.x == 510.0
+    // La misma columna que usa `View`: el marco y el texto no pueden discrepar.
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("Texto.\n")
+        for width in [1920.0f32, 1301.0, 1000.0, 777.0, 501.0] {
+            let v = View.new(width, 1200.0, 1.25)
+            v.render(d, 0, "")
+            assert layout(width, 1200.0, 1.25).page.x == v.caret_rect().x
+        }
+    }
+}
+
+test "el índice ocupa 248 px y desaparece por debajo de 860" {
+    let with_index = ChromeParts { index: true }
+    let l = ChromeLayout.new(1536.0, 960.0, 1.0, with_index)
+    assert l.side == Rect { x: 0.0, y: 36.0, w: 248.0, h: 896.0 }
+    assert l.page.w == 720.0 && l.page.x == 248.0 + (1288.0 - 720.0) / 2.0
+    assert ChromeLayout.new(860.0, 600.0, 1.0, with_index).side.w == 248.0
+    assert ChromeLayout.new(859.0, 600.0, 1.0, with_index).side.w == 0.0
+    // El límite es de píxeles lógicos.
+    assert ChromeLayout.new(1074.0, 600.0, 1.25, with_index).side.w == 0.0
+    assert ChromeLayout.new(1075.0, 600.0, 1.25, with_index).side.w == 310.0
+    assert ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts { index: true, zen: true }).side.w == 0.0
+}
+
+test "al estrechar la ventana la columna encoge sin saltos y conserva el margen" {
+    let last = layout(900.0, 600.0, 1.0).page.w
+    assert last == 720.0
+    let width: f32 = 899.0
+    while width >= 330.0 {
+        let l = layout(width, 600.0, 1.0)
+        assert l.page.w <= last && last - l.page.w <= 1.0
+        assert l.page.x >= GUTTER && l.page.x + l.page.w <= width
+        last = l.page.w
+        width -= 1.0
+    }
+    assert last < 210.0
+    // Tan estrecha que ya no cabe: no se sale por la izquierda.
+    assert layout(120.0, 40.0, 1.0).page.x == 0.0
+    assert layout(120.0, 40.0, 1.0).body.h == 0.0
+}
+
+test "el modo zen quita las barras y centra la línea activa" {
+    let l = zen(1536.0, 960.0, 1.0)
+    assert l.top.h == 0.0 && l.bottom.h == 0.0 && l.body.h == 960.0 && l.page.x == 408.0
+    for y in [72.0f32, 500.0, 12_345.0] {
+        let scroll = l.zen_scroll(y, 30.0)
+        assert y - scroll + 15.0 == 480.0
+        let (first, last) = l.scroll_range(12_500.0)
+        assert scroll >= first && scroll <= last
+    }
+    // Sin zen no se pasa del principio ni del final.
+    let (first, last) = layout(1536.0, 960.0, 1.0).scroll_range(2000.0)
+    assert first == 0.0 && last == 1040.0
+    let (_, none) = layout(1536.0, 960.0, 1.0).scroll_range(500.0)
+    assert none == 0.0
+}
+
+test "la barra de scroll solo se ve al desplazarse y si el documento no cabe" {
+    let l = layout(1536.0, 960.0, 1.0)
+    assert l.scrollbar(0.0, 5000.0, false).is_none()
+    assert l.scrollbar(0.0, 960.0, true).is_none()
+    assert l.scrollbar(0.0, 961.0, true).is_some()
+}
+
+test "el pulgar mide 3 px, es proporcional y toca los dos extremos" {
+    let l = layout(1536.0, 960.0, 1.0)
+    let top = l.scrollbar(0.0, 3840.0, true) ?? NO_BAR
+    // Un cuarto del documento a la vista: un cuarto de los 896 px entre las barras.
+    assert top.w == 3.0 && top.x == 1533.0 && top.h == 224.0 && top.y == 36.0
+    assert top.color == COAGULO && top.page < 0
+    let half = l.scrollbar(1440.0, 3840.0, true) ?? NO_BAR
+    assert half.y == 36.0 + 336.0
+    let end = l.scrollbar(2880.0, 3840.0, true) ?? NO_BAR
+    assert end.y + end.h == 932.0
+    // Un desplazamiento fuera de rango no saca el pulgar de su sitio.
+    let past = l.scrollbar(99_999.0, 3840.0, true) ?? NO_BAR
+    assert past.y == end.y
+    let before = l.scrollbar(-50.0, 3840.0, true) ?? NO_BAR
+    assert before.y == 36.0
+}
+
+test "el pulgar tiene un alto mínimo en documentos enormes" {
+    let l = layout(1920.0, 1200.0, 1.25)
+    let d = l.scrollbar(1_000_000.0 - 1200.0, 1_000_000.0, true) ?? NO_BAR
+    assert d.h == 30.0 && d.w == 4.0 && d.y + d.h == 1165.0
+    // Ventana casi sin sitio entre las barras.
+    let tiny = layout(400.0, 74.0, 1.0).scrollbar(0.0, 900.0, true) ?? NO_BAR
+    assert tiny.h == 10.0
+    assert layout(400.0, 60.0, 1.0).scrollbar(0.0, 900.0, true).is_none()
+}
+
+test "en modo zen el pulgar también llega a los extremos" {
+    let l = zen(1000.0, 800.0, 1.0)
+    let (first, last) = l.scroll_range(4000.0)
+    let top = l.scrollbar(first, 4000.0, true) ?? NO_BAR
+    let end = l.scrollbar(last, 4000.0, true) ?? NO_BAR
+    assert top.y == 0.0 && end.y + end.h == 800.0
+}
+
+test "línea y columna cuentan desde 1 y por letra visible" {
+    let text = "uno\nniño a\u{301} 👩‍👩‍👧 fin\r\núltima"
+    assert stats_of(text, 0).line == 1 && stats_of(text, 0).column == 1
+    assert stats_of(text, 3).column == 4
+    let s = stats_of(text, 4)
+    assert s.line == 2 && s.column == 1
+    // «niño » son 5 letras y 6 bytes; la «á» suelta son dos caracteres y una letra.
+    assert stats_of(text, 10).column == 6
+    assert stats_of(text, 13).column == 7
+    let family = text.find(" fin") ?? 0
+    assert stats_of(text, family).column == 9
+    let end = stats_of(text, text.len())
+    assert end.line == 3 && end.column == 7
+    assert stats_of("", 0).line == 1 && stats_of("", 0).column == 1
+    // Tras el último salto de línea hay una línea vacía.
+    assert stats_of("a\n", 2).line == 2 && stats_of("a\n", 2).column == 1
+}
+
+test "las palabras no cuentan los marcadores sueltos" {
+    assert stats_of("", 0).words == 0
+    assert stats_of("  \n\t ", 0).words == 0
+    assert stats_of("# Título\n\n- **uno** dos\n\n---\n", 0).words == 3
+    assert stats_of("ñandú — él, 0.25 ms | x |", 0).words == 5
+    assert stats_of("[la guía](https://example.com/a) 你好", 0).words == 3
+}
+
+test "los minutos van a 220 palabras y se redondean hacia arriba" {
+    assert stats_of("", 0).minutes() == 0
+    assert stats_of("una", 0).minutes() == 1
+    assert stats_of(std.text.repeat("voz ", 220), 0).minutes() == 1
+    assert stats_of(std.text.repeat("voz ", 221), 0).minutes() == 2
+    assert stats_of(std.text.repeat("voz ", 2200), 0).minutes() == 10
+}
+
+test "las cifras al día tras cada edición son las de contar todo" (seed: u64) {
+    let pieces: [str; 12] = [" ", "\n", "a", "ñ", "# ", "e\u{301}", "\r\n", "dos palabras", "—", "👩‍👩‍👧", "", "x\ny"]
+    let r = std.rand.seeded(seed)
+    let b = buffer_of("Un párrafo\ncon tres líneas\ny algo más.")
+    let s = DocStats.new()
+    s.scan(b, 0)
+    let check = DocStats.new()
+    for _ in 0..400 {
+        let from = bemd_core.floor_boundary(b, r.below(b.len() + 1))
+        let to = from
+        for _ in 0..r.below(4) { to = bemd_core.next_boundary(b, to) }
+        let text = pieces[r.below(12)]
+        s.before_edit(b, from, to - from)
+        b.splice(from, to - from, text)
+        s.after_edit(b, from, text.len(), from + text.len())
+        check.scan(b, from + text.len())
+        assert s.words == check.words && s.line == check.line && s.column == check.column
+        let caret = bemd_core.floor_boundary(b, r.below(b.len() + 1))
+        s.move_to(b, caret)
+        check.scan(b, caret)
+        assert s.line == check.line && s.column == check.column
+    }
+}
+
+test "teclear no pide memoria para las cifras ni para las barras" {
+    let b = buffer_of(std.text.repeat("Una línea con acentuación y varias palabras.\n", 2000))
+    let l = layout(1920.0, 1200.0, 1.25)
+    let c = Chrome.new()
+    c.set_file("/home/alguien/notas/2026/hemostasia.md", true)
+    let s = DocStats.new()
+    let at: u64 = 40_000
+    while b.byte(at) != ' ' { at += 1 }
+    s.scan(b, at)
+    let allocs: [u64; 2] = [0, 0]
+    // La primera vuelta reserva lo que luego se reutiliza.
+    for round in 0..2u64 {
+        let before = std.perf.heap_allocs()
+        for i in 0..80u64 {
+            // Veinte letras y veinte borrados, para que la línea no crezca sin fin.
+            if i / 20 % 2 == 0 {
+                s.before_edit(b, at, 0)
+                b.splice(at, 0, "é")
+                at += 2
+                s.after_edit(b, at - 2, 2, at)
+            } else {
+                at -= 2
+                s.before_edit(b, at, 2)
+                b.splice(at, 2, "")
+                s.after_edit(b, at, 0, at)
+            }
+            // Con el cursor lejos del hueco, la línea queda partida.
+            s.move_to(b, at + 6)
+            c.update(l, s)
+        }
+        allocs[round] = std.perf.heap_allocs() - before
+    }
+    assert allocs[0] > 0 && allocs[1] == 0
+}
+
+test "las barras dicen ruta, modo, posición y cifras" {
+    let c = Chrome.new()
+    c.set_file("/tmp/notas.md", false)
+    let l = layout(1536.0, 960.0, 1.0)
+    c.update(l, stats_of("uno dos\ntres", 9))
+    assert shown_text(c, .Path) == "/tmp/notas.md"
+    assert shown_text(c, .Drop) == "" && shown_text(c, .Notice) == ""
+    assert shown_text(c, .Mode) == "Viva"
+    assert shown_text(c, .Position) == "Ln 2, Col 2"
+    assert shown_text(c, .Stats) == "3 palabras · 1 min"
+    // Solo los dos fondos, del color del lienzo.
+    assert c.draws.len() == 2 && c.draws[0].color == VACIO && c.draws[0].h == 36.0 && c.draws[1].y == 932.0
+
+    c.set_file("/tmp/notas.md", true)
+    c.mode = .Read
+    c.zoom = 125
+    c.update(l, stats_of("uno", 0))
+    assert shown_text(c, .Drop) == "\u{f043}" && c.label(.Drop).para.color == ARTERIAL
+    assert c.label(.Drop).band.x + c.label(.Drop).band.w < c.label(.Path).band.x
+    assert shown_text(c, .Mode) == "Lectura"
+    assert shown_text(c, .Stats) == "125 % · 1 palabra · 1 min"
+
+    c.set_file("", false)
+    c.mode = .Split
+    c.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts { index: true }), DocStats.new())
+    assert shown_text(c, .Path) == "sin título" && shown_text(c, .Mode) == "Doble"
+    assert c.draws.len() == 3 && c.draws[0].color == PANEL && c.draws[0].w == 248.0
+}
+
+test "el aviso ocupa el sitio de la ruta y no se pierde en modo zen" {
+    let c = Chrome.new()
+    c.set_file("/tmp/notas.md", true)
+    c.set_notice("Otro programa cambió el archivo.", true)
+    c.update(layout(1536.0, 960.0, 1.0), DocStats.new())
+    assert shown_text(c, .Path) == "" && shown_text(c, .Notice) == "Otro programa cambió el archivo."
+    assert c.label(.Notice).para.color == ARTERIAL && c.draws[0].color == SUPERFICIE
+    c.set_notice("Guardado.", false)
+    c.update(zen(1536.0, 960.0, 1.0), DocStats.new())
+    assert c.label(.Notice).para.color == AVISO
+    assert c.draws.len() == 1 && c.draws[0].h == 36.0
+    assert shown_text(c, .Position) == "" && shown_text(c, .Mode) == ""
+    c.set_notice("", false)
+    c.update(zen(1536.0, 960.0, 1.0), DocStats.new())
+    assert c.draws.len() == 0
+    for l in c.labels { assert l.text.len() == 0 }
+}
+
+test "los textos de una barra no se pisan, tampoco en una ventana estrecha" {
+    let c = Chrome.new()
+    for step in 0..180u64 {
+        let width = 1600.0 - step.to_f32() * 7.0
+        c.update(layout(width, 600.0, 1.0), DocStats.new())
+        let path = c.label(.Path).band
+        let position = c.label(.Position).band
+        let page = c.label(.Mode).band
+        assert path.w > 0.0 && path.x + path.w < page.x
+        assert position.x + position.w <= c.label(.Stats).band.x
+        assert page.x + page.w <= width
+    }
+}
+
+test "una ruta larga pierde el principio, nunca el nombre del archivo" {
+    let c = Chrome.new()
+    c.set_file("/home/alguien/${std.text.repeat("carpeta-añeja/", 20)}skill.md", false)
+    c.update(layout(500.0, 600.0, 1.0), DocStats.new())
+    let short = shown_text(c, .Path)
+    assert short.starts_with("…") && short.ends_with("/skill.md")
+    assert std.text.grapheme_count(short) == (c.label(.Path).band.w / 6.4).to_u64()
+}
+
+test "cada texto se coloca centrado en su barra y se recorta si no cabe" {
+    let c = Chrome.new()
+    c.set_file("a.md", false)
+    c.update(layout(1536.0, 960.0, 1.0), DocStats.new())
+    let s = Strip { page: 1, y: 64, w: 52, h: 18, id: 1 }
+    // Cada franja trae 6 px de margen a cada lado.
+    let path = c.label(.Path).draw(s, 1.0)
+    assert path.page == 1 && path.sy == 64.0 && path.sx == 0.0
+    assert path.x == 402.0 && path.y == 9.0 && path.w == 52.0 && path.h == 18.0
+    let mode = c.label(.Mode).draw(s, 1.0)
+    assert mode.x + mode.w - 6.0 == 1128.0
+    let stats = c.label(.Stats).draw(s, 1.0)
+    assert stats.x + stats.w - 6.0 == 1128.0 && stats.y == 937.0
+
+    let long = Strip { w: 900, ..s }
+    let cut = c.label(.Path).draw(long, 1.0)
+    assert cut.w == c.label(.Path).band.w + 12.0 && cut.sx == 900.0 - cut.w
+    let position = c.label(.Position).draw(long, 1.0)
+    assert position.sx == 0.0 && position.x + position.w - 6.0 <= c.label(.Stats).band.x
+}
+
+/// Hojas de 100 px pegadas, ninguna lista.
+priv fn even_spans(count: u64) -> Vec<LeafSpan> {
+    let out: Vec<LeafSpan> = []
+    for i in 0..count { out.push(LeafSpan { top: i.to_f32() * 100.0, height: 100.0, ready: false }) }
+    out
+}
+
+test "se prepara una pantalla a cada lado, primero hacia donde se va" {
+    let spans = even_spans(100)
+    let p = PrefetchPlan.new()
+    // Se ven las hojas 20 a 29.
+    p.update(spans, 2000.0, 1000.0, true)
+    assert p.queue.len() == 20
+    for i in 0..10u64 { assert p.queue[i] == 30 + i && p.queue[10 + i] == 19 - i }
+    p.update(spans, 2000.0, 1000.0, false)
+    for i in 0..10u64 { assert p.queue[i] == 19 - i && p.queue[10 + i] == 30 + i }
+}
+
+test "lo que ya está listo no se vuelve a pedir" {
+    let spans = even_spans(100)
+    for i in 30..35 { spans[i].ready = true }
+    let p = PrefetchPlan.new()
+    p.update(spans, 2000.0, 1000.0, true)
+    assert p.queue.len() == 15 && p.queue[0] == 35
+    for i in 10..40 { spans[i].ready = true }
+    p.update(spans, 2000.0, 1000.0, true)
+    assert p.queue.len() == 0
+}
+
+test "en los extremos del documento solo hay un lado" {
+    let spans = even_spans(30)
+    let p = PrefetchPlan.new()
+    p.update(spans, 0.0, 1000.0, true)
+    assert p.queue.len() == 10 && p.queue[0] == 10
+    p.update(spans, 2000.0, 1000.0, true)
+    assert p.queue.len() == 10 && p.queue[0] == 19
+    // En modo zen el desplazamiento puede ser negativo.
+    p.update(spans, -500.0, 1000.0, true)
+    assert p.queue.len() == 10 && p.queue[0] == 5
+    p.update([], 0.0, 1000.0, true)
+    assert p.queue.len() == 0
+    p.update(spans, 0.0, 0.0, true)
+    assert p.queue.len() == 0
+}
+
+test "una hoja que asoma se prepara antes que ninguna" {
+    // La 1 empieza dentro de la ventana y sigue más abajo; la 0 cabe entera.
+    let spans = [
+        LeafSpan { top: 0.0, height: 900.0, ready: false }
+        LeafSpan { top: 900.0, height: 1500.0, ready: false }
+        LeafSpan { top: 2400.0, height: 50.0, ready: false }
+    ]
+    let p = PrefetchPlan.new()
+    p.update(spans, 0.0, 1000.0, true)
+    assert p.queue.len() == 1 && p.queue[0] == 1
+}
+
+test "la cola nunca pide más de lo que cabe en el atlas" {
+    let p = PrefetchPlan.new()
+    // Tres pantallas de 4000 px no caben en las cuatro páginas.
+    p.update(even_spans(200), 8000.0, 4000.0, true)
+    assert p.queue.len() > 0 && p.queue.len() < 80
+    assert p.queue[0] == 120
+    // Con 4K y hojas de una línea, que desperdician más, sigue cabiendo lo pedido.
+    let small: Vec<LeafSpan> = []
+    for i in 0..2000 { small.push(LeafSpan { top: i.to_f32() * 60.0, height: 60.0, ready: false }) }
+    p.update(small, 30_000.0, 2160.0, true)
+    let used: u32 = 0
+    for _ in p.queue { used += 64 }
+    assert used + 36 * 64 <= PAGES * PAGE_HEIGHT
+}
+
+test "planificar no pide memoria y mira solo lo cercano" {
+    let spans = even_spans(20_000)
+    let p = PrefetchPlan.new()
+    p.update(spans, 900_000.0, 1000.0, true)
+    let before = std.perf.heap_allocs()
+    for i in 0..100 { p.update(spans, 900_000.0 + i.to_f32(), 1000.0, i % 2 == 0) }
+    assert std.perf.heap_allocs() == before
+}
