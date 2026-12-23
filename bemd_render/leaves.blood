@@ -1,0 +1,332 @@
+/// Reparto de un bloque en hojas: los trozos que se componen y pintan de una vez.
+///
+/// Una lista da una hoja por elemento. El código, el frontmatter, las citas y demás bloques que
+/// conservan sus líneas se parten cada `LEAF_LINES`. El resto es una sola hoja.
+namespace bemd_render
+
+priv const LEAF_LINES: u64 = 64
+/// Un trozo editado con menos líneas se une al siguiente, para que borrar no deje migajas.
+priv const FEW_LINES: u64 = 16
+
+/// Lo que se dibuja delante de un elemento de lista.
+@derive(Copy, Eq)
+priv enum Mark {
+    None
+    Bullet
+    Number { value: u32 }
+}
+
+/// Qué parte del bloque ocupa una hoja. Los offsets cuentan desde el principio del bloque.
+@derive(Copy, Eq)
+priv struct Part {
+    from: u64 = 0
+    /// Bytes hasta la hoja siguiente.
+    len: u64
+    /// Bytes de contenido, sin el salto de línea final.
+    body: u64
+    /// Bytes de marcador ocultos al principio.
+    prefix: u64 = 0
+    /// Líneas del archivo, para estimar la altura.
+    lines: u32 = 1
+    /// Abre el bloque.
+    first: bool = false
+    mark: Mark = .None
+    /// Nivel de sangría; solo las listas pasan de 1.
+    depth: u32 = 1
+    /// Columnas de sangría ocultas en las líneas que siguen a la primera de un elemento.
+    margin: u32 = 0
+    /// Huella del texto; 0 si no se calculó.
+    sum: u64 = 0
+}
+
+/// Las dos hojas se ven igual, aunque hayan cambiado de sitio.
+priv fn looks_like(p: Part, other: Part) -> bool {
+    let moved = Part { from: other.from, ..p }
+    p.sum != 0 && moved == other
+}
+
+priv fn fingerprint(text: [u8]) -> u64 { std.num.max(std.hash.wyhash(text, 0), 1) }
+
+/// El bloque cabe siempre en una hoja, porque sus líneas se recomponen juntas.
+priv fn is_single(kind: bemd_core.BlockKind) -> bool { kind is .Blank | .Paragraph | .Rule | .Heading(_) }
+
+/// Primera columna y primer byte que no son sangría. Un tabulador salta al siguiente múltiplo de 4.
+priv fn indentation(text: [u8], from: u64, end: u64, column: u64) -> (u64, u64) {
+    let i = from
+    let col = column
+    while i < end {
+        if text[i] == ' ' { col += 1 } else if text[i] == '\t' { col = (col / 4 + 1) * 4 } else { break }
+        i += 1
+    }
+    (col, i)
+}
+
+/// Bytes ocultos al principio de la línea `[from, end)` de una hoja: `> ` en las citas y la
+/// sangría del elemento en las listas.
+priv fn hidden_start(kind: bemd_core.BlockKind, margin: u64, text: [u8], from: u64, end: u64) -> u64 {
+    match kind {
+        .Quote | .Callout { .. } => {
+            let i = from
+            while i < end && i < from + 3 && text[i] == ' ' { i += 1 }
+            if i == end || text[i] != '>' { return 0 }
+            i += 1
+            if i < end && text[i] == ' ' { i += 1 }
+            i - from
+        }
+        .List => {
+            let i = from
+            let col: u64 = 0
+            while i < end && col < margin && (text[i] == ' ' || text[i] == '\t') {
+                col = if text[i] == ' ' { col + 1 } else { (col / 4 + 1) * 4 }
+                i += 1
+            }
+            i - from
+        }
+        _ => 0
+    }
+}
+
+/// Quita de `text` lo que `hidden_start` oculta en todas las líneas menos la primera, y anota los
+/// cortes. `text` empieza justo detrás del prefijo de la hoja.
+priv fn hide_line_starts(kind: bemd_core.BlockKind, margin: u64, mut text: std.bytes.Bytes, mut cuts: Vec<Cut>) {
+    cuts.clear()
+    if !(kind is .Quote | .Callout { .. } | .List) { return }
+    let read: u64 = 0
+    let write: u64 = 0
+    let n = text.len()
+    while read < n {
+        let end = std.num.min(std.bytes.find_byte(text, read, n, '\n') + 1, n)
+        let hide = if read == 0 { 0 } else { hidden_start(kind, margin, text, read, end) }
+        if hide > 0 { cuts.push(Cut { at: read, len: hide }) }
+        let count = end - read - hide
+        if write < read + hide { text.copy_within(write, read + hide, count) }
+        write += count
+        read = end
+    }
+    text.truncate(write)
+}
+
+/// Parte un bloque línea a línea. `text` es el bloque entero y `body` lo que mide sin las líneas
+/// vacías del final. Los trozos de `old` que siguen intactos por delante y por detrás de la
+/// edición conservan sus límites: insertar una línea no desplaza los demás cortes.
+priv fn split_lines(kind: bemd_core.BlockKind, text: [u8], body: u64, old: Vec<Leaf>, mut out: Vec<Part>) {
+    let at: u64 = 0
+    let head: u64 = 0
+    while head + 1 < old.len() {
+        let p = old[head].part
+        if !p.sits_at(text, at) { break }
+        out.push(Part { from: at, ..p })
+        at += p.len
+        head += 1
+    }
+    let to = text.len()
+    let tail = old.len()
+    while tail > head {
+        let p = old[tail - 1].part
+        if p.len > to - at || (p.len == to) != p.first || !p.sits_at(text, to - p.len) { break }
+        if to > p.len && text[to - p.len - 1] != '\n' { break }
+        to -= p.len
+        tail -= 1
+    }
+    if tail == old.len() && at >= body && out.try_pop() is .Some(p) {
+        // Solo quedan líneas vacías, que son de la última hoja.
+        at = p.from
+    }
+    let lines = count_lines(text[at..std.num.max(at, std.num.min(to, body))])
+    while lines < FEW_LINES && at < to && tail < old.len() {
+        to += old[tail].part.len
+        lines += old[tail].part.lines.to_u64()
+        tail += 1
+    }
+    if at < to {
+        let pieces = std.num.max((lines + LEAF_LINES - 1) / LEAF_LINES, 1)
+        let done: u64 = 0
+        for k in 1..=pieces {
+            let from = at
+            let upto = lines * k / pieces
+            for _ in done..upto { at = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len()) }
+            if k == pieces { at = to }
+            let content = if at == text.len() { body } else { at - 1 - if at > from + 1 && text[at - 2] == '\r' { 1u64 } else { 0 } }
+            out.push(Part {
+                from, len: at - from, body: content - from
+                prefix: hidden_start(kind, 0, text, from, content)
+                lines: (upto - done).to_u32(), first: from == 0, sum: fingerprint(text[from..at])
+            })
+            done = upto
+        }
+    }
+    for i in tail..old.len() {
+        out.push(Part { from: to, ..old[i].part })
+        to += old[i].part.len
+    }
+}
+
+priv fn Part.sits_at(p: Part, text: [u8], at: u64) -> bool {
+    at + p.len <= text.len() && fingerprint(text[at..at + p.len]) == p.sum
+}
+
+priv fn count_lines(text: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        n += 1
+    }
+    n
+}
+
+/// Lo que abre un elemento: `- `, `* `, `+ `, `1. ` o `1) `.
+@derive(Copy)
+priv struct Opener {
+    mark: Mark
+    /// Bytes del marcador, sin el espacio.
+    len: u64
+    /// No hay nada detrás.
+    empty: bool
+}
+
+priv fn opener_at(text: [u8], from: u64, end: u64) -> Option<Opener> {
+    let i = from
+    let mark: Mark = .Bullet
+    if text[i] == '-' || text[i] == '*' || text[i] == '+' {
+        if is_rule(text, from, end) { return .None }
+        i += 1
+    } else {
+        let value: u32 = 0
+        while i < end && i < from + 9 && text[i] >= '0' && text[i] <= '9' {
+            value = value * 10 + (text[i] - '0').to_u32()
+            i += 1
+        }
+        if i == from || i == end || text[i] != '.' && text[i] != ')' { return .None }
+        mark = .Number(value)
+        i += 1
+    }
+    if i < end && text[i] != ' ' && text[i] != '\t' { return .None }
+    let (_, content) = indentation(text, i, end, 0)
+    .Some(Opener { mark, len: i - from, empty: content == end })
+}
+
+/// `* * *` o `- - -`: una regla, no una lista.
+priv fn is_rule(text: [u8], from: u64, end: u64) -> bool {
+    let n: u64 = 0
+    for k in from..end {
+        if text[k] == text[from] { n += 1 } else if text[k] != ' ' && text[k] != '\t' { return false }
+    }
+    n >= 3
+}
+
+/// Longitud de la valla de código que empieza en `from`, o 0.
+priv fn fence_at(text: [u8], from: u64, end: u64) -> u64 {
+    if from == end || text[from] != '`' && text[from] != '~' { return 0 }
+    let i = from
+    while i < end && text[i] == text[from] { i += 1 }
+    if i - from < 3 { return 0 }
+    if text[from] == '`' && std.bytes.find_byte(text, i, end, '`') < end { return 0 }
+    i - from
+}
+
+/// Parte una lista en sus elementos, también los anidados. `levels` guarda la columna donde
+/// empieza el texto de cada nivel abierto.
+priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Part>) {
+    levels.clear()
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    let after_blank = false
+    let in_paragraph = false
+    // Final de la última línea con texto y de la última línea.
+    let filled: u64 = 0
+    let last_end: u64 = 0
+    let at: u64 = 0
+    while at < body {
+        let start = at
+        let end = std.bytes.next_line(text[0..body], mut at)
+        let (col, i) = indentation(text, start, end, 0)
+        if i == end {
+            if out.len() > 0 { out[out.len() - 1].lines += 1 }
+            after_blank = true
+            in_paragraph = false
+            last_end = end
+            continue
+        }
+        let depth = levels.len()
+        while depth > 0 && col < levels[depth - 1] { depth -= 1 }
+        if fence != 0 && depth < levels.len() {
+            // El elemento terminó sin cerrar su valla.
+            fence = 0
+            after_blank = true
+        }
+        let content = i
+        let opened = false
+        if fence == 0 {
+            let base = if depth > 0 { levels[depth - 1] } else { 0 }
+            if col - base < 4 && opener_at(text, i, end) is .Some(o) {
+                // Dentro de un párrafo solo abre lista un elemento con texto, y si es numerado, el 1.
+                let inside = in_paragraph && depth > 0 && depth == levels.len()
+                if !inside || !o.empty && (o.mark == .Bullet || o.mark == .Number(1)) {
+                    let marked = col + o.len
+                    let (next, k) = indentation(text, i + o.len, end, marked)
+                    content = k
+                    if o.empty || next - marked > 4 {
+                        next = marked + 1
+                        content = std.num.min(i + o.len + 1, end)
+                    }
+                    levels.truncate(depth)
+                    levels.push(next)
+                    depth += 1
+                    close_part(mut out, start, filled)
+                    out.push(Part { from: start, len: 0, body: 0, prefix: content - start, mark: o.mark, depth: depth.to_u32(), margin: next.to_u32() })
+                    opened = true
+                    in_paragraph = !o.empty
+                }
+            }
+            if !opened {
+                in_paragraph = true
+                if after_blank && depth > 0 && depth < levels.len() {
+                    // Un párrafo más del elemento que contiene la sublista.
+                    levels.truncate(depth)
+                    close_part(mut out, start, filled)
+                    out.push(continued(text, start, end, depth, levels[depth - 1]))
+                    opened = true
+                }
+            }
+        }
+        if !opened && (out.len() == 0 || out[out.len() - 1].lines.to_u64() >= LEAF_LINES) {
+            close_part(mut out, start, last_end)
+            out.push(continued(text, start, end, std.num.max(levels.len(), 1), if levels.len() > 0 { levels[levels.len() - 1] } else { 0 }))
+            opened = true
+        }
+        if !opened { out[out.len() - 1].lines += 1 }
+
+        let run = fence_at(text, content, end)
+        if fence == 0 && run > 0 {
+            fence = text[content]
+            fence_len = run
+            in_paragraph = false
+        } else if fence != 0 && run >= fence_len && text[content] == fence {
+            let (_, rest) = indentation(text, content + run, end, 0)
+            if rest == end { fence = 0 }
+            in_paragraph = false
+        }
+        after_blank = false
+        filled = end
+        last_end = end
+    }
+    close_part(mut out, text.len(), filled)
+    for i in 0..out.len() {
+        let p = out[i]
+        out[i].first = i == 0
+        out[i].sum = fingerprint(text[p.from..p.from + p.len])
+    }
+}
+
+/// Una hoja que sigue un elemento ya empezado, así que no lleva marca.
+priv fn continued(text: [u8], start: u64, end: u64, depth: u64, margin: u64) -> Part {
+    Part { from: start, len: 0, body: 0, prefix: hidden_start(.List, margin, text, start, end), depth: depth.to_u32(), margin: margin.to_u32() }
+}
+
+priv fn close_part(mut out: Vec<Part>, end: u64, content: u64) {
+    if out.len() == 0 { return }
+    let i = out.len() - 1
+    out[i].len = end - out[i].from
+    out[i].body = content - out[i].from
+}

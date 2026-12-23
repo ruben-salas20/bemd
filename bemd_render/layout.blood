@@ -18,7 +18,7 @@ pub struct Rect {
 }
 
 /// Cada ranura guarda una composición hasta el siguiente `shape` sobre ella.
-/// `SLOT_ACTIVE` siempre contiene el bloque del cursor; las demás son de usar y tirar.
+/// `SLOT_ACTIVE` siempre contiene la hoja del cursor; las demás son de usar y tirar.
 pub const SLOT_ACTIVE: u32 = 0
 pub const SLOT_LEAF: u32 = 1
 pub const SLOT_LABEL: u32 = 2
@@ -49,27 +49,43 @@ pub service Painter {
     fn draw(draws: [Draw], clear: u32);
 }
 
-/// Correspondencia entre el bloque en el archivo y el texto que recibe `Shaper`.
-/// Fase 0: un prefijo oculto y la composición en curso. La fase 2 la amplía a varios tramos
-/// ocultos; `to_visible` y `to_source` no cambian.
-@derive(Copy)
+/// `len` bytes ocultos en mitad de una hoja, como el `> ` que abre cada línea de una cita.
+/// `at` cuenta bytes del archivo desde el final del prefijo oculto.
+@derive(Copy, Eq)
+pub struct Cut {
+    pub at: u64
+    pub len: u64
+}
+
+/// Correspondencia entre una hoja en el archivo y el texto que recibe `Shaper`: un prefijo
+/// oculto, cortes al principio de las demás líneas y la composición en curso.
+/// La fase 2 añade cortes en línea; `to_visible` y `to_source` no cambian.
 pub struct TextMap {
-    /// Bytes del bloque que no se muestran al principio.
+    /// Bytes de la hoja que no se muestran al principio.
     pub hidden: u64 = 0
-    /// Bytes del bloque que se muestran.
+    /// Bytes de la hoja que se muestran, sin contar los cortes.
     pub shown: u64 = 0
     /// Composición insertada: existe en pantalla pero no en el archivo.
     pub extra_at: u64 = 0
     pub extra_len: u64 = 0
+    /// Ordenados y sin solaparse.
+    pub cuts: Vec<Cut> = []
 }
 
-/// Offset dentro del bloque → byte del texto visible.
+/// Offset dentro de la hoja → byte del texto visible. Un offset oculto da el primer byte
+/// visible que lo sigue.
 pub fn TextMap.to_visible(m: TextMap, offset: u64) -> u64 {
-    let v = std.num.min(offset.saturating_sub(m.hidden), m.shown)
+    let s = offset.saturating_sub(m.hidden)
+    let gone: u64 = 0
+    for c in m.cuts {
+        if s <= c.at { break }
+        gone += std.num.min(s - c.at, c.len)
+    }
+    let v = std.num.min(s - gone, m.shown)
     if m.extra_len > 0 && v >= m.extra_at { v + m.extra_len } else { v }
 }
 
-/// Byte del texto visible → offset dentro del bloque.
+/// Byte del texto visible → offset dentro de la hoja, siempre detrás de lo oculto.
 pub fn TextMap.to_source(m: TextMap, visible: u64) -> u64 {
     let v = if visible <= m.extra_at || m.extra_len == 0 {
         visible
@@ -78,10 +94,15 @@ pub fn TextMap.to_source(m: TextMap, visible: u64) -> u64 {
     } else {
         visible - m.extra_len
     }
-    m.hidden + std.num.min(v, m.shown)
+    let s = std.num.min(v, m.shown)
+    for c in m.cuts {
+        if c.at > s { break }
+        s += c.len
+    }
+    m.hidden + s
 }
 
-/// Prepara el texto visible de un bloque: mismo número de bytes, sin caracteres de control y
+/// Prepara el texto visible de una hoja: mismo número de bytes, sin caracteres de control y
 /// con los saltos de línea blandos convertidos en espacios si `breaks` es falso.
 pub fn normalize(mut text: [u8], breaks: bool) {
     for i in 0..text.len() {
@@ -95,7 +116,7 @@ pub fn normalize(mut text: [u8], breaks: bool) {
     }
 }
 
-/// Huella de cada línea del bloque activo, para repintar solo las que cambian.
+/// Huella de cada línea de la hoja activa, para repintar solo las que cambian.
 pub struct LineSums {
     priv starts: Vec<u32>
     priv now: Vec<u64>

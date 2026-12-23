@@ -2,64 +2,142 @@ namespace bemd_render
 
 pub const PAGE_HEIGHT: u32 = 2048
 pub const PAGES: u32 = 4
-/// Una hoja más alta se reparte en varias franjas de esta altura.
+/// Una hoja más alta se reparte en varias franjas, cada una de esta altura como mucho.
 pub const STRIP_HEIGHT: u32 = 512
 const STEP: u32 = 32
+const PAGE_CELLS: u32 = PAGE_HEIGHT / STEP
+const CELLS: u32 = PAGE_CELLS * PAGES
 
-/// Un trozo de texto ya pintado en la GPU.
+/// Un trozo de texto ya pintado en la GPU. Deja de valer cuando el atlas lo desaloja:
+/// quien lo guarda pregunta con `Atlas.touch` antes de dibujarlo.
 @derive(Copy)
 pub struct Strip {
     pub page: u32
     pub y: u32
     pub w: u32
     pub h: u32
+    priv id: u64
 }
 
-/// Reparte las páginas en franjas de ancho completo, apiladas.
-/// Fase 0: reutiliza huecos de la misma altura y, si se llena, se vacía entero.
-/// La fase 1 descarta primero lo que lleva más tiempo sin verse.
+/// Un tramo de página. Solo cuentan las celdas que abren tramo; `span` lleva a la siguiente.
+@derive(Copy)
+priv struct Cell {
+    span: u32
+    /// 0 = libre.
+    id: u64
+    /// Marca del último uso.
+    seen: u64
+}
+
+/// Reparte las páginas en franjas de ancho completo, apiladas y en múltiplos de `STEP`.
+/// Cuando no hay hueco, desaloja primero la franja que lleva más tiempo sin verse. Las del
+/// fotograma en curso nunca se desalojan.
 pub struct Atlas {
     pub width: u32
-    priv page: u32
-    priv next_y: u32
     priv created: u32
-    priv free: Vec<Strip>
+    priv cells: Vec<Cell>
+    priv last_id: u64
+    /// Crece con cada uso, así que dos franjas nunca empatan.
+    priv clock: u64
+    /// Marca con la que empezó el fotograma.
+    priv frame: u64
 }
 
-pub fn Atlas.new(width: u32) -> Atlas { Atlas { width, page: 0, next_y: 0, created: 0, free: [] } }
+pub fn Atlas.new(width: u32) -> Atlas {
+    let a = Atlas { width, created: 0, cells: Vec.filled(CELLS.to_u64(), Cell { span: 1, id: 0, seen: 0 }), last_id: 0, clock: 0, frame: 0 }
+    a.reset()
+    a
+}
 
-/// `.None` si no cabe: hay que llamar a `reset` y volver a pintar lo visible.
+/// Lo que se use a partir de aquí queda protegido hasta la siguiente llamada.
+pub fn Atlas.begin_frame(mut a: Atlas) { a.frame = a.clock + 1 }
+
+/// `.None` si ni desalojando cabe: el fotograma en curso ocupa demasiado, o está fragmentado.
 pub fn Atlas.alloc(mut a: Atlas, w: u32, h: u32) -> Option<Strip> needs { Painter } {
-    let room = rounded(h)
-    for i in 0..a.free.len() {
-        if rounded(a.free[i].h) == room {
-            let s = a.free[i]
-            let last = a.free[a.free.len() - 1]
-            a.free[i] = last
-            a.free.truncate(a.free.len() - 1)
-            return .Some(Strip { w: std.num.min(w, a.width), h, ..s })
-        }
+    let need = std.num.max((h + STEP - 1) / STEP, 1)
+    if need > PAGE_CELLS { return .None }
+    loop {
+        if a.hole(need) is .Some(at) { return .Some(a.take(at, need, w, h)) }
+        if !a.evict() { return .None }
     }
-    if a.next_y + room > PAGE_HEIGHT {
-        if a.page + 1 >= PAGES { return .None }
-        a.page += 1
-        a.next_y = 0
-    }
-    if a.page >= a.created {
-        Painter.page(a.page, a.width, PAGE_HEIGHT)
-        a.created = a.page + 1
-    }
-    let y = a.next_y
-    a.next_y += room
-    .Some(Strip { page: a.page, y, w: std.num.min(w, a.width), h })
 }
 
-pub fn Atlas.release(mut a: Atlas, s: Strip) { a.free.push(s) }
+/// El hueco más ajustado; entre iguales, el primero. De paso une los huecos contiguos.
+priv fn Atlas.hole(mut a: Atlas, need: u32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_span: u32 = PAGE_CELLS + 1
+    let at: u32 = 0
+    while at < CELLS {
+        let i = at.to_u64()
+        if a.cells[i].id == 0 {
+            let page_end = (at / PAGE_CELLS + 1) * PAGE_CELLS
+            let next = at + a.cells[i].span
+            while next < page_end && a.cells[next.to_u64()].id == 0 { next += a.cells[next.to_u64()].span }
+            a.cells[i].span = next - at
+            if next - at >= need && next - at < best_span {
+                best = .Some(at)
+                best_span = next - at
+            }
+        }
+        at += a.cells[i].span
+    }
+    best
+}
 
+priv fn Atlas.take(mut a: Atlas, at: u32, need: u32, w: u32, h: u32) -> Strip needs { Painter } {
+    let rest = a.cells[at.to_u64()].span - need
+    if rest > 0 { a.cells[(at + need).to_u64()] = Cell { span: rest, id: 0, seen: 0 } }
+    a.last_id += 1
+    a.clock += 1
+    a.cells[at.to_u64()] = Cell { span: need, id: a.last_id, seen: a.clock }
+    let page = at / PAGE_CELLS
+    while a.created <= page {
+        Painter.page(a.created, a.width, PAGE_HEIGHT)
+        a.created += 1
+    }
+    Strip { page, y: at % PAGE_CELLS * STEP, w: std.num.min(w, a.width), h, id: a.last_id }
+}
+
+/// Libera la franja vista hace más tiempo. Falso si todas son de este fotograma.
+priv fn Atlas.evict(mut a: Atlas) -> bool {
+    let oldest: Option<u64> = .None
+    let seen = a.frame
+    let at: u64 = 0
+    while at < a.cells.len() {
+        let c = a.cells[at]
+        if c.id != 0 && c.seen < seen {
+            oldest = .Some(at)
+            seen = c.seen
+        }
+        at += c.span.to_u64()
+    }
+    let .Some(i) = oldest else { return false }
+    a.cells[i].id = 0
+    true
+}
+
+priv fn cell_of(s: Strip) -> u64 { (s.page * PAGE_CELLS + s.y / STEP).to_u64() }
+
+/// La franja sigue pintada.
+pub fn Atlas.holds(a: Atlas, s: Strip) -> bool { a.cells[cell_of(s)].id == s.id }
+
+/// Como `holds`, y además la marca como recién vista.
+pub fn Atlas.touch(mut a: Atlas, s: Strip) -> bool {
+    if !a.holds(s) { return false }
+    a.clock += 1
+    a.cells[cell_of(s)].seen = a.clock
+    true
+}
+
+/// Devuelve el hueco. Soltar una franja ya desalojada no hace nada.
+pub fn Atlas.release(mut a: Atlas, s: Strip) {
+    if a.holds(s) { a.cells[cell_of(s)].id = 0 }
+}
+
+/// Suelta todas las franjas.
 pub fn Atlas.reset(mut a: Atlas) {
-    a.page = 0
-    a.next_y = 0
-    a.free.clear()
+    for c in mut a.cells { c.id = 0 }
+    for p in 0..PAGES { a.cells[(p * PAGE_CELLS).to_u64()].span = PAGE_CELLS }
 }
 
 /// Las texturas se han perdido: se crean de nuevo al volver a usarlas.
@@ -68,5 +146,3 @@ pub fn Atlas.forget(mut a: Atlas, width: u32) {
     a.created = 0
     a.width = width
 }
-
-priv fn rounded(h: u32) -> u32 { (h + STEP - 1) / STEP * STEP }

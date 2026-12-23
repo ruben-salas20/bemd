@@ -1,0 +1,286 @@
+/// El aspecto de cada elemento frente a la sección 2 de docs/DESIGN.md, con Pango, Cairo y
+/// OpenGL ES reales.
+///
+/// Cada elemento se comprueba dos veces: sus adornos, contra las medidas y colores de la tabla;
+/// y la imagen entera, contra `bemd_app/reference/<elemento>.png`. Si el cambio de aspecto es
+/// intencionado, `BEMD_UPDATE_REFERENCE=1 blood test bemd_app` vuelve a guardar las imágenes.
+namespace bemd_app
+
+const REFERENCE_DIR: str = "bemd_app/reference"
+const REFERENCE_WIDTH: i32 = 900
+const REFERENCE_HEIGHT: i32 = 520
+const REFERENCE_SCALE: f32 = 1.25
+/// Donde empieza la columna: (1125 - 900) / 2, redondeado.
+const LEFT: u64 = 113
+/// Margen para el redondeo de la GPU, de 0 a 255 por canal.
+const TOLERANCE: u8 = 2
+
+/// Imagen de tres bytes por píxel, sin relleno entre filas.
+priv struct Picture {
+    width: u64
+    height: u64
+    rgb: Vec<u8>
+}
+
+/// Rectángulo mínimo que contiene los píxeles de un color exacto. `count` es 0 si no hay.
+@derive(Copy, Eq, Show)
+priv struct Box {
+    x: u64 = 0
+    y: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    count: u64 = 0
+}
+
+priv fn Picture.find(p: Picture, color: u32) -> Box {
+    let want: [u8; 3] = [(color >> 24).to_u8(), (color >> 16 & 255).to_u8(), (color >> 8 & 255).to_u8()]
+    let x0 = p.width
+    let y0 = p.height
+    let x1: u64 = 0
+    let y1: u64 = 0
+    let count: u64 = 0
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let at = (y * p.width + x) * 3
+            if p.rgb[at] != want[0] || p.rgb[at + 1] != want[1] || p.rgb[at + 2] != want[2] { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+            y0 = std.num.min(y0, y)
+            y1 = y + 1
+            count += 1
+        }
+    }
+    if count == 0 { Box {} } else { Box { x: x0, y: y0, w: x1 - x0, h: y1 - y0, count } }
+}
+
+/// Píxeles que se apartan más de `TOLERANCE`.
+priv fn Picture.differs(a: Picture, b: Picture) -> u64 {
+    if a.width != b.width || a.height != b.height { return std.u64.MAX }
+    let n: u64 = 0
+    for i in 0..a.width * a.height {
+        let off = false
+        for k in i * 3..i * 3 + 3 {
+            if std.num.max(a.rgb[k], b.rgb[k]) - std.num.min(a.rgb[k], b.rgb[k]) > TOLERANCE { off = true }
+        }
+        if off { n += 1 }
+    }
+    n
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+}
+
+/// Lee los PNG que escribe Cairo: 8 bits, RGB, sin entrelazar. Cualquier otro formato es un error.
+priv fn decode_png(png: [u8]) -> Picture fails { std.compress.deflate.Error } {
+    assert png.len() > 33 && png[24] == 8 && png[25] == 2 && png[28] == 0
+    let width = u32_at(png, 16)
+    let height = u32_at(png, 20)
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= png.len() {
+        let len = u32_at(png, at)
+        if png[at + 4] == 'I' && png[at + 5] == 'D' && png[at + 6] == 'A' && png[at + 7] == 'T' { packed.push_bytes(png[at + 8..at + 8 + len]) }
+        at += len + 12
+    }
+    let row = width * 3
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: (row + 1) * height })?
+    assert raw.len() == (row + 1) * height
+    let rgb: Vec<u8> = Vec.filled(row * height, 0)
+    for y in 0..height {
+        let filter = raw[y * (row + 1)]
+        for x in 0..row {
+            let left: i32 = if x >= 3 { rgb[y * row + x - 3].to_i32() } else { 0 }
+            let up: i32 = if y > 0 { rgb[(y - 1) * row + x].to_i32() } else { 0 }
+            let corner: i32 = if x >= 3 && y > 0 { rgb[(y - 1) * row + x - 3].to_i32() } else { 0 }
+            let guess: i32 = match filter {
+                0 => 0
+                1 => left
+                2 => up
+                3 => (left + up) / 2
+                _ => paeth(left, up, corner)
+            }
+            rgb[y * row + x] = (raw[y * (row + 1) + 1 + x].to_i32() + guess & 255).to_u8()
+        }
+    }
+    Picture { width, height, rgb }
+}
+
+priv fn paeth(left: i32, up: i32, corner: i32) -> i32 {
+    let p = left + up - corner
+    let a = std.num.max(p - left, left - p)
+    let b = std.num.max(p - up, up - p)
+    let c = std.num.max(p - corner, corner - p)
+    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+}
+
+/// Pinta `markdown` con el cursor en un párrafo final, para que el elemento se vea en reposo, y
+/// compara el resultado con la imagen guardada.
+priv fn picture_of(name: str, markdown: str, dir: std.r#test.TempDir) -> Picture needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.compress.deflate.Error } {
+    let d = bemd_core.Document.from_bytes("$markdown\n\nFin.")
+    let w = window_size()
+    let v = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
+    v.render(d, d.buffer.len(), "")
+    let shot = dir.join("$name.png") ?? "$name.png"
+    assert Platform.snapshot(shot) == 0
+    let bytes = std.sys.Fs.read(shot)?
+    let now = decode_png(bytes)?
+    let saved = "$REFERENCE_DIR/$name.png"
+    if std.sys.Env.var("BEMD_UPDATE_REFERENCE") is .Some(_) {
+        std.sys.Fs.write(saved, bytes)?
+        return now
+    }
+    let wrong = now.differs(decode_png(std.sys.Fs.read(saved)?)?)
+    if wrong > 0 { std.sys.Stdio.eprintln("$name: $wrong píxeles distintos de $saved") }
+    assert wrong == 0
+    now
+}
+
+test "cada elemento se ve como dice la sección 2 del diseño" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("referencia", REFERENCE_WIDTH, REFERENCE_HEIGHT, REFERENCE_SCALE, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd-referencia")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // H1: regla carmesí de 56×3 al ras de la columna.
+        let h1 = picture_of("h1", "# El corte limpio", dir)?
+        let rule = h1.find(bemd_render.CARMESI)
+        assert rule.x == LEFT && rule.w == 70 && rule.h == 4 && rule.count == 280
+        assert h1.find(bemd_render.HUESO_VIVO).count > 0
+
+        // H2 a H6: hueso, y ceniza el último. Sin adornos.
+        let titles = picture_of("titulos", "## Nivel dos\n\n### Nivel tres\n\n#### Nivel cuatro\n\n##### Nivel cinco\n\n###### Nivel seis", dir)?
+        assert titles.find(bemd_render.CARMESI).count == 0
+        assert titles.find(bemd_render.HUESO).count > 0 && titles.find(bemd_render.CENIZA).count > 0
+
+        // Texto: código en línea sobre `superficie_alta`, enlaces y marcadores con su color.
+        let body = picture_of("cuerpo", "Texto con `código`, **negrita**, *cursiva*, ~~tachado~~ y [un enlace](https://github.com).", dir)?
+        for color in [bemd_render.SUPERFICIE_ALTA, bemd_render.CODIGO_EN_LINEA, bemd_render.ENLACE, bemd_render.MARCADOR] {
+            assert body.find(color).count > 0
+        }
+
+        // Cita: barra carmesí de 2 px y texto con sangría de 26.
+        let quote = picture_of("cita", "> La sangre no espera.\n> Y la mano tampoco.\n>\n> > Cita dentro de otra.", dir)?
+        let bar = quote.find(bemd_render.CARMESI)
+        assert bar.x == LEFT && bar.w == 3 && bar.count == bar.w * bar.h && bar.h > 140
+        assert quote.find(bemd_render.HUESO_MEDIO).x >= LEFT + 32
+
+        // Callouts: la barra y la etiqueta llevan el color de su tipo.
+        for (name, color) in [
+            ("NOTE", 0x7d98b8ffu32), ("TIP", 0x8fb573ff), ("IMPORTANT", 0xc46b88ff), ("WARNING", 0xd1bc8cff), ("CAUTION", 0xff4258ff),
+        ] {
+            let callout = picture_of("callout-$name", "> [!$name]\n> Texto del aviso.", dir)?
+            let mark = callout.find(color)
+            assert mark.x == LEFT && mark.w > 90
+            // La barra sola: 3 px de ancho y las dos líneas menos 1 px lógico por lado.
+            assert mark.count > 3 * 73
+            assert callout.find(bemd_render.CARMESI).count == 0
+        }
+
+        // Código y frontmatter: caja con relleno 16/20 y borde izquierdo `coagulo` de 2 px.
+        let code = picture_of("codigo", "Antes.\n\n```blood\nlet x = 1\n```", dir)?
+        let front = picture_of("frontmatter", "---\nname: demo\ndescription: >\n  Usar cuando: haga falta\nmetadata:\n  type: user\n---", dir)?
+        assert front.find(bemd_render.CLAVE_YAML).count > 0 && front.find(bemd_render.HUESO_MEDIO).count > 0
+        for (p, lines) in [(code, 3u64), (front, 7)] {
+            let border = p.find(bemd_render.COAGULO)
+            assert border.x == LEFT - 25 && border.w == 3 && border.count == border.w * border.h
+            assert border.h == lines * 28 + 40
+            let panel = p.find(bemd_render.SUPERFICIE)
+            assert panel.x == border.x + border.w && panel.x + panel.w == LEFT + 925 && panel.h == border.h
+        }
+
+        // Viñeta: un cuadrado carmesí de 5 px, a la izquierda de una sangría de 32.
+        let bullet = picture_of("vineta", "- uno", dir)?
+        let square = bullet.find(bemd_render.CARMESI)
+        assert square.w == 6 && square.h == 6 && square.count == 36
+        assert square.x > LEFT && square.x + square.w < LEFT + 40
+        let list = picture_of("listas", "- uno\n- dos que sigue\n  en otra línea\n  - anidado\n    1. primero\n    2. segundo\n- [ ] pendiente\n- [x] hecha\n\n9) nueve\n10) diez", dir)?
+        assert list.find(bemd_render.CARMESI).count > 5 * 36
+
+        // Regla: 120×1 px centrada.
+        let line = picture_of("regla", "Antes.\n\n---", dir)?.find(bemd_render.COAGULO)
+        assert line.x == LEFT + 375 && line.w == 150 && line.h == 1 && line.count == 150
+
+        Platform.close()
+    }
+}
+
+test "editar listas, citas y código partido deja los mismos píxeles que abrir de nuevo" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        // Todo cabe en la ventana, así que nada se desplaza.
+        assert Platform.open("edicion", 900, 4000, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd-edicion")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = window_size()
+        let list = "- uno\n- dos **fuerte**\n  sigue\n  1. sub\n  2. sub `x`\n- tres\n\n"
+        let quote = "> [!TIP]\n> Una *cosa\n> y otra* más\n\n"
+        let d = bemd_core.Document.from_bytes("$list$quote```\n${std.text.repeat("let x = 1\n", 90)}```\n")
+        let v = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
+        v.render(d, 0, "")
+        let pieces = ["x", "á", "\n", "\n- ", "\n> ", "**", "`", "  ", "# ", "\n\n", "1. ", "\n```\n"]
+        // Dos vistas no pueden convivir: comparten texturas y ranuras. Primero se edita, y al final
+        // se abre cada estado de nuevo.
+        let texts: Vec<Vec<u8>> = []
+        let carets: Vec<u64> = []
+        let edited: Vec<Vec<u8>> = []
+        let rng: u64 = 20
+        for i in 0..30u64 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            // La mitad de las veces, cerca del principio, donde están la lista y el callout.
+            let room = if i % 2 == 0 { d.buffer.len() } else { 110 }
+            let at = snap(d.buffer, rng / 64 % (std.num.min(room, d.buffer.len()) + 1))
+            let to = snap(d.buffer, std.num.min(at + rng / 8 % 5, d.buffer.len()))
+            let piece = pieces[rng / 1024 % 12]
+            v.apply(d.splice(at, std.num.max(to, at) - at, piece))
+            let caret = at + piece.len()
+            v.render(d, caret, "")
+            edited.push(snapshot(dir.join("a.png")?)?)
+            carets.push(caret)
+            let text = std.bytes.Bytes.new()
+            d.buffer.copy_into(0, d.buffer.len(), mut text)
+            texts.push(text.into_vec())
+        }
+        for i in 0..texts.len() {
+            let fresh = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
+            fresh.render(bemd_core.Document.from_bytes(texts[i]), carets[i], "")
+            let opened = snapshot(dir.join("b.png")?)?
+            assert std.slice.eq(edited[i].view_of(), opened.view_of())
+        }
+        Platform.close()
+    }
+}
+
+test "desplazarse por un documento mayor que el atlas no deja restos" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("desplazar", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd-desplazar")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = window_size()
+        let text = ""
+        for i in 0..120u64 { text.push("## Parte $i\n\nTexto número $i.\n\n$i. uno\n   - dos `$i`\n\n> cita $i\n\n```\n${std.text.repeat("let x = $i\n", i % 90)}```\n\n") }
+        let d = bemd_core.Document.from_bytes(text)
+        // Dos veces el mismo recorrido, que baja más de dos atlas y vuelve sobre lo ya visto. La
+        // segunda pinta cada fotograma de cero.
+        let shots: Vec<Vec<u8>> = []
+        for repaint in [false, true] {
+            let v = bemd_render.View.new(w.width.to_f32(), w.height.to_f32(), w.scale)
+            v.render(d, 0, "")
+            for i in 0..60u64 {
+                v.scroll_by(if i % 6 == 5 { 0.0 - 1700.0 } else { 730.0 })
+                if repaint { v.forget_gpu() }
+                v.render(d, 0, "")
+                if i % 2 == 0 { continue }
+                let shot = snapshot(dir.join("a.png")?)?
+                if repaint { assert std.slice.eq(shots[i / 2].view_of(), shot.view_of()) } else { shots.push(shot) }
+            }
+        }
+        Platform.close()
+    }
+}
+
+/// Retrocede al principio del carácter que contiene `at`.
+priv fn snap(b: bemd_core.Buffer, at: u64) -> u64 {
+    let i = at
+    while i > 0 && i < b.len() && b.byte(i) >= 0x80 && b.byte(i) < 0xc0 { i -= 1 }
+    i
+}
