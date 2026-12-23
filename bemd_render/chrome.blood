@@ -1,0 +1,484 @@
+/// El marco de la ventana: barras, columna, barra de scroll, modo zen, cifras del documento y
+/// qué hojas conviene preparar en los ratos libres.
+///
+/// Nada de esto llama a `Shaper` ni a `Painter`: son cuentas que `View` compone en su fotograma.
+/// Todo va en píxeles físicos salvo las constantes y los `Para`, que van en lógicos.
+namespace bemd_render
+
+pub const BOTTOM_BAR: f32 = 28.0
+pub const SIDEBAR: f32 = 248.0
+pub const SCROLLBAR: f32 = 3.0
+/// Con una ventana más estrecha no cabe el índice.
+pub const NARROW: f32 = 860.0
+/// Un documento enorme no deja el pulgar tan pequeño que no se vea.
+const MIN_THUMB: f32 = 24.0
+const WORDS_PER_MINUTE: u64 = 220
+
+/// Qué partes del marco se piden.
+@derive(Copy, Eq)
+pub struct ChromeParts {
+    /// Sin barras ni índice.
+    pub zen: bool = false
+    /// El índice lateral, que solo se muestra si cabe.
+    pub index: bool = false
+}
+
+/// Zonas de la ventana. Una zona oculta mide 0.
+@derive(Eq)
+pub struct ChromeLayout {
+    pub width: f32
+    pub height: f32
+    pub scale: f32
+    pub zen: bool
+    pub top: Rect
+    pub bottom: Rect
+    pub side: Rect
+    /// Lo que queda entre las barras, a la derecha del índice.
+    pub body: Rect
+    /// La columna de texto, sin el margen de los marcadores.
+    pub page: Rect
+}
+
+pub fn ChromeLayout.new(width: f32, height: f32, scale: f32, parts: ChromeParts) -> ChromeLayout {
+    let zen = parts.zen
+    let top = if zen { 0.0 } else { std.f32.round(TOP_BAR * scale) }
+    let bottom = if zen { 0.0 } else { std.f32.round(BOTTOM_BAR * scale) }
+    let side = if parts.index && !zen && width / scale >= NARROW { std.f32.round(SIDEBAR * scale) } else { 0.0 }
+    let middle = std.num.max(height - top - bottom, 0.0)
+    let body = Rect { x: side, y: top, w: width - side, h: middle }
+    let w = column(body.w, scale)
+    let left = side + std.num.max(std.f32.round((body.w - w) / 2.0), 0.0)
+    ChromeLayout {
+        width, height, scale, zen, body
+        top: Rect { x: 0.0, y: 0.0, w: width, h: top }
+        bottom: Rect { x: 0.0, y: height - bottom, w: width, h: bottom }
+        side: Rect { x: 0.0, y: top, w: side, h: middle }
+        page: Rect { x: left, y: top, w, h: middle }
+    }
+}
+
+/// Primer y último desplazamiento posibles. `content` es el alto del documento con los márgenes
+/// que `View` deja bajo las barras. En modo zen sobra media pantalla por cada lado, para que
+/// también la primera y la última línea puedan quedar en el centro.
+pub fn ChromeLayout.scroll_range(l: ChromeLayout, content: f32) -> (f32, f32) {
+    if l.zen { return (0.0 - std.f32.round(l.height / 2.0), std.num.max(content - std.f32.round(l.height / 2.0), 0.0)) }
+    (0.0, std.num.max(content - l.height, 0.0))
+}
+
+/// Desplazamiento que deja a media altura la línea que empieza en `line_y`, contado desde el
+/// principio del documento. Es negativo en las primeras líneas.
+pub fn ChromeLayout.zen_scroll(l: ChromeLayout, line_y: f32, line_h: f32) -> f32 {
+    std.f32.round(line_y + line_h / 2.0 - l.height / 2.0)
+}
+
+/// El pulgar de la barra de scroll. `.None` si nadie se desplaza o si todo cabe en pantalla.
+pub fn ChromeLayout.scrollbar(l: ChromeLayout, scroll: f32, content: f32, scroll_visible: bool) -> Option<Draw> {
+    if !scroll_visible || content <= l.height || l.body.h <= 0.0 { return .None }
+    let (first, last) = l.scroll_range(content)
+    let track = l.body.h
+    let least = std.num.min(std.f32.round(MIN_THUMB * l.scale), track)
+    let h = std.num.clamp(std.f32.round(track * l.height / content), least, track)
+    let done = std.num.clamp((scroll - first) / (last - first), 0.0, 1.0)
+    let w = std.num.max(std.f32.round(SCROLLBAR * l.scale), 1.0)
+    .Some(Draw { color: COAGULO, x: l.width - w, y: l.body.y + std.f32.round((track - h) * done), w, h })
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChromeMode { Live, Read, Split }
+
+/// Cada texto del marco, en el orden de `Chrome.labels`.
+@derive(Copy, Eq, Show)
+pub enum ChromeSlot { Drop, Path, Mode, Notice, Position, Stats }
+
+/// Un texto del marco. Vacío si no hay que dibujarlo.
+pub struct ChromeLabel {
+    pub slot: ChromeSlot
+    pub text: std.bytes.Bytes
+    pub para: Para
+    /// Sitio disponible. El texto se centra a lo alto y se recorta a lo ancho.
+    pub band: Rect
+}
+
+/// Coloca la franja en la que se pintó el texto, que trae `PAD` a cada lado como todas las de
+/// `View`. Si no cabe, la ruta y las cifras pierden el principio; lo demás, el final.
+pub fn ChromeLabel.draw(l: ChromeLabel, s: Strip, scale: f32) -> Draw {
+    let pad = std.f32.round(PAD * scale)
+    let full = s.w.to_f32()
+    let w = std.num.min(full, l.band.w + 2.0 * pad)
+    let to_right = l.slot is .Mode | .Stats
+    Draw {
+        page: s.page.to_i32()
+        sx: if l.slot is .Path | .Stats { full - w } else { 0.0 }
+        sy: s.y.to_f32()
+        x: if to_right { l.band.x + l.band.w + pad - w } else { l.band.x - pad }
+        y: l.band.y + std.f32.round((l.band.h - s.h.to_f32()) / 2.0)
+        w, h: s.h.to_f32()
+    }
+}
+
+/// Lo que dicen las barras. Reutiliza su memoria: ponerlas al día no pide más.
+pub struct Chrome {
+    /// Fondos, en el orden en que se dibujan. Van encima del documento y debajo de los textos.
+    pub draws: Vec<Draw>
+    /// Uno por `ChromeSlot`.
+    pub labels: Vec<ChromeLabel>
+    pub mode: ChromeMode
+    /// Tamaño del texto en tanto por ciento.
+    pub zoom: u32
+    priv path: str
+    priv unsaved: bool
+    priv notice: str
+    priv conflict: bool
+}
+
+pub fn Chrome.new() -> Chrome {
+    let c = Chrome { draws: [], labels: [], mode: .Live, zoom: 100, path: "", unsaved: false, notice: "", conflict: false }
+    let ui = Para { font: SANS, size: 12.0, line: 18.0, color: CENIZA }
+    for slot in [ChromeSlot.Drop, ChromeSlot.Path, ChromeSlot.Mode, ChromeSlot.Notice, ChromeSlot.Position, ChromeSlot.Stats] {
+        let para = if slot is .Drop { Para { font: MONO, color: ARTERIAL, ..ui } } else { ui }
+        c.labels.push(ChromeLabel { slot, text: std.bytes.Bytes.new(), para, band: Rect {} })
+    }
+    c
+}
+
+pub fn Chrome.set_file(mut c: Chrome, path: str, unsaved: bool) {
+    c.unsaved = unsaved
+    if c.path != path { c.path = path.clone() }
+}
+
+/// Aviso, o cadena vacía para quitarlo. `conflict` lo pinta como error: por ejemplo, otro
+/// programa cambió el archivo.
+pub fn Chrome.set_notice(mut c: Chrome, notice: str, conflict: bool) {
+    c.conflict = conflict
+    if c.notice != notice { c.notice = notice.clone() }
+}
+
+pub fn Chrome.label(c: Chrome, slot: ChromeSlot) -> view ChromeLabel { c.labels[slot_index(slot)] }
+
+priv fn slot_index(slot: ChromeSlot) -> u64 {
+    match slot {
+        .Drop => 0
+        .Path => 1
+        .Mode => 2
+        .Notice => 3
+        .Position => 4
+        .Stats => 5
+    }
+}
+
+/// Rehace fondos y textos. El aviso ocupa el sitio de la ruta. En modo zen no hay barras, pero un
+/// aviso se ve igual, en una franja sobre el texto: callarlo ocultaría un fallo al guardar.
+pub fn Chrome.update(mut c: Chrome, l: ChromeLayout, stats: DocStats) {
+    let k = l.scale
+    c.draws.clear()
+    for label in mut c.labels { label.text.clear() }
+    if l.side.w > 0.0 { c.draws.push(filled(l.side, PANEL)) }
+
+    let warned = c.notice.len() > 0
+    let bar = Rect { h: std.f32.round(TOP_BAR * k), ..l.top }
+    let mode_w = std.f32.round(64.0 * k)
+    let wide = Rect { x: l.page.x, y: bar.y, w: std.num.max(l.page.w - mode_w - std.f32.round(16.0 * k), 0.0), h: bar.h }
+    if !l.zen || warned { c.draws.push(filled(bar, if warned { SUPERFICIE } else { VACIO })) }
+    if warned {
+        c.labels[3].band = wide
+        c.labels[3].para.color = if c.conflict { ARTERIAL } else { AVISO }
+        c.labels[3].text.push_str(c.notice)
+    }
+    if l.zen { return }
+
+    if !warned {
+        c.labels[1].band = wide
+        push_path(mut c.labels[1].text, if c.path.len() > 0 { c.path } else { "sin título" }, wide.w / k)
+    }
+    if c.unsaved {
+        // Cuelga en el margen, como los marcadores: la ruta no se mueve al guardar.
+        c.labels[0].band = Rect { x: l.page.x - std.f32.round(18.0 * k), y: bar.y, w: std.f32.round(12.0 * k), h: bar.h }
+        c.labels[0].text.push_str("\u{f043}")
+    }
+    c.labels[2].band = Rect { x: l.page.x + l.page.w - mode_w, y: bar.y, w: mode_w, h: bar.h }
+    c.labels[2].text.push_str(match c.mode {
+        .Live => "Viva"
+        .Read => "Lectura"
+        .Split => "Doble"
+    })
+
+    c.draws.push(filled(l.bottom, VACIO))
+    let half = std.f32.round(l.page.w * 0.45)
+    c.labels[4].band = Rect { x: l.page.x, y: l.bottom.y, w: half, h: l.bottom.h }
+    c.labels[4].text.push_str("Ln ")
+    c.labels[4].text.push_u64(stats.line)
+    c.labels[4].text.push_str(", Col ")
+    c.labels[4].text.push_u64(stats.column)
+
+    c.labels[5].band = Rect { x: l.page.x + half, y: l.bottom.y, w: l.page.w - half, h: l.bottom.h }
+    if c.zoom != 100 {
+        c.labels[5].text.push_u64(c.zoom.to_u64())
+        c.labels[5].text.push_str(" % · ")
+    }
+    c.labels[5].text.push_u64(stats.words)
+    c.labels[5].text.push_str(if stats.words == 1 { " palabra · " } else { " palabras · " })
+    c.labels[5].text.push_u64(stats.minutes())
+    c.labels[5].text.push_str(" min")
+}
+
+priv fn filled(r: Rect, color: u32) -> Draw { Draw { color, x: r.x, y: r.y, w: r.w, h: r.h } }
+
+/// La ruta, sin su principio si no cabe en `room` píxeles lógicos: el nombre del archivo es lo que
+/// importa. El ancho se estima; si se queda corto, `ChromeLabel.draw` recorta el resto.
+priv fn push_path(mut out: std.bytes.Bytes, path: str, room: f32) {
+    // Lo que mide de media una letra de Adwaita Sans a 12 px.
+    let fit = (room / 6.4).to_u64()
+    let bytes: [u8] = path
+    let from = bytes.len()
+    let shown: u64 = 0
+    while from > 0 && shown < fit {
+        from -= 1
+        while from > 0 && (bytes[from] & 0xc0) == 0x80 { from -= 1 }
+        shown += 1
+    }
+    if from == 0 { return out.push_str(path) }
+    // El signo de corte ocupa el sitio de una letra.
+    from += 1
+    while from < bytes.len() && (bytes[from] & 0xc0) == 0x80 { from += 1 }
+    out.push_str("…")
+    out.push_bytes(bytes[from..bytes.len()])
+}
+
+/// Las cifras de la barra inferior. Contar un documento de 1.46 MB entero cuesta más que una tecla,
+/// así que tras `scan` cada edición y cada movimiento solo miran lo que cambia.
+///
+/// Con cada edición: `before_edit`, cambiar el búfer, `after_edit`. Al mover el cursor, `move_to`.
+/// Deshacer no dice qué bytes tocó: ahí toca `scan`.
+pub struct DocStats {
+    /// Desde 1.
+    pub line: u64
+    /// Desde 1, en letras visibles: una con su acento cuenta una vez.
+    pub column: u64
+    /// Trozos entre espacios con alguna letra o cifra. `#`, `-` o `|` sueltos no cuentan.
+    pub words: u64
+    /// Offset al que corresponde `line`.
+    priv caret: u64
+    /// Para una línea partida por el hueco del búfer.
+    priv text: std.bytes.Bytes
+}
+
+pub fn DocStats.new() -> DocStats { DocStats { line: 1, column: 1, words: 0, caret: 0, text: std.bytes.Bytes.new() } }
+
+/// Minutos de lectura, hacia arriba. 0 solo sin palabras.
+pub fn DocStats.minutes(s: DocStats) -> u64 { (s.words + WORDS_PER_MINUTE - 1) / WORDS_PER_MINUTE }
+
+/// Cuenta el documento entero.
+pub fn DocStats.scan(mut s: DocStats, b: bemd_core.Buffer, caret: u64) {
+    s.words = words_between(b, 0, b.len())
+    s.line = 1
+    s.caret = 0
+    s.move_to(b, caret)
+}
+
+pub fn DocStats.move_to(mut s: DocStats, b: bemd_core.Buffer, caret: u64) {
+    s.go_to_line(b, caret)
+    let start = line_start(b, caret)
+    let gap = b.before().len()
+    s.column = 1 + if caret <= gap {
+        graphemes(b.before()[start..caret])
+    } else if start >= gap {
+        graphemes(b.after()[start - gap..caret - gap])
+    } else {
+        s.text.clear()
+        b.copy_into(start, caret, mut s.text)
+        graphemes(s.text)
+    }
+}
+
+/// Justo antes de sustituir `[at, at + removed)`.
+pub fn DocStats.before_edit(mut s: DocStats, b: bemd_core.Buffer, at: u64, removed: u64) {
+    s.words -= words_between(b, token_start(b, at), token_end(b, at + removed))
+    // Lo que hay antes de `at` no cambia, así que la línea sigue valiendo después.
+    s.go_to_line(b, at)
+}
+
+/// Justo después de poner `inserted` bytes en `at`. `caret` es el cursor nuevo.
+pub fn DocStats.after_edit(mut s: DocStats, b: bemd_core.Buffer, at: u64, inserted: u64, caret: u64) {
+    s.words += words_between(b, token_start(b, at), token_end(b, at + inserted))
+    s.move_to(b, caret)
+}
+
+priv fn DocStats.go_to_line(mut s: DocStats, b: bemd_core.Buffer, caret: u64) {
+    if caret >= s.caret { s.line += newlines_between(b, s.caret, caret) } else { s.line -= newlines_between(b, caret, s.caret) }
+    s.caret = caret
+}
+
+priv fn newlines_between(b: bemd_core.Buffer, from: u64, to: u64) -> u64 {
+    let gap = b.before().len()
+    let n: u64 = 0
+    if from < gap { n += std.bytes.count_byte(b.before()[from..std.num.min(to, gap)], '\n') }
+    if to > gap { n += std.bytes.count_byte(b.after()[std.num.max(from, gap) - gap..to - gap], '\n') }
+    n
+}
+
+priv fn line_start(b: bemd_core.Buffer, at: u64) -> u64 {
+    let gap = b.before().len()
+    if at > gap && std.bytes.rfind_byte(b.after()[0..at - gap], '\n') is .Some(i) { return gap + i + 1 }
+    if std.bytes.rfind_byte(b.before()[0..std.num.min(at, gap)], '\n') is .Some(i) { return i + 1 }
+    0
+}
+
+/// Letras visibles de un trozo de línea. Entre dos ASCII siempre hay frontera, y casi todo lo es.
+priv fn graphemes(text: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let plain = std.bytes.find_non_ascii(text, at, text.len())
+        if plain == text.len() { return n + plain - at }
+        // El último ASCII puede llevar detrás un acento suelto.
+        if plain > at + 1 {
+            n += plain - 1 - at
+            at = plain - 1
+        }
+        at = std.text.next_grapheme_bytes(text, at)
+        n += 1
+    }
+    n
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c >= '\t' && c <= '\r' }
+
+priv fn token_start(b: bemd_core.Buffer, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_space(b.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn token_end(b: bemd_core.Buffer, at: u64) -> u64 {
+    let i = at
+    while i < b.len() && !is_space(b.byte(i)) { i += 1 }
+    i
+}
+
+/// Dónde está el recuento respecto al trozo entre espacios que recorre.
+@derive(Copy, Eq)
+priv enum Token {
+    Outside
+    /// Dentro, sin letras ni cifras por ahora.
+    Marks
+    Counted
+}
+
+/// Palabras en `[from, to)`, que tiene que empezar y acabar fuera de una palabra.
+priv fn words_between(b: bemd_core.Buffer, from: u64, to: u64) -> u64 {
+    let gap = b.before().len()
+    let token: Token = .Outside
+    let n: u64 = 0
+    if from < gap { n += count_words(b.before()[from..std.num.min(to, gap)], mut token) }
+    if to > gap { n += count_words(b.after()[std.num.max(from, gap) - gap..to - gap], mut token) }
+    n
+}
+
+priv fn count_words(text: [u8], mut token: Token) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let size: u64 = 1
+        if is_space(c) {
+            token = .Outside
+        } else if token != .Counted {
+            let letter = std.text.is_ascii_alnum(c)
+            if c >= 0x80 && (try std.bytes.decode_utf8_at(text, i)) is .Ok(d) {
+                letter = std.text.is_alphanumeric(d.c)
+                size = d.len
+            }
+            token = if letter { .Counted } else { .Marks }
+            if letter { n += 1 }
+        }
+        i += size
+    }
+    n
+}
+
+/// Una hoja vista por el planificador. `top` cuenta desde el principio del documento, como el
+/// desplazamiento.
+@derive(Copy)
+pub struct LeafSpan {
+    pub top: f32
+    pub height: f32
+    /// Están pintadas todas sus franjas a menos de una pantalla de la ventana.
+    pub ready: bool
+}
+
+/// Alto de atlas que se deja a los textos del marco y a las cifras de las listas.
+const LABEL_ROOM: f32 = 640.0
+
+/// Qué hojas conviene preparar cuando no hay nada más que hacer: una pantalla por encima y otra por
+/// debajo de la visible. `View` prepara `queue[0]`, mira si hay eventos y vuelve a preguntar.
+pub struct PrefetchPlan {
+    /// Índices en `spans`, primero lo más urgente.
+    pub queue: Vec<u64>
+}
+
+pub fn PrefetchPlan.new() -> PrefetchPlan { PrefetchPlan { queue: [] } }
+
+/// `spans` va de arriba abajo y sin solaparse; `down` es el último sentido del desplazamiento, que
+/// se atiende antes. La cola nunca pide más de lo que cabe en el atlas: preparar una hoja a costa
+/// de desalojar otra cercana sería trabajo perdido.
+pub fn PrefetchPlan.update(mut p: PrefetchPlan, spans: [LeafSpan], scroll_y: f32, view_h: f32, down: bool) {
+    p.queue.clear()
+    if view_h <= 0.0 { return }
+    let end = scroll_y + view_h
+    let zone = Rect { y: scroll_y - view_h, h: view_h * 3.0 }
+    let first = first_below(spans, scroll_y)
+    let last = first
+    let room = (PAGES * PAGE_HEIGHT).to_f32() - LABEL_ROOM
+    // Lo visible lo pinta el fotograma; aquí solo cuenta lo que ocupa, y lo que asoma de una hoja
+    // que sigue fuera de la ventana.
+    while last < spans.len() && spans[last].top < end {
+        room -= atlas_cost(spans[last], zone)
+        if !spans[last].ready && (spans[last].top < scroll_y || spans[last].top + spans[last].height > end) { p.queue.push(last) }
+        last += 1
+    }
+    for pass in 0..2u32 {
+        if (pass == 0) == down {
+            let i = last
+            while i < spans.len() && spans[i].top < zone.y + zone.h {
+                if !p.take(spans, i, zone, mut room) { return }
+                i += 1
+            }
+        } else {
+            let i = first
+            while i > 0 && spans[i - 1].top + spans[i - 1].height > zone.y {
+                i -= 1
+                if !p.take(spans, i, zone, mut room) { return }
+            }
+        }
+    }
+}
+
+/// Falso si la hoja ya no cabe. Las que están listas también ocupan sitio.
+priv fn PrefetchPlan.take(mut p: PrefetchPlan, spans: [LeafSpan], i: u64, zone: Rect, mut room: f32) -> bool {
+    room -= atlas_cost(spans[i], zone)
+    if room < 0.0 { return false }
+    if !spans[i].ready { p.queue.push(i) }
+    true
+}
+
+/// Primera hoja que acaba por debajo de `y`.
+priv fn first_below(spans: [LeafSpan], y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if spans[mid].top + spans[mid].height > y { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// Alto de atlas que ocupa, como mucho, lo que la hoja tiene dentro de la zona: sobresale hasta una
+/// franja por cada lado, y cada franja se redondea a `STEP`.
+priv fn atlas_cost(s: LeafSpan, zone: Rect) -> f32 {
+    let from = std.num.max(s.top, zone.y - STRIP_HEIGHT.to_f32())
+    let to = std.num.min(s.top + s.height, zone.y + zone.h + STRIP_HEIGHT.to_f32())
+    let h = std.num.max(to - from, 0.0)
+    // Una franja mide al menos tres cuartos de `STRIP_HEIGHT`, porque no corta líneas.
+    let strips = std.f32.ceil(h / (STRIP_HEIGHT.to_f32() * 0.75))
+    h + strips * STEP.to_f32()
+}
