@@ -16,51 +16,436 @@ pub struct InlineSpan {
     pub style: u32
 }
 
+@derive(Copy, Eq)
+priv enum Role {
+    /// Sin pareja: es texto normal.
+    Text
+    Open
+    Close
+    /// Marcador que no cambia el estilo: la `\` de un escape.
+    Mark
+}
+
 @derive(Copy)
 priv struct Token {
     at: u32
     len: u32
     style: u32
+    role: Role
+}
+
+/// Una tira de `*`, `_` o `~`. Tiene un token por byte, a partir de `token`. Al cerrar gasta
+/// bytes por la izquierda y al abrir, por la derecha: quedan libres `[left, right)`.
+@derive(Copy)
+priv struct Run {
+    token: u32
+    left: u32
+    right: u32
+    len: u32
     glyph: u8
     can_open: bool
     can_close: bool
-    /// 0 sin pareja, 1 abre, 2 cierra.
-    role: u8
+}
+
+@derive(Copy)
+priv struct Bracket {
+    /// Posición del `[`.
+    at: u32
+    token: u32
+    /// Tiras que había antes del corchete.
+    runs: u32
+    image: bool
+}
+
+@derive(Copy)
+priv struct Range {
+    start: u32
+    end: u32
 }
 
 /// Memoria reutilizable del analizador.
-pub struct InlineScanner { priv tokens: Vec<Token> }
+pub struct InlineScanner {
+    priv tokens: Vec<Token>
+    priv runs: Vec<Run>
+    /// Tiras que aún pueden abrir, como índices de `runs`.
+    priv openers: Vec<u32>
+    priv brackets: Vec<Bracket>
+    /// Marcas de cita (`> `) al principio de cada línea: ningún tramo las cubre.
+    priv gaps: Vec<Range>
+    priv gap: u64
+}
 
-pub fn InlineScanner.new() -> InlineScanner { InlineScanner { tokens: [] } }
+pub fn InlineScanner.new() -> InlineScanner {
+    InlineScanner { tokens: [], runs: [], openers: [], brackets: [], gaps: [], gap: 0 }
+}
 
 /// Deja en `out` los tramos con estilo de `text`, ordenados y sin solaparse. Lo que no
-/// aparece es texto normal.
+/// aparece es texto normal. No pide memoria si los `Vec` ya tienen capacidad.
 ///
-/// Fase 0: énfasis, código, tachado y enlaces en línea con reglas simplificadas.
-/// La fase 1 las sustituye por las de CommonMark y GFM, comparadas con `md`.
+/// Sigue CommonMark y GFM como `md`, con estas particularidades:
+/// - `text` puede ser una cita o una lista entera: cada elemento se analiza por separado.
+/// - Las definiciones `[ref]: url` están en otro bloque, así que `[texto][ref]` y `[texto][]`
+///   se dan por enlaces. `[ref]` a secas no, porque suele ser texto entre corchetes.
+/// - `[^id]` es una llamada a nota al pie, que `md` no conoce.
 pub fn InlineScanner.scan(mut s: InlineScanner, text: [u8], mut out: Vec<InlineSpan>) {
     out.clear()
-    s.tokens.clear()
-    let i: u64 = 0
-    while i < text.len() {
-        let c = text[i]
-        if c == '\\' {
-            i += 2
-        } else if c == '`' {
-            i = s.code(text, i)
-        } else if c == '*' || c == '_' || c == '~' {
-            i = s.delimiter(text, i, c)
-        } else if c == '[' {
-            s.tokens.push(Token { at: i.to_u32(), len: 1, style: LINK, glyph: c, can_open: true, can_close: false, role: 0 })
-            i += 1
-        } else if c == ']' {
-            i = s.link_end(text, i)
-        } else {
-            i += 1
+    s.gaps.clear()
+    s.gap = 0
+    let first = skip_blanks(text, 0, text.len())
+    let quoted = first < text.len() && text[first] == '>'
+    if quoted || item_end(text, first, text.len(), true) > first { s.containers(text, quoted, mut out) }
+    else { s.paragraphs(text, mut out) }
+}
+
+/// Como `scan`, pero `text` es un solo párrafo, título o celda: un `>` o un `-` inicial es texto.
+pub fn InlineScanner.scan_leaf(mut s: InlineScanner, text: [u8], mut out: Vec<InlineSpan>) {
+    out.clear()
+    s.gaps.clear()
+    s.gap = 0
+    s.leaf(text, 0, text.len(), mut out)
+}
+
+/// Un énfasis no cruza una línea vacía.
+priv fn InlineScanner.paragraphs(mut s: InlineScanner, text: [u8], mut out: Vec<InlineSpan>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if skip_blanks(text, start, end) < end { continue }
+        s.leaf(text, from, start, mut out)
+        from = at
+    }
+    s.leaf(text, from, text.len(), mut out)
+}
+
+/// Recorre una cita o una lista línea a línea y analiza por separado cada párrafo de dentro.
+priv fn InlineScanner.containers(mut s: InlineScanner, text: [u8], quoted: bool, mut out: Vec<InlineSpan>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    let listed = false
+    // Sangría del contenido del último elemento: menos que eso cierra una valla abierta en él.
+    let column: u64 = 0
+    let fence: u64 = 0
+    let fence_glyph: u8 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let body = if quoted { quote_end(text, start, end) } else { start }
+        if body > start { s.gaps.push(Range { start: start.to_u32(), end: body.to_u32() }) }
+        let first = skip_blanks(text, body, end)
+
+        if fence > 0 {
+            let run = run_len(text[0..end], first, fence_glyph)
+            if run >= fence && skip_blanks(text, first + run, end) == end {
+                s.push_span(first, end, MARKER, mut out)
+                fence = 0
+                from = at
+                continue
+            }
+            let left = quoted && body == start || listed && first < end && first - body < column
+            if !left {
+                s.push_span(body, at, CODE, mut out)
+                from = at
+                continue
+            }
+            fence = 0
+            from = start
+        }
+        if first == end {
+            s.leaf(text, from, start, mut out)
+            from = at
+            continue
+        }
+        loop {
+            let item = item_end(text, first, end, listed || from >= start)
+            if item == first { break }
+            s.leaf(text, from, start, mut out)
+            listed = true
+            column = item - body
+            first = item
+            from = item
+        }
+        if from == first && is_checkbox(text, first, end) { from = first + 3 }
+        let run = fence_len(text, first, end)
+        if run > 0 {
+            s.leaf(text, from, start, mut out)
+            fence = run
+            fence_glyph = text[first]
+            s.push_span(first, end, MARKER, mut out)
+            from = at
+        } else if is_atx(text, first, end) {
+            s.leaf(text, from, start, mut out)
+            s.leaf(text, first, end, mut out)
+            from = at
         }
     }
-    s.emit(text.len().to_u32(), mut out)
+    s.leaf(text, from, text.len(), mut out)
 }
+
+/// Analiza `[from, to)`, que es un solo párrafo, y añade sus tramos a `out`.
+priv fn InlineScanner.leaf(mut s: InlineScanner, text: [u8], from: u64, to: u64, mut out: Vec<InlineSpan>) {
+    let end = to
+    while end > from && is_space(text[end - 1]) { end -= 1 }
+    if end <= from { return }
+    s.tokens.clear()
+    s.runs.clear()
+    s.brackets.clear()
+    s.tokenize(text[from..end])
+    s.pair_runs(0)
+    s.emit(from, mut out)
+}
+
+priv fn InlineScanner.push(mut s: InlineScanner, at: u64, len: u64, style: u32, role: Role) {
+    s.tokens.push(Token { at: at.to_u32(), len: len.to_u32(), style, role })
+}
+
+/// Un tramo cerrado: marcador, contenido y marcador.
+priv fn InlineScanner.push_pair(mut s: InlineScanner, open: Range, close: Range, style: u32) {
+    s.tokens.push(Token { at: open.start, len: open.end - open.start, style, role: .Open })
+    s.tokens.push(Token { at: close.start, len: close.end - close.start, style, role: .Close })
+}
+
+/// Una sola pasada. Código, HTML y autoenlaces consumen su tramo entero antes de que un
+/// corchete o un énfasis de dentro cuente.
+priv fn InlineScanner.tokenize(mut s: InlineScanner, text: [u8]) {
+    let ticks = Ticks {}
+    let html = HtmlMisses {}
+    let bare = next_bare(text, 0)
+    // Un enlace no puede contener otro: desactiva los `[` anteriores.
+    let last_link: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if bare.start < i { bare = next_bare(text, i) }
+        if i == bare.start {
+            if s.brackets.len() > 0 {
+                bare = next_bare(text, bare.end)
+            } else {
+                let end = bare_end(text, bare)
+                s.push(i, 0, LINK, .Open)
+                s.push(end, 0, LINK, .Close)
+                i = end
+                continue
+            }
+        }
+        let c = text[i]
+        match c {
+            '\\' => {
+                let escapes = i + 1 < text.len() && (is_punct(text[i + 1]) || text[i + 1] == '\n' || text[i + 1] == '\r')
+                if escapes { s.push(i, 1, 0, .Mark) }
+                i += if escapes { 2 } else { 1 }
+            }
+            '`' => { i = s.code(text, i, mut ticks) }
+            '*' | '_' | '~' => { i = s.run(text, i, c) }
+            '[' => { i = s.bracket(i, 1) }
+            '!' => { i = if i + 1 < text.len() && text[i + 1] == '[' { s.bracket(i, 2) } else { i + 1 } }
+            ']' => { i = s.close_bracket(text, i, mut last_link) }
+            '<' => { i = s.angle(text, i, mut html) }
+            _ => { i += 1 }
+        }
+    }
+}
+
+/// Última posición conocida de una tira de cada longitud, para no buscar dos veces una que falta.
+priv struct Ticks {
+    last: [u32; 33] = [0u32; 33]
+    complete: bool = false
+}
+
+priv fn InlineScanner.code(mut s: InlineScanner, text: [u8], at: u64, mut ticks: Ticks) -> u64 {
+    let n = run_len(text, at, '`')
+    let from = at + n
+    if n < 33 && ticks.complete && ticks.last[n].to_u64() < from { return from }
+    let i = from
+    while i < text.len() {
+        i = std.bytes.find_byte(text, i, text.len(), '`')
+        if i == text.len() { break }
+        let m = run_len(text, i, '`')
+        if m < 33 { ticks.last[m] = std.num.max(ticks.last[m], i.to_u32()) }
+        if m == n {
+            // Un espacio a cada lado (`` ` ``) no es contenido, salvo que no haya otra cosa.
+            let pad: u64 = if is_padded(text, from, i) { 1 } else { 0 }
+            s.push_pair(range(at, from + pad), range(i - pad, i + n), CODE)
+            return i + n
+        }
+        i += m
+    }
+    ticks.complete = true
+    from
+}
+
+priv fn is_padded(text: [u8], from: u64, to: u64) -> bool {
+    if to - from < 2 { return false }
+    if text[from] != ' ' && text[from] != '\n' || text[to - 1] != ' ' && text[to - 1] != '\n' { return false }
+    for i in from..to {
+        if text[i] != ' ' && text[i] != '\n' { return true }
+    }
+    false
+}
+
+/// Apunta una tira de delimitadores según las reglas de flanqueo de CommonMark.
+priv fn InlineScanner.run(mut s: InlineScanner, text: [u8], at: u64, glyph: u8) -> u64 {
+    let n = run_len(text, at, glyph)
+    let end = at + n
+    if glyph == '~' && n > 2 { return end }
+    let before = if at > 0 { flank(text, at - 1) } else { Flank.Space }
+    let after = if end < text.len() { flank(text, end) } else { Flank.Space }
+    let left = after != .Space && (after != .Punct || before != .Word)
+    let right = before != .Space && (before != .Punct || after != .Word)
+    let can_open = left && (glyph != '_' || !right || before == .Punct)
+    let can_close = right && (glyph != '_' || !left || after == .Punct)
+    if can_open || can_close {
+        s.runs.push(Run { token: s.tokens.len().to_u32(), left: 0, right: n.to_u32(), len: n.to_u32(), glyph, can_open, can_close })
+        for i in at..end { s.push(i, 1, 0, .Text) }
+    }
+    end
+}
+
+/// Empareja las tiras a partir de `floor` y las olvida: lo que quede suelto es texto.
+priv fn InlineScanner.pair_runs(mut s: InlineScanner, floor: u64) {
+    s.openers.clear()
+    // Por debajo de `bottom[clase]` ya se sabe que no hay quien abra para esa clase de cierre.
+    let bottom: [u64; 14] = [0u64; 14]
+    for r in floor..s.runs.len() {
+        let size: u32 = if s.runs[r].glyph == '~' { s.runs[r].len } else { 1 }
+        if s.runs[r].can_close {
+            let class = s.runs[r].closer_class()
+            while s.runs[r].right - s.runs[r].left >= size {
+                let k = s.openers.len()
+                while k > bottom[class] && !s.runs[s.openers[k - 1].to_u64()].opens(s.runs[r]) { k -= 1 }
+                if k <= bottom[class] {
+                    bottom[class] = s.openers.len()
+                    break
+                }
+                let o = s.openers[k - 1].to_u64()
+                s.pair(o, r)
+                // Lo que queda entre los dos ya no puede abrir nada.
+                s.openers.truncate(if s.runs[o].right - s.runs[o].left >= size { k } else { k - 1 })
+                for c in 0..14 { bottom[c] = std.num.min(bottom[c], s.openers.len()) }
+            }
+        }
+        if s.runs[r].can_open && s.runs[r].right - s.runs[r].left >= size { s.openers.push(r.to_u32()) }
+    }
+    s.runs.truncate(floor)
+}
+
+priv fn InlineScanner.pair(mut s: InlineScanner, opener: u64, closer: u64) {
+    let o = s.runs[opener]
+    let c = s.runs[closer]
+    let n: u32 = if o.right - o.left >= 2 && c.right - c.left >= 2 { 2 } else { 1 }
+    let style: u32 = if c.glyph == '~' { STRIKE } else if n == 2 { STRONG } else { EMPHASIS }
+    s.runs[opener].right = o.right - n
+    s.runs[closer].left = c.left + n
+    s.mark((o.token + o.right - n).to_u64(), n, style, .Open)
+    s.mark((c.token + c.left).to_u64(), n, style, .Close)
+}
+
+priv fn InlineScanner.mark(mut s: InlineScanner, token: u64, len: u32, style: u32, role: Role) {
+    s.tokens[token] = Token { at: s.tokens[token].at, len, style, role }
+}
+
+/// Los cierres de la misma clase aceptan exactamente a los mismos que abren.
+priv fn Run.closer_class(r: Run) -> u64 {
+    if r.glyph == '~' { return 11 + r.len.to_u64() }
+    let kind: u64 = (r.len % 3).to_u64() * 2 + (if r.can_open { 1 } else { 0 })
+    if r.glyph == '*' { kind } else { 6 + kind }
+}
+
+/// La regla del tres: si una de las dos tiras puede abrir y cerrar, sus longitudes no pueden
+/// sumar un múltiplo de tres, salvo que ambas lo sean.
+priv fn Run.opens(o: Run, closer: Run) -> bool {
+    if o.glyph != closer.glyph { return false }
+    if o.glyph == '~' { return o.len == closer.len }
+    !(o.can_close || closer.can_open) || (o.len + closer.len) % 3 != 0 || o.len % 3 == 0
+}
+
+priv fn InlineScanner.bracket(mut s: InlineScanner, at: u64, len: u64) -> u64 {
+    s.brackets.push(Bracket {
+        at: (at + len - 1).to_u32(), token: s.tokens.len().to_u32(), runs: s.runs.len().to_u32(), image: len == 2
+    })
+    s.push(at, len, LINK, .Text)
+    at + len
+}
+
+/// Resuelve el `]` de `at` con el último corchete abierto. Devuelve por dónde seguir.
+priv fn InlineScanner.close_bracket(mut s: InlineScanner, text: [u8], at: u64, mut last_link: u64) -> u64 {
+    let b = s.brackets.pop() catch { NotFound { .. } => return at + 1 }
+    let open = b.at.to_u64()
+    if !b.image && open < last_link { return at + 1 }
+    let end = inline_target(text, at + 1)
+    if end == 0 && !b.image && is_footnote(text, open, at) {
+        s.tokens[b.token.to_u64()].len = 2
+        s.tokens[b.token.to_u64()].role = .Open
+        s.push(at, 1, LINK, .Close)
+        return at + 1
+    }
+    if end == 0 { end = reference_end(text, open, at) }
+    if end == 0 { return at + 1 }
+    s.pair_runs(b.runs.to_u64())
+    s.tokens[b.token.to_u64()].role = .Open
+    s.push(at, end - at, LINK, .Close)
+    if !b.image { last_link = at }
+    end
+}
+
+/// `<https://...>`, `<correo@...>` o una etiqueta HTML, que se queda como texto.
+priv fn InlineScanner.angle(mut s: InlineScanner, text: [u8], at: u64, mut html: HtmlMisses) -> u64 {
+    let end = std.bytes.find_byte2(text, at + 1, text.len(), '<', '>')
+    if end < text.len() && text[end] == '>' && md.is_angle_autolink(text[at + 1..end]) {
+        s.push_pair(range(at, at + 1), range(end, end + 1), LINK)
+        return end + 1
+    }
+    html_end(text, at, mut html)
+}
+
+/// Recorre los tokens en orden y convierte aperturas y cierres en tramos.
+priv fn InlineScanner.emit(mut s: InlineScanner, base: u64, mut out: Vec<InlineSpan>) {
+    // Cuántas veces está abierto cada estilo: `**a **b** c**` es negrita dentro de negrita.
+    let depth: [u32; 5] = [0u32; 5]
+    let style: u32 = 0
+    let at = base
+    for i in 0..s.tokens.len() {
+        let t = s.tokens[i]
+        if t.role == .Text { continue }
+        let start = base + t.at.to_u64()
+        let end = start + t.len.to_u64()
+        s.push_span(at, start, style, mut out)
+        let outer = style
+        if t.role != .Mark {
+            let bit = t.style.trailing_zeros().to_u64()
+            if t.role == .Open {
+                depth[bit] += 1
+                style = style | t.style
+            } else {
+                depth[bit] -= 1
+                if depth[bit] == 0 { style = style & ~t.style }
+                outer = style
+            }
+        }
+        s.push_span(start, end, outer | MARKER, mut out)
+        at = end
+    }
+}
+
+/// Añade un tramo, partido por las marcas de cita que caigan dentro.
+priv fn InlineScanner.push_span(mut s: InlineScanner, from: u64, to: u64, style: u32, mut out: Vec<InlineSpan>) {
+    if style == 0 { return }
+    let at = from.to_u32()
+    let end = to.to_u32()
+    while at < end {
+        while s.gap < s.gaps.len() && s.gaps[s.gap].end <= at { s.gap += 1 }
+        let stop = end
+        let next = end
+        if s.gap < s.gaps.len() && s.gaps[s.gap].start < end {
+            stop = s.gaps[s.gap].start
+            next = s.gaps[s.gap].end
+        }
+        if stop > at { out.push(InlineSpan { start: at, end: stop, style }) }
+        at = next
+    }
+}
+
+priv fn range(start: u64, end: u64) -> Range { Range { start: start.to_u32(), end: end.to_u32() } }
 
 priv fn run_len(text: [u8], at: u64, c: u8) -> u64 {
     let n = at
@@ -68,104 +453,535 @@ priv fn run_len(text: [u8], at: u64, c: u8) -> u64 {
     n - at
 }
 
-priv fn InlineScanner.code(mut s: InlineScanner, text: [u8], at: u64) -> u64 {
-    let n = run_len(text, at, '`')
-    let i = at + n
+/// `\x0b` y `\x0c` también cuentan, como en cmark.
+priv fn is_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+
+priv fn is_punct(c: u8) -> bool {
+    c >= '!' && c <= '/' || c >= ':' && c <= '@' || c >= '[' && c <= '`' || c >= '{' && c <= '~'
+}
+
+priv fn skip_spaces(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_space(text[i]) { i += 1 }
+    i
+}
+
+priv fn skip_blanks(text: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && (text[i] == ' ' || text[i] == '\t') { i += 1 }
+    i
+}
+
+// ---- Citas y listas ----
+
+/// Fin de las marcas `> > ` de una línea, o `from` si no hay.
+priv fn quote_end(text: [u8], from: u64, to: u64) -> u64 {
+    let end = from
+    loop {
+        let i = skip_blanks(text, end, to)
+        if i == to || text[i] != '>' || i - end > 3 { return end }
+        end = if i + 1 < to && text[i + 1] == ' ' { i + 2 } else { i + 1 }
+    }
+}
+
+/// Principio del contenido si en `from` hay una viñeta o un número de lista; si no, `from`.
+/// Dentro de un párrafo (`!fresh`) solo el 1 empieza una lista numerada.
+priv fn item_end(text: [u8], from: u64, to: u64, fresh: bool) -> u64 {
+    if from == to { return from }
+    let i = from
+    if text[i] == '-' || text[i] == '*' || text[i] == '+' {
+        i += 1
+    } else {
+        while i < to && i - from < 9 && text[i] >= '0' && text[i] <= '9' { i += 1 }
+        if i == from || i == to || text[i] != '.' && text[i] != ')' { return from }
+        if !fresh && !(i - from == 1 && text[from] == '1') { return from }
+        i += 1
+    }
+    if i < to && text[i] != ' ' && text[i] != '\t' && text[i] != '\n' && text[i] != '\r' { return from }
+    skip_blanks(text, i, to)
+}
+
+priv fn is_checkbox(text: [u8], at: u64, to: u64) -> bool {
+    at + 3 < to && text[at] == '[' && text[at + 2] == ']' && (text[at + 3] == ' ' || text[at + 3] == '\t')
+        && (text[at + 1] == ' ' || text[at + 1] == 'x' || text[at + 1] == 'X')
+}
+
+/// Longitud de la valla de código que empieza en `at`, o 0.
+priv fn fence_len(text: [u8], at: u64, to: u64) -> u64 {
+    if at == to || text[at] != '`' && text[at] != '~' { return 0 }
+    let n = run_len(text[0..to], at, text[at])
+    if n < 3 || text[at] == '`' && std.bytes.find_byte(text, at + n, to, '`') < to { return 0 }
+    n
+}
+
+priv fn is_atx(text: [u8], at: u64, to: u64) -> bool {
+    let n = run_len(text[0..to], at, '#')
+    n > 0 && n < 7 && (at + n == to || text[at + n] == ' ' || text[at + n] == '\t')
+}
+
+// ---- Enlaces ----
+
+/// Fin de `(url)` o `(url "título")` a partir de `at`, o 0 si no lo es.
+priv fn inline_target(text: [u8], at: u64) -> u64 {
+    if at >= text.len() || text[at] != '(' { return 0 }
+    let dest = skip_spaces(text, at + 1)
+    let after = destination_end(text, dest)
+    if after == NONE { return 0 }
+    let i = skip_spaces(text, after)
+    if i > after && i < text.len() {
+        let title = title_end(text, i)
+        if title != NONE { i = skip_spaces(text, title) }
+    }
+    if i < text.len() && text[i] == ')' { i + 1 } else { 0 }
+}
+
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Salta el escape de `at`, o solo la barra si no escapa nada.
+priv fn skip_escape(text: [u8], at: u64) -> u64 {
+    if at + 1 < text.len() && is_punct(text[at + 1]) { at + 2 } else { at + 1 }
+}
+
+priv fn destination_end(text: [u8], from: u64) -> u64 {
+    if from >= text.len() { return NONE }
+    let i = from
+    if text[from] == '<' {
+        i += 1
+        while i < text.len() {
+            match text[i] {
+                '\\' => { i = skip_escape(text, i) }
+                '>' => return i + 1
+                '<' | '\n' | '\r' => return NONE
+                _ => { i += 1 }
+            }
+        }
+        return NONE
+    }
+    // El límite de paréntesis acota el coste de `[a]([a]([a](`.
+    let depth: u64 = 0
     while i < text.len() {
-        if text[i] != '`' {
-            i += 1
+        let c = text[i]
+        if c == '\\' {
+            i = skip_escape(text, i)
             continue
         }
-        let m = run_len(text, i, '`')
-        if m == n {
-            s.tokens.push(Token { at: at.to_u32(), len: n.to_u32(), style: CODE, glyph: '`', can_open: false, can_close: false, role: 1 })
-            s.tokens.push(Token { at: i.to_u32(), len: n.to_u32(), style: CODE, glyph: '`', can_open: false, can_close: false, role: 2 })
-            return i + n
-        }
-        i += m
+        if c == '(' {
+            if depth == 32 { return NONE }
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        } else if c != 0 && c <= ' ' || c == 127 { break }
+        i += 1
     }
-    at + n
+    if depth == 0 { i } else { NONE }
 }
 
-priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
-
-priv fn is_word(c: u8) -> bool {
-    c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+/// Fin de un título entre `"`, `'` o paréntesis, comillas incluidas.
+priv fn title_end(text: [u8], from: u64) -> u64 {
+    let open = text[from]
+    if open != '"' && open != '\'' && open != '(' { return NONE }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let i = from + 1
+    while i < text.len() {
+        if text[i] == '\\' {
+            i = skip_escape(text, i)
+            continue
+        }
+        if text[i] == close { return i + 1 }
+        if text[i] == '(' && open == '(' { return NONE }
+        i += 1
+    }
+    NONE
 }
 
-priv fn InlineScanner.delimiter(mut s: InlineScanner, text: [u8], at: u64, c: u8) -> u64 {
-    let n = run_len(text, at, c)
-    let end = at + n
-    let before: u8 = if at > 0 { text[at - 1] } else { ' ' }
-    let after: u8 = if end < text.len() { text[end] } else { ' ' }
-    let can_open = !is_space(after) && !(c == '_' && is_word(before))
-    let can_close = !is_space(before) && !(c == '_' && is_word(after))
-    if n > 3 || c == '~' && n != 2 { return end }
-    let i = at
-    while i < end {
-        let take: u64 = if end - i >= 2 { 2 } else { 1 }
-        let style: u32 = if c == '~' { STRIKE } else if take == 2 { STRONG } else { EMPHASIS }
-        s.pair(Token { at: i.to_u32(), len: take.to_u32(), style, glyph: c, can_open, can_close, role: 0 })
-        i += take
+/// Fin de `[texto][ref]` o `[texto][]`, o 0. `close` es el `]` del texto.
+priv fn reference_end(text: [u8], open: u64, close: u64) -> u64 {
+    let at = close + 1
+    if at + 1 >= text.len() || text[at] != '[' { return 0 }
+    if text[at + 1] == ']' { return if label_end(text, open) == close { at + 2 } else { 0 } }
+    let end = label_end(text, at)
+    // `[a][^1]` es texto y una nota.
+    if end == NONE || is_footnote(text, at, end) { 0 } else { end + 1 }
+}
+
+/// El `]` que cierra la etiqueta abierta en `open`: no vacía, sin corchetes y de 999
+/// caracteres como mucho.
+priv fn label_end(text: [u8], open: u64) -> u64 {
+    let i = open + 1
+    let count: u64 = 0
+    let blank = true
+    while i < text.len() && count <= 999 {
+        let c = text[i]
+        if c == '[' { return NONE }
+        if c == ']' { return if blank { NONE } else { i } }
+        if !is_space(c) { blank = false }
+        if (c & 0xc0) != 0x80 { count += 1 }
+        i = if c == '\\' { skip_escape(text, i) } else { i + 1 }
+    }
+    NONE
+}
+
+/// `[^id]`: el identificador no lleva espacios ni corchetes.
+priv fn is_footnote(text: [u8], open: u64, close: u64) -> bool {
+    if close < open + 3 || text[open + 1] != '^' { return false }
+    for i in open + 2..close {
+        if is_space(text[i]) || text[i] == '[' { return false }
+    }
+    true
+}
+
+// ---- Autoenlaces de GFM: `https://...`, `www...` y correos sin `< >` ----
+
+@derive(Copy, Eq)
+priv enum BareKind { Url, Www, Address }
+
+@derive(Copy)
+priv struct Bare {
+    start: u64
+    /// Fin del dominio; `bare_end` añade la ruta.
+    end: u64
+    kind: BareKind
+}
+
+priv fn no_bare() -> Bare { Bare { start: NONE, end: NONE, kind: .Url } }
+
+priv fn is_boundary(c: u8) -> bool { is_space(c) || c == '*' || c == '_' || c == '~' || c == '(' }
+
+/// El primer autoenlace que empieza en `from` o después.
+priv fn next_bare(text: [u8], from: u64) -> Bare {
+    if from >= text.len() { return no_bare() }
+    let skip_www = from
+    for i in from..text.len() {
+        let c = text[i]
+        if c != '@' && c != ':' && c != 'w' { continue }
+        if c == '@' {
+            let found = email_at(text, i, from)
+            if found.start != NONE { return found }
+            continue
+        }
+        let start = i
+        let host = i + 4
+        let kind = BareKind.Www
+        if c == ':' {
+            start = scheme_start(text, from, i)
+            if start == NONE { continue }
+            host = i + 3
+            kind = .Url
+        } else if i < skip_www || i > 0 && !is_boundary(text[i - 1]) || !starts_at(text, i, "www.") { continue }
+        let (end, valid) = domain_end(text, host, kind == .Url)
+        if valid { return Bare { start, end, kind } }
+        skip_www = end
+    }
+    no_bare()
+}
+
+priv fn starts_at(text: [u8], at: u64, what: [u8]) -> bool {
+    if at + what.len() > text.len() { return false }
+    for i in 0..what.len() {
+        if text[at + i] != what[i] { return false }
+    }
+    true
+}
+
+/// Principio de `http`, `https` o `ftp` delante de `://`.
+priv fn scheme_start(text: [u8], from: u64, colon: u64) -> u64 {
+    if colon + 3 >= text.len() || !starts_at(text, colon, "://") { return NONE }
+    for name in ["https", "http", "ftp"] {
+        if colon - from < name.len() { continue }
+        let start = colon - name.len()
+        let same = true
+        for k in 0..name.len() {
+            if (text[start + k] | 0x20) != name.byte(k) { same = false }
+        }
+        if !same { continue }
+        if start == 0 || is_boundary(text[start - 1]) || text[start - 1] == '"' || text[start - 1] == '\'' { return start }
+        return NONE
+    }
+    NONE
+}
+
+priv fn is_host(c: u8) -> bool { std.text.is_ascii_alnum(c) || c >= 0x80 || c == '-' || c == '_' }
+
+/// Fin del dominio y si es válido: con algún punto y sin `_` en sus dos últimas partes.
+priv fn domain_end(text: [u8], from: u64, dotless: bool) -> (u64, bool) {
+    let i = from
+    let dots: u64 = 0
+    let part = from
+    let underscore = text.len()
+    let previous = false
+    while i < text.len() {
+        let c = text[i]
+        if c == '.' {
+            if i == part || i + 1 >= text.len() || !is_host(text[i + 1]) { break }
+            previous = underscore < i
+            underscore = text.len()
+            dots += 1
+            part = i + 1
+        } else if !is_host(c) { break }
+        else if c == '_' && underscore == text.len() { underscore = i }
+        i += 1
+    }
+    // Un `_` final cierra un énfasis, no es del dominio.
+    while i > part && text[i - 1] == '_' { i -= 1 }
+    (i, i > part && (dots > 0 || dotless) && !previous && underscore >= i)
+}
+
+priv fn email_at(text: [u8], at: u64, from: u64) -> Bare {
+    let start = at
+    while start > from && (std.text.is_ascii_alnum(text[start - 1]) || is_mail_mark(text[start - 1])) { start -= 1 }
+    if start == at { return no_bare() }
+    let i = at + 1
+    let part = i
+    let dot = false
+    while i < text.len() {
+        let c = text[i]
+        if c == '.' {
+            if i == part || i + 1 >= text.len() || !is_mail_host(text[i + 1]) { break }
+            dot = true
+            part = i + 1
+        } else if !is_mail_host(c) { break }
+        i += 1
+    }
+    if !dot || i == part || !std.text.is_ascii_alnum(text[i - 1]) { return no_bare() }
+    if has_prefix(text, from, start, "mailto:") { return Bare { start: start - 7, end: i, kind: .Address } }
+    if has_prefix(text, from, start, "xmpp:") {
+        if i < text.len() && text[i] == '/' {
+            i += 1
+            while i < text.len() {
+                let c = text[i]
+                let inside = c == '.' && i + 1 < text.len() && std.text.is_ascii_alnum(text[i + 1])
+                if !std.text.is_ascii_alnum(c) && c != '@' && !inside { break }
+                i += 1
+            }
+        }
+        return Bare { start: start - 5, end: i, kind: .Address }
+    }
+    Bare { start, end: i, kind: .Address }
+}
+
+priv fn is_mail_mark(c: u8) -> bool { c == '.' || c == '+' || c == '-' || c == '_' }
+
+priv fn is_mail_host(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+priv fn has_prefix(text: [u8], from: u64, at: u64, prefix: [u8]) -> bool {
+    if at - from < prefix.len() { return false }
+    let start = at - prefix.len()
+    starts_at(text, start, prefix) && (start == from || !std.text.is_ascii_alnum(text[start - 1]))
+}
+
+/// Añade la ruta al dominio, sin la puntuación final ni un paréntesis de más.
+priv fn bare_end(text: [u8], b: Bare) -> u64 {
+    if b.kind == .Address { return b.end }
+    let end = b.end
+    let open: u64 = 0
+    let close: u64 = 0
+    while end < text.len() && !is_space(text[end]) && text[end] != '<' {
+        if text[end] == '(' { open += 1 }
+        if text[end] == ')' { close += 1 }
+        end += 1
+    }
+    while end > b.end {
+        let c = text[end - 1]
+        if c == ')' {
+            if close <= open { break }
+            close -= 1
+            end -= 1
+        } else if c == ';' {
+            // `&amp;` al final es una entidad, no parte de la dirección.
+            let k = end - 1
+            while k > b.end && std.text.is_ascii_alnum(text[k - 1]) { k -= 1 }
+            if k == b.end || k == end - 1 || text[k - 1] != '&' { break }
+            end = k - 1
+        } else if c == '?' || c == '!' || c == '.' || c == ',' || c == ':' || c == '*' || c == '_' || c == '~' || c == '"' || c == '\'' {
+            end -= 1
+        } else { break }
     }
     end
 }
 
-/// Cierra el último delimitador igual que siga abierto, o queda a la espera de pareja.
-priv fn InlineScanner.pair(mut s: InlineScanner, token: Token) {
-    let t = token
-    if t.can_close {
-        let i = s.tokens.len()
-        while i > 0 {
-            i -= 1
-            let o = s.tokens[i]
-            if o.role == 0 && o.style == t.style && o.glyph == t.glyph && o.can_open && o.at + o.len < t.at {
-                s.tokens[i].role = 1
-                t.role = 2
-                break
-            }
-        }
-    }
-    s.tokens.push(t)
+// ---- HTML en línea ----
+
+/// Desde dónde se sabe que falta cada cierre, para no buscarlo otra vez.
+@derive(Copy)
+priv struct HtmlMisses {
+    comment: u64 = NONE
+    pi: u64 = NONE
+    cdata: u64 = NONE
+    gt: u64 = NONE
+    double: u64 = NONE
+    single: u64 = NONE
 }
 
-priv fn InlineScanner.link_end(mut s: InlineScanner, text: [u8], at: u64) -> u64 {
-    let i = s.tokens.len()
-    while i > 0 {
-        i -= 1
-        let o = s.tokens[i]
-        if o.style != LINK || o.role != 0 { continue }
-        s.tokens[i].role = 3
-        if at + 1 >= text.len() || text[at + 1] != '(' { return at + 1 }
-        let depth: u64 = 0
-        for k in at + 1..text.len() {
-            let c = text[k]
-            if c == '\n' { break }
-            if c == '(' { depth += 1 }
-            if c == ')' {
-                depth -= 1
-                if depth == 0 {
-                    s.tokens[i].role = 1
-                    s.tokens.push(Token { at: at.to_u32(), len: (k + 1 - at).to_u32(), style: LINK, glyph: ']', can_open: false, can_close: false, role: 2 })
-                    return k + 1
-                }
-            }
-        }
-        return at + 1
-    }
-    at + 1
+priv fn past(text: [u8], from: u64, needle: [u8], mut miss: u64) -> u64 {
+    if from > text.len() || from >= miss { return NONE }
+    let hit = std.bytes.find(text, from, text.len(), needle)
+    if hit < text.len() { return hit + needle.len() }
+    miss = from
+    NONE
 }
 
-priv fn InlineScanner.emit(s: InlineScanner, len: u32, mut out: Vec<InlineSpan>) {
-    let style: u32 = 0
-    let at: u32 = 0
-    for t in s.tokens {
-        if t.role != 1 && t.role != 2 { continue }
-        if style != 0 && t.at > at { out.push(InlineSpan { start: at, end: t.at, style }) }
-        let inside: u32 = if t.role == 1 { style } else { style & ~t.style }
-        out.push(InlineSpan { start: t.at, end: t.at + t.len, style: inside | MARKER })
-        style = if t.role == 1 { style | t.style } else { inside }
-        at = t.at + t.len
-    }
-    if style != 0 && len > at { out.push(InlineSpan { start: at, end: len, style }) }
+/// Fin de la etiqueta HTML que empieza en `at`, o `at + 1` si es un `<` suelto.
+priv fn html_end(text: [u8], at: u64, mut misses: HtmlMisses) -> u64 {
+    let end = html_tag_end(text, at, mut misses)
+    if end == NONE { at + 1 } else { end }
 }
+
+priv fn html_tag_end(text: [u8], at: u64, mut misses: HtmlMisses) -> u64 {
+    if at + 1 >= text.len() { return NONE }
+    let c = text[at + 1]
+    if c == '!' {
+        if starts_at(text, at + 2, "-->") { return at + 5 }
+        if starts_at(text, at + 2, "--->") { return at + 6 }
+        if starts_at(text, at + 2, "--") { return past(text, at + 4, "-->", mut misses.comment) }
+        if starts_at(text, at + 2, "[CDATA[") { return past(text, at + 9, "]]>", mut misses.cdata) }
+        if at + 2 < text.len() && std.text.is_ascii_alpha(text[at + 2]) { return past(text, at + 3, ">", mut misses.gt) }
+        return NONE
+    }
+    if c == '?' { return past(text, at + 2, "?>", mut misses.pi) }
+    let closing = c == '/'
+    let i: u64 = if closing { at + 2 } else { at + 1 }
+    if i >= text.len() || !std.text.is_ascii_alpha(text[i]) { return NONE }
+    while i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '-') { i += 1 }
+    loop {
+        let next = skip_spaces(text, i)
+        if next == text.len() { return NONE }
+        if text[next] == '>' { return next + 1 }
+        if closing { return NONE }
+        if starts_at(text, next, "/>") { return next + 2 }
+        if next == i { return NONE }
+        i = attribute_end(text, next, mut misses)
+        if i == NONE { return NONE }
+    }
+}
+
+priv fn attribute_end(text: [u8], at: u64, mut misses: HtmlMisses) -> u64 {
+    if !std.text.is_ascii_alpha(text[at]) && text[at] != '_' && text[at] != ':' { return NONE }
+    let i = at + 1
+    while i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '_' || text[i] == '.' || text[i] == ':' || text[i] == '-') { i += 1 }
+    let equals = skip_spaces(text, i)
+    if equals == text.len() || text[equals] != '=' { return i }
+    let value = skip_spaces(text, equals + 1)
+    if value == text.len() { return NONE }
+    if text[value] == '"' { return past(text, value + 1, "\"", mut misses.double) }
+    if text[value] == '\'' { return past(text, value + 1, "'", mut misses.single) }
+    i = value
+    while i < text.len() && !is_space(text[i]) {
+        let c = text[i]
+        if c == '>' || c == '"' || c == '\'' || c == '=' || c == '<' || c == '`' { break }
+        i += 1
+    }
+    if i == value { NONE } else { i }
+}
+
+// ---- Flanqueo ----
+
+/// De qué clase es el carácter vecino de una tira de delimitadores.
+@derive(Copy, Eq)
+priv enum Flank { Space, Punct, Word }
+
+/// Clase del carácter que contiene el byte `at`.
+priv fn flank(text: [u8], at: u64) -> Flank {
+    let c = text[at]
+    if c < 0x80 { return if is_space(c) { .Space } else if is_punct(c) { .Punct } else { .Word } }
+    let i = at
+    while i > 0 && (text[i] & 0xc0) == 0x80 { i -= 1 }
+    let lead = text[i]
+    let mask: u8 = if lead < 0xe0 { 0x1f } else if lead < 0xf0 { 0x0f } else { 0x07 }
+    let cp = (lead & mask).to_u32()
+    i += 1
+    while i < text.len() && (text[i] & 0xc0) == 0x80 {
+        cp = (cp << 6) | (text[i] & 0x3f).to_u32()
+        i += 1
+    }
+    if cp == 0xa0 || cp == 0x1680 || cp >= 0x2000 && cp <= 0x200a || cp == 0x202f || cp == 0x205f || cp == 0x3000 { return .Space }
+    if is_symbol(cp) { .Punct } else { .Word }
+}
+
+priv fn is_symbol(cp: u32) -> bool {
+    // Letras latinas con acento: lo habitual en español no necesita la tabla.
+    if cp >= 0xc0 && cp <= 0x2c1 && cp != 0xd7 && cp != 0xf7 { return false }
+    let low: u64 = 0
+    let high = SYMBOLS.len() / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if cp < SYMBOLS[mid * 2] { high = mid }
+        else if cp > SYMBOLS[mid * 2 + 1] { low = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+/// Puntuación y símbolos de Unicode 16 (categorías P* y S*) fuera de ASCII, como pares
+/// «primero, último». Es la misma tabla que usa `md`, que no la publica.
+const SYMBOLS: [u32; 690] = [
+    0xa1, 0xa9, 0xab, 0xac, 0xae, 0xb1, 0xb4, 0xb4, 0xb6, 0xb8,
+    0xbb, 0xbb, 0xbf, 0xbf, 0xd7, 0xd7, 0xf7, 0xf7, 0x2c2, 0x2c5,
+    0x2d2, 0x2df, 0x2e5, 0x2eb, 0x2ed, 0x2ed, 0x2ef, 0x2ff, 0x375, 0x375,
+    0x37e, 0x37e, 0x384, 0x385, 0x387, 0x387, 0x3f6, 0x3f6, 0x482, 0x482,
+    0x55a, 0x55f, 0x589, 0x58a, 0x58d, 0x58f, 0x5be, 0x5be, 0x5c0, 0x5c0,
+    0x5c3, 0x5c3, 0x5c6, 0x5c6, 0x5f3, 0x5f4, 0x606, 0x60f, 0x61b, 0x61b,
+    0x61d, 0x61f, 0x66a, 0x66d, 0x6d4, 0x6d4, 0x6de, 0x6de, 0x6e9, 0x6e9,
+    0x6fd, 0x6fe, 0x700, 0x70d, 0x7f6, 0x7f9, 0x7fe, 0x7ff, 0x830, 0x83e,
+    0x85e, 0x85e, 0x888, 0x888, 0x964, 0x965, 0x970, 0x970, 0x9f2, 0x9f3,
+    0x9fa, 0x9fb, 0x9fd, 0x9fd, 0xa76, 0xa76, 0xaf0, 0xaf1, 0xb70, 0xb70,
+    0xbf3, 0xbfa, 0xc77, 0xc77, 0xc7f, 0xc7f, 0xc84, 0xc84, 0xd4f, 0xd4f,
+    0xd79, 0xd79, 0xdf4, 0xdf4, 0xe3f, 0xe3f, 0xe4f, 0xe4f, 0xe5a, 0xe5b,
+    0xf01, 0xf17, 0xf1a, 0xf1f, 0xf34, 0xf34, 0xf36, 0xf36, 0xf38, 0xf38,
+    0xf3a, 0xf3d, 0xf85, 0xf85, 0xfbe, 0xfc5, 0xfc7, 0xfcc, 0xfce, 0xfda,
+    0x104a, 0x104f, 0x109e, 0x109f, 0x10fb, 0x10fb, 0x1360, 0x1368, 0x1390, 0x1399,
+    0x1400, 0x1400, 0x166d, 0x166e, 0x169b, 0x169c, 0x16eb, 0x16ed, 0x1735, 0x1736,
+    0x17d4, 0x17d6, 0x17d8, 0x17db, 0x1800, 0x180a, 0x1940, 0x1940, 0x1944, 0x1945,
+    0x19de, 0x19ff, 0x1a1e, 0x1a1f, 0x1aa0, 0x1aa6, 0x1aa8, 0x1aad, 0x1b4e, 0x1b4f,
+    0x1b5a, 0x1b6a, 0x1b74, 0x1b7f, 0x1bfc, 0x1bff, 0x1c3b, 0x1c3f, 0x1c7e, 0x1c7f,
+    0x1cc0, 0x1cc7, 0x1cd3, 0x1cd3, 0x1fbd, 0x1fbd, 0x1fbf, 0x1fc1, 0x1fcd, 0x1fcf,
+    0x1fdd, 0x1fdf, 0x1fed, 0x1fef, 0x1ffd, 0x1ffe, 0x2010, 0x2027, 0x2030, 0x205e,
+    0x207a, 0x207e, 0x208a, 0x208e, 0x20a0, 0x20c0, 0x2100, 0x2101, 0x2103, 0x2106,
+    0x2108, 0x2109, 0x2114, 0x2114, 0x2116, 0x2118, 0x211e, 0x2123, 0x2125, 0x2125,
+    0x2127, 0x2127, 0x2129, 0x2129, 0x212e, 0x212e, 0x213a, 0x213b, 0x2140, 0x2144,
+    0x214a, 0x214d, 0x214f, 0x214f, 0x218a, 0x218b, 0x2190, 0x2429, 0x2440, 0x244a,
+    0x249c, 0x24e9, 0x2500, 0x2775, 0x2794, 0x2b73, 0x2b76, 0x2b95, 0x2b97, 0x2bff,
+    0x2ce5, 0x2cea, 0x2cf9, 0x2cfc, 0x2cfe, 0x2cff, 0x2d70, 0x2d70, 0x2e00, 0x2e2e,
+    0x2e30, 0x2e5d, 0x2e80, 0x2e99, 0x2e9b, 0x2ef3, 0x2f00, 0x2fd5, 0x2ff0, 0x2fff,
+    0x3001, 0x3004, 0x3008, 0x3020, 0x3030, 0x3030, 0x3036, 0x3037, 0x303d, 0x303f,
+    0x309b, 0x309c, 0x30a0, 0x30a0, 0x30fb, 0x30fb, 0x3190, 0x3191, 0x3196, 0x319f,
+    0x31c0, 0x31e5, 0x31ef, 0x31ef, 0x3200, 0x321e, 0x322a, 0x3247, 0x3250, 0x3250,
+    0x3260, 0x327f, 0x328a, 0x32b0, 0x32c0, 0x33ff, 0x4dc0, 0x4dff, 0xa490, 0xa4c6,
+    0xa4fe, 0xa4ff, 0xa60d, 0xa60f, 0xa673, 0xa673, 0xa67e, 0xa67e, 0xa6f2, 0xa6f7,
+    0xa700, 0xa716, 0xa720, 0xa721, 0xa789, 0xa78a, 0xa828, 0xa82b, 0xa836, 0xa839,
+    0xa874, 0xa877, 0xa8ce, 0xa8cf, 0xa8f8, 0xa8fa, 0xa8fc, 0xa8fc, 0xa92e, 0xa92f,
+    0xa95f, 0xa95f, 0xa9c1, 0xa9cd, 0xa9de, 0xa9df, 0xaa5c, 0xaa5f, 0xaa77, 0xaa79,
+    0xaade, 0xaadf, 0xaaf0, 0xaaf1, 0xab5b, 0xab5b, 0xab6a, 0xab6b, 0xabeb, 0xabeb,
+    0xfb29, 0xfb29, 0xfbb2, 0xfbc2, 0xfd3e, 0xfd4f, 0xfdcf, 0xfdcf, 0xfdfc, 0xfdff,
+    0xfe10, 0xfe19, 0xfe30, 0xfe52, 0xfe54, 0xfe66, 0xfe68, 0xfe6b, 0xff01, 0xff0f,
+    0xff1a, 0xff20, 0xff3b, 0xff40, 0xff5b, 0xff65, 0xffe0, 0xffe6, 0xffe8, 0xffee,
+    0xfffc, 0xfffd, 0x10100, 0x10102, 0x10137, 0x1013f, 0x10179, 0x10189, 0x1018c, 0x1018e,
+    0x10190, 0x1019c, 0x101a0, 0x101a0, 0x101d0, 0x101fc, 0x1039f, 0x1039f, 0x103d0, 0x103d0,
+    0x1056f, 0x1056f, 0x10857, 0x10857, 0x10877, 0x10878, 0x1091f, 0x1091f, 0x1093f, 0x1093f,
+    0x10a50, 0x10a58, 0x10a7f, 0x10a7f, 0x10ac8, 0x10ac8, 0x10af0, 0x10af6, 0x10b39, 0x10b3f,
+    0x10b99, 0x10b9c, 0x10d6e, 0x10d6e, 0x10d8e, 0x10d8f, 0x10ead, 0x10ead, 0x10f55, 0x10f59,
+    0x10f86, 0x10f89, 0x11047, 0x1104d, 0x110bb, 0x110bc, 0x110be, 0x110c1, 0x11140, 0x11143,
+    0x11174, 0x11175, 0x111c5, 0x111c8, 0x111cd, 0x111cd, 0x111db, 0x111db, 0x111dd, 0x111df,
+    0x11238, 0x1123d, 0x112a9, 0x112a9, 0x113d4, 0x113d5, 0x113d7, 0x113d8, 0x1144b, 0x1144f,
+    0x1145a, 0x1145b, 0x1145d, 0x1145d, 0x114c6, 0x114c6, 0x115c1, 0x115d7, 0x11641, 0x11643,
+    0x11660, 0x1166c, 0x116b9, 0x116b9, 0x1173c, 0x1173f, 0x1183b, 0x1183b, 0x11944, 0x11946,
+    0x119e2, 0x119e2, 0x11a3f, 0x11a46, 0x11a9a, 0x11a9c, 0x11a9e, 0x11aa2, 0x11b00, 0x11b09,
+    0x11be1, 0x11be1, 0x11c41, 0x11c45, 0x11c70, 0x11c71, 0x11ef7, 0x11ef8, 0x11f43, 0x11f4f,
+    0x11fd5, 0x11ff1, 0x11fff, 0x11fff, 0x12470, 0x12474, 0x12ff1, 0x12ff2, 0x16a6e, 0x16a6f,
+    0x16af5, 0x16af5, 0x16b37, 0x16b3f, 0x16b44, 0x16b45, 0x16d6d, 0x16d6f, 0x16e97, 0x16e9a,
+    0x16fe2, 0x16fe2, 0x1bc9c, 0x1bc9c, 0x1bc9f, 0x1bc9f, 0x1cc00, 0x1ccef, 0x1cd00, 0x1ceb3,
+    0x1cf50, 0x1cfc3, 0x1d000, 0x1d0f5, 0x1d100, 0x1d126, 0x1d129, 0x1d164, 0x1d16a, 0x1d16c,
+    0x1d183, 0x1d184, 0x1d18c, 0x1d1a9, 0x1d1ae, 0x1d1ea, 0x1d200, 0x1d241, 0x1d245, 0x1d245,
+    0x1d300, 0x1d356, 0x1d6c1, 0x1d6c1, 0x1d6db, 0x1d6db, 0x1d6fb, 0x1d6fb, 0x1d715, 0x1d715,
+    0x1d735, 0x1d735, 0x1d74f, 0x1d74f, 0x1d76f, 0x1d76f, 0x1d789, 0x1d789, 0x1d7a9, 0x1d7a9,
+    0x1d7c3, 0x1d7c3, 0x1d800, 0x1d9ff, 0x1da37, 0x1da3a, 0x1da6d, 0x1da74, 0x1da76, 0x1da83,
+    0x1da85, 0x1da8b, 0x1e14f, 0x1e14f, 0x1e2ff, 0x1e2ff, 0x1e5ff, 0x1e5ff, 0x1e95e, 0x1e95f,
+    0x1ecac, 0x1ecac, 0x1ecb0, 0x1ecb0, 0x1ed2e, 0x1ed2e, 0x1eef0, 0x1eef1, 0x1f000, 0x1f02b,
+    0x1f030, 0x1f093, 0x1f0a0, 0x1f0ae, 0x1f0b1, 0x1f0bf, 0x1f0c1, 0x1f0cf, 0x1f0d1, 0x1f0f5,
+    0x1f10d, 0x1f1ad, 0x1f1e6, 0x1f202, 0x1f210, 0x1f23b, 0x1f240, 0x1f248, 0x1f250, 0x1f251,
+    0x1f260, 0x1f265, 0x1f300, 0x1f6d7, 0x1f6dc, 0x1f6ec, 0x1f6f0, 0x1f6fc, 0x1f700, 0x1f776,
+    0x1f77b, 0x1f7d9, 0x1f7e0, 0x1f7eb, 0x1f7f0, 0x1f7f0, 0x1f800, 0x1f80b, 0x1f810, 0x1f847,
+    0x1f850, 0x1f859, 0x1f860, 0x1f887, 0x1f890, 0x1f8ad, 0x1f8b0, 0x1f8bb, 0x1f8c0, 0x1f8c1,
+    0x1f900, 0x1fa53, 0x1fa60, 0x1fa6d, 0x1fa70, 0x1fa7c, 0x1fa80, 0x1fa89, 0x1fa8f, 0x1fac6,
+    0x1face, 0x1fadc, 0x1fadf, 0x1fae9, 0x1faf0, 0x1faf8, 0x1fb00, 0x1fb92, 0x1fb94, 0x1fbef,
+]
