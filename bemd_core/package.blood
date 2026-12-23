@@ -3,5 +3,5 @@ Package {
     name: "bemd_core"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "md", source: .Blood, caps: [] }]
+    deps: [Dep { name: "md", source: .Blood, caps: [] }, Dep { name: "ui.doc", source: .Blood, caps: [] }]
 }

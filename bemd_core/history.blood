@@ -11,33 +11,75 @@ pub struct Edit {
     pub time_ns: u64
 }
 
-/// Registro de cambios. Fase 0: cada edición es un paso.
-/// La fase 1 agrupa lo tecleado (pausa de 600 ms, salto de línea o movimiento) y limita a 64 MB.
+const GROUP_PAUSE_NS: u64 = 600_000_000
+const MEMORY_LIMIT: u64 = 64 * 1024 * 1024
+/// Lo que ocupa una entrada además de su texto. Sin contarlo, un millón de cambios de una letra
+/// parecería gastar 1 MB.
+const ENTRY_COST: u64 = 128
+
+/// Registro de cambios. Agrupa lo tecleado en un solo paso y descarta lo más antiguo al pasar
+/// del límite de memoria.
 pub struct History {
-    priv done: Vec<Edit>
+    priv done: std.VecDeque<Edit>
     priv undone: Vec<Edit>
+    /// Entradas descartadas por el límite. `dropped + done.len()` numera los estados del texto,
+    /// y ese número no cambia al descartar.
+    priv dropped: u64
+    /// Estado que está en disco. `.None` si ya no se puede volver a él.
     priv saved_at: Option<u64>
+    /// Si la próxima edición puede unirse a la última.
+    priv open: bool
+    priv bytes: u64
+    priv limit: u64
 }
 
-pub fn History.new() -> History { History { done: [], undone: [], saved_at: .Some(0) } }
+pub fn History.new() -> History { History.with_limit(MEMORY_LIMIT) }
 
+/// Historial con otro límite de memoria, en bytes.
+pub fn History.with_limit(limit: u64) -> History {
+    History { done: std.VecDeque.new(), undone: [], dropped: 0, saved_at: .Some(0), open: false, bytes: 0, limit }
+}
+
+/// Anota una edición ya hecha. Se une a la anterior si continúa lo que se estaba tecleando.
 pub fn History.record(mut h: History, move edit: Edit) {
-    if h.saved_at is .Some(n) && n > h.done.len() { h.saved_at = .None }
+    if edit.removed.is_empty() && edit.inserted.is_empty() { return }
+    if h.saved_at is .Some(n) && n > h.state() { h.saved_at = .None }
+    for e in h.undone { h.bytes -= cost(e) }
     h.undone.clear()
-    h.done.push(edit)
+    h.bytes += edit.removed.len() + edit.inserted.len()
+    let joins = h.open && h.done.back() is .Some(last) && continues(last, edit)
+    if joins && h.done.pop_back() is .Some(last) {
+        h.done.push_back(join(move last, move edit))
+    } else {
+        h.bytes += ENTRY_COST
+        h.done.push_back(edit)
+    }
+    h.open = true
+    while h.bytes > h.limit && h.done.pop_front() is .Some(oldest) {
+        h.bytes -= cost(oldest)
+        h.dropped += 1
+    }
 }
+
+/// Cierra el grupo actual: la próxima edición será un paso nuevo. Un movimiento del cursor ya
+/// lo cierra solo, salvo que vuelva al mismo sitio antes de teclear; para eso está esto.
+pub fn History.break_group(mut h: History) { h.open = false }
 
 /// Marca el estado actual como el que está en disco.
-pub fn History.mark_saved(mut h: History) { h.saved_at = .Some(h.done.len()) }
+pub fn History.mark_saved(mut h: History) {
+    h.saved_at = .Some(h.state())
+    h.open = false
+}
 
-pub fn History.is_saved(h: History) -> bool { h.saved_at is .Some(n) && n == h.done.len() }
+pub fn History.is_saved(h: History) -> bool { h.saved_at is .Some(n) && n == h.state() }
 
 /// Deshace el último cambio en `d`. `.None` si no queda nada.
 pub fn History.undo(mut h: History, mut d: Document) -> Option<Step> {
-    let .Some(e) = h.done.try_pop() else { return .None }
+    let .Some(e) = h.done.pop_back() else { return .None }
     let change = d.splice(e.at, e.inserted.len(), e.removed)
     let step = Step { change, selection: e.before }
     h.undone.push(e)
+    h.open = false
     .Some(step)
 }
 
@@ -45,7 +87,8 @@ pub fn History.redo(mut h: History, mut d: Document) -> Option<Step> {
     let .Some(e) = h.undone.try_pop() else { return .None }
     let change = d.splice(e.at, e.removed.len(), e.inserted)
     let step = Step { change, selection: e.after }
-    h.done.push(e)
+    h.done.push_back(e)
+    h.open = false
     .Some(step)
 }
 
@@ -53,4 +96,43 @@ pub fn History.redo(mut h: History, mut d: Document) -> Option<Step> {
 pub struct Step {
     pub change: Change
     pub selection: Selection
+}
+
+priv fn History.state(h: History) -> u64 { h.dropped + h.done.len() }
+
+priv fn cost(e: Edit) -> u64 { ENTRY_COST + e.removed.len() + e.inserted.len() }
+
+/// Si `next` sigue tecleando donde `last` lo dejó: seguido, en el mismo renglón y sin mover el
+/// cursor. Escribir y borrar son grupos distintos.
+priv fn continues(last: Edit, next: Edit) -> bool {
+    if next.time_ns < last.time_ns || next.time_ns - last.time_ns > GROUP_PAUSE_NS { return false }
+    if next.before != last.after || has_newline(last) || has_newline(next) { return false }
+    if next.removed.is_empty() {
+        !last.inserted.is_empty() && next.at == last.at + last.inserted.len()
+    } else {
+        next.inserted.is_empty() && last.inserted.is_empty()
+            && (next.at == last.at || next.at + next.removed.len() == last.at)
+    }
+}
+
+priv fn has_newline(e: Edit) -> bool { e.removed.contains('\n') || e.inserted.contains('\n') }
+
+/// Solo para ediciones que cumplen `continues`.
+priv fn join(move last: Edit, move next: Edit) -> Edit {
+    let e = last
+    e.after = next.after
+    e.time_ns = next.time_ns
+    e.inserted.push_bytes(next.inserted)
+    if next.at < e.at {
+        // Retroceso: lo recién borrado va delante.
+        let n = e.removed.len()
+        let k = next.removed.len()
+        e.removed.push_bytes(next.removed)
+        e.removed.copy_within(k, 0, n)
+        e.removed.copy_from_slice(0, next.removed, 0, k)
+        e.at = next.at
+    } else {
+        e.removed.push_bytes(next.removed)
+    }
+    e
 }
