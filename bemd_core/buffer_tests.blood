@@ -76,3 +76,402 @@ test "deshacer y rehacer devuelven texto y cursor" {
     assert text_of(d.buffer) == "# Dos\n"
     assert h.redo(mut d) is .None
 }
+
+test "borrar alrededor del hueco no deja restos" {
+    let b = Buffer.from_bytes("uno dos tres")
+    b.splice(4, 3, "DOS")
+    b.splice(2, 7, "-")
+    assert text_of(b) == "un-res"
+    b.splice(0, 6, "")
+    assert b.len() == 0
+    b.splice(0, 0, "ñ")
+    assert text_of(b) == "ñ" && b.is_char_boundary(0) && !b.is_char_boundary(1) && b.is_char_boundary(2)
+    assert !b.is_char_boundary(3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edit_everywhere(mut b: Buffer) {
+    for i in 0..500u64 {
+        b.splice(i * 7 % 300, 0, "ab")
+        b.splice(i * 13 % 300, 1, "")
+        b.splice(i * 5 % 300, 1, "z")
+    }
+}
+
+test "insertar, borrar y sustituir por todo el texto no pide memoria" {
+    let b = Buffer.from_bytes(std.text.repeat("x", 400))
+    edit_everywhere(mut b)
+    assert b.len() == 900
+}
+
+// Fronteras de letra visible
+
+/// Trozos que se combinan entre sí al juntarse: es donde se equivoca un recorte del texto.
+const CLUSTERS: [str; 20] = [
+    "a", " ", "1", "\n", "\r\n", "\r", "ñ", "e\u{301}", "\u{301}", "漢", "👩", "\u{200d}", "👩\u{200d}👩\u{200d}👧",
+    "👍🏽", "🇪", "🇸", "\u{1112}\u{1161}", "\u{11ab}", "\u{915}\u{94d}", "\u{600}",
+]
+
+test "las letras compuestas no se parten" {
+    for letter in ["\r\n", "e\u{301}", "ñ", "á", "n\u{303}", "👍🏽", "👩\u{200d}👩\u{200d}👧", "🇪🇸", "1\u{fe0f}\u{20e3}"] {
+        let b = Buffer.from_bytes("a${letter}漢")
+        let end = 1 + letter.len()
+        assert next_boundary(b, 1) == end
+        assert prev_boundary(b, end) == 1
+        for i in 2..end {
+            assert floor_boundary(b, i) == 1 && ceil_boundary(b, i) == end
+        }
+        // Con el hueco dentro de la letra.
+        b.splice(1, 0, "x")
+        b.splice(1, 1, "")
+        assert next_boundary(b, 1) == end && prev_boundary(b, end) == 1
+    }
+}
+
+test "las fronteras coinciden con las del texto entero" (seed: u64) {
+    let rng = seed * 2 + 1
+    for _ in 0..200 {
+        let b = Buffer.new()
+        for _ in 0..24 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let at = (rng >> 33) % (b.len() + 1)
+            while !b.is_char_boundary(at) { at -= 1 }
+            b.splice(at, 0, CLUSTERS[(rng >> 50) % 20])
+        }
+        let text = text_of(b)
+        let edges: Vec<u64> = [0]
+        while edges[edges.len() - 1] < text.len() { edges.push(std.text.next_grapheme(text, edges[edges.len() - 1])) }
+        let same = true
+        let k: u64 = 0
+        for at in 0..text.len() {
+            if at == edges[k + 1] { k += 1 }
+            let prev = if at > edges[k] || k == 0 { edges[k] } else { edges[k - 1] }
+            if prev_boundary(b, at) != prev || next_boundary(b, at) != edges[k + 1] { same = false }
+        }
+        assert same
+        assert prev_boundary(b, text.len()) == edges[edges.len() - 2]
+        assert next_boundary(b, text.len()) == text.len()
+    }
+}
+
+test "la selección se ajusta a letras enteras sin perder el sentido" {
+    let b = Buffer.from_bytes("ae\u{301}b")
+    assert Selection { anchor: 2, head: 3 }.normalized(b) == Selection { anchor: 1, head: 4 }
+    assert Selection { anchor: 3, head: 2 }.normalized(b) == Selection { anchor: 4, head: 1 }
+    assert Selection.at(2).normalized(b) == Selection.at(1)
+    assert Selection { anchor: 0, head: 99 }.normalized(b) == Selection { anchor: 0, head: 5 }
+}
+
+priv fn picked(b: Buffer, s: Selection) -> str {
+    let out = std.bytes.Bytes.new()
+    b.copy_into(s.start(), s.end(), mut out)
+    out.to_str() ?? "<utf-8 inválido>"
+}
+
+test "elegir palabra y renglón" {
+    let b = Buffer.from_bytes("El can\u{303}o_1  (año).\r\n\r\nfin")
+    let word = "can\u{303}o_1"
+    for at in 3..3 + word.len() + 1 { assert picked(b, Selection.word_at(b, at)) == word }
+    assert picked(b, Selection.word_at(b, 12)) == "  "
+    assert picked(b, Selection.word_at(b, 13)) == "("
+    assert picked(b, Selection.word_at(b, 14)) == "año"
+    assert picked(b, Selection.word_at(b, 20)) == ")."
+    assert picked(b, Selection.word_at(b, b.len())) == "fin"
+    let first = Selection.line_at(b, 5)
+    assert picked(b, first) == "El can\u{303}o_1  (año)."
+    let blank = first.end() + 2
+    assert Selection.line_at(b, blank) == Selection.at(blank) && Selection.word_at(b, blank) == Selection.at(blank)
+    assert picked(b, Selection.line_at(b, blank + 2)) == "fin"
+    assert Selection.word_at(Buffer.new(), 0) == Selection.at(0)
+}
+
+// Historial
+
+const MS: u64 = 1_000_000
+
+/// Documento, historial, cursor y reloj, como los lleva el editor.
+struct Desk {
+    d: Document
+    h: History
+    sel: Selection
+    now: u64
+}
+
+priv fn Desk.new(text: str, at: u64) -> Desk {
+    Desk { d: Document.from_bytes(text), h: History.new(), sel: Selection.at(at), now: 0 }
+}
+
+/// Sustituye `[at, at + removed)` por `text` `wait` nanosegundos después de lo anterior.
+priv fn Desk.replace(mut k: Desk, at: u64, removed: u64, text: str, wait: u64) {
+    let old = std.bytes.Bytes.new()
+    k.d.buffer.copy_into(at, at + removed, mut old)
+    let before = k.sel
+    k.sel = Selection.at(at + text.len())
+    k.now += wait
+    k.h.record(Edit { at, removed: old.into_vec(), inserted: std.bytes.of_str(text), before, after: k.sel, time_ns: k.now })
+    let _ = k.d.splice(at, removed, text)
+}
+
+priv fn Desk.type_text(mut k: Desk, text: str, wait: u64) { k.replace(k.sel.start(), k.sel.end() - k.sel.start(), text, wait) }
+
+priv fn Desk.backspace(mut k: Desk, wait: u64) {
+    let from = prev_boundary(k.d.buffer, k.sel.head)
+    k.replace(from, k.sel.head - from, "", wait)
+}
+
+priv fn Desk.undo(mut k: Desk) -> str {
+    if k.h.undo(mut k.d) is .Some(s) { k.sel = s.selection } else { return "<nada>" }
+    text_of(k.d.buffer)
+}
+
+priv fn Desk.redo(mut k: Desk) -> str {
+    if k.h.redo(mut k.d) is .Some(s) { k.sel = s.selection } else { return "<nada>" }
+    text_of(k.d.buffer)
+}
+
+test "una pausa de más de 600 ms separa lo tecleado" {
+    let k = Desk.new("", 0)
+    k.type_text("a", 0)
+    k.type_text("ñ", 600 * MS)
+    k.type_text("o", 600 * MS)
+    k.type_text("s", 600 * MS + 1)
+    assert k.undo() == "año" && k.sel == Selection.at(4)
+    assert k.undo() == "" && k.sel == Selection.at(0)
+    assert k.undo() == "<nada>"
+    assert k.redo() == "año" && k.sel == Selection.at(4)
+    assert k.redo() == "años" && k.sel == Selection.at(5)
+    assert k.redo() == "<nada>"
+}
+
+test "un salto de línea es su propio paso" {
+    for newline in ["\n", "\r\n"] {
+        let k = Desk.new("", 0)
+        for t in ["a", "b", newline.clone(), "c", "d"] { k.type_text(t, MS) }
+        assert k.undo() == "ab$newline"
+        assert k.undo() == "ab"
+        assert k.undo() == ""
+    }
+}
+
+test "mover el cursor separa lo tecleado" {
+    let k = Desk.new("", 0)
+    k.type_text("a", MS)
+    k.type_text("b", MS)
+    k.sel = Selection.at(0)
+    k.type_text("c", MS)
+    // Se va y vuelve al mismo sitio: solo lo sabe quien mueve el cursor.
+    k.h.break_group()
+    k.type_text("d", MS)
+    assert text_of(k.d.buffer) == "cdab"
+    assert k.undo() == "cab"
+    assert k.undo() == "ab" && k.sel == Selection.at(0)
+    assert k.undo() == ""
+}
+
+test "borrar seguido es un paso, hacia atrás y hacia delante" {
+    let k = Desk.new("uno dós tres", 8)
+    for _ in 0..3 { k.backspace(MS) }
+    assert text_of(k.d.buffer) == "uno  tres" && k.sel == Selection.at(4)
+    k.replace(4, 1, "", MS)
+    k.replace(4, 1, "", MS)
+    assert text_of(k.d.buffer) == "uno res"
+    // Escribir después de borrar es otro paso.
+    k.type_text("m", MS)
+    k.type_text("i", MS)
+    assert k.undo() == "uno res"
+    assert k.undo() == "uno dós tres" && k.sel == Selection.at(8)
+    assert k.redo() == "uno res" && k.sel == Selection.at(4)
+    assert k.redo() == "uno mires"
+}
+
+test "borrar una selección no se une al borrado anterior" {
+    let k = Desk.new("uno dos", 1)
+    k.backspace(MS)
+    k.sel = Selection { anchor: 0, head: 2 }
+    k.type_text("", MS)
+    assert text_of(k.d.buffer) == " dos"
+    assert k.undo() == "no dos" && k.sel == Selection { anchor: 0, head: 2 }
+    assert k.undo() == "uno dos" && k.sel == Selection.at(1)
+}
+
+test "escribir sobre una selección y seguir es un paso que la recupera" {
+    let k = Desk.new("uno dos", 0)
+    k.sel = Selection { anchor: 7, head: 4 }
+    k.type_text("t", MS)
+    k.type_text("res", MS)
+    assert text_of(k.d.buffer) == "uno tres"
+    assert k.undo() == "uno dos" && k.sel == Selection { anchor: 7, head: 4 }
+}
+
+test "deshacer y guardar cierran el grupo" {
+    let k = Desk.new("", 0)
+    k.type_text("a", MS)
+    k.h.mark_saved()
+    k.type_text("b", MS)
+    assert !k.h.is_saved()
+    assert k.undo() == "a" && k.h.is_saved()
+    assert k.undo() == "" && !k.h.is_saved()
+    assert k.redo() == "a" && k.h.is_saved()
+    k.type_text("c", MS)
+    assert k.redo() == "<nada>"
+    assert k.undo() == "a" && k.h.is_saved()
+}
+
+test "si se pierde el estado guardado no vuelve a darse por guardado" {
+    let k = Desk.new("", 0)
+    k.type_text("a", MS)
+    k.type_text("b", 700 * MS)
+    k.h.mark_saved()
+    k.undo()
+    k.type_text("c", MS)
+    assert text_of(k.d.buffer) == "ac" && !k.h.is_saved()
+    k.undo()
+    k.undo()
+    assert !k.h.is_saved()
+    k.redo()
+    k.redo()
+    assert !k.h.is_saved()
+}
+
+test "una edición vacía no borra lo que se puede rehacer" {
+    let k = Desk.new("", 0)
+    k.type_text("a", MS)
+    k.undo()
+    k.type_text("", MS)
+    assert k.h.is_saved() && k.redo() == "a"
+}
+
+test "el límite de memoria descarta lo más antiguo" {
+    let k = Desk.new("", 0)
+    k.h = History.with_limit(3 * (ENTRY_COST + 1))
+    assert k.h.is_saved()
+    for t in ["a", "b", "c", "d", "e"] { k.type_text(t, 700 * MS) }
+    assert k.h.done.len() == 3 && k.h.bytes == 3 * (ENTRY_COST + 1)
+    assert k.undo() == "abcd"
+    assert k.undo() == "abc"
+    k.h.mark_saved()
+    assert k.undo() == "ab" && !k.h.is_saved()
+    // Aquí `done` está vacío, como al empezar, pero este no es el texto del disco.
+    assert k.undo() == "<nada>" && !k.h.is_saved()
+    assert k.redo() == "abc" && k.h.is_saved()
+    assert k.redo() == "abcd" && k.redo() == "abcde" && k.redo() == "<nada>"
+    // Una edición que no cabe ni sola vacía el historial.
+    k.type_text(std.text.repeat("z", 1000), 700 * MS)
+    assert k.h.done.len() == 0 && k.h.bytes == 0 && !k.h.is_saved()
+    assert k.undo() == "<nada>"
+}
+
+test "guardar sobrevive a que se descarte lo anterior" {
+    let k = Desk.new("", 0)
+    k.h = History.with_limit(2 * (ENTRY_COST + 1))
+    k.type_text("a", 700 * MS)
+    k.type_text("b", 700 * MS)
+    k.h.mark_saved()
+    k.type_text("c", 700 * MS)
+    assert !k.h.is_saved()
+    assert k.undo() == "ab" && k.h.is_saved()
+    k.redo()
+    k.type_text("d", 700 * MS)
+    k.type_text("e", 700 * MS)
+    while k.h.undo(mut k.d) is .Some(_) { assert !k.h.is_saved() }
+    assert text_of(k.d.buffer) == "abc" && !k.h.is_saved()
+}
+
+test "el historial normal guarda hasta 64 MB" {
+    let k = Desk.new("", 0)
+    let mega = std.text.repeat("x", 1024 * 1024)
+    let zone = Selection.at(0)
+    for i in 0..70u64 {
+        k.h.record(Edit { at: 0, removed: [], inserted: std.bytes.of_str(mega), before: zone, after: zone, time_ns: i * 700 * MS })
+    }
+    assert k.h.bytes <= 64 * 1024 * 1024 && k.h.done.len() == 63
+}
+
+// Comparación con `ui.doc`, que copia el texto entero en cada edición y no agrupa
+
+/// Un paso nuestro y cuántas ediciones de `ui.doc` contiene.
+@derive(Copy)
+struct Group {
+    before: Selection
+    after: Selection
+    edits: u64
+}
+
+const PIECES_ORACLE: [str; 16] = [
+    "a", "b", " ", "palabra", "ñ", "á", "e\u{301}", "\u{301}", "👩\u{200d}👧", "🇪🇸", "漢字", "\n", "\r\n", "\r\n\r\n", "# ", "`x` ",
+]
+
+test "10 000 ediciones dan lo mismo que ui.doc" (seed: u64) {
+    let rng = seed * 2 + 1
+    let k = Desk.new("Hola\r\n", 0)
+    let model = ui.doc.Document.new("Hola\r\n", ui.doc.HistoryLimit { edits: 100_000, bytes: 1 << 30 })
+    let done: Vec<Group> = []
+    let undone: Vec<Group> = []
+    let disk = "Hola\r\n"
+    let grouped: u64 = 0
+    let replays: u64 = 0
+    let edits: u64 = 0
+    while edits < 10_000 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let dice = (rng >> 24) % 100
+        if dice < 20 {
+            // Deshacer o rehacer varios pasos seguidos.
+            let back = dice < 12
+            for _ in 0..(rng >> 40) % 6 + 1 {
+                let step = if back { k.h.undo(mut k.d) } else { k.h.redo(mut k.d) }
+                let moved = if back { done.try_pop() } else { undone.try_pop() }
+                assert step.is_some() == moved.is_some()
+                let .Some(p) = moved else { break }
+                for _ in 0..p.edits {
+                    assert model.apply(model.rev(), if back { ui.doc.Edit.Undo } else { ui.doc.Edit.Redo }).is_some()
+                }
+                k.sel = if back { p.before } else { p.after }
+                assert step is .Some(s) && s.selection == k.sel
+                if back { undone.push(p) } else { done.push(p) }
+                replays += 1
+            }
+        } else {
+            // La mitad sigue tecleando donde estaba; el resto salta a otro sitio.
+            if dice < 60 { k.sel = Selection.at(floor_boundary(k.d.buffer, (rng >> 33) % (k.d.buffer.len() + 1))) }
+            let at = floor_boundary(k.d.buffer, k.sel.head)
+            let end = at
+            let text = ""
+            let from = at
+            // Por encima de 2000 bytes, más borrar que escribir.
+            if (rng >> 45) % 100 < if k.d.buffer.len() > 2000 { 65 } else { 35 } {
+                if (rng >> 52) % 2 == 0 {
+                    from = prev_boundary(k.d.buffer, at)
+                } else {
+                    for _ in 0..(rng >> 53) % 12 + 1 { end = next_boundary(k.d.buffer, end) }
+                }
+            }
+            if from == end || (rng >> 57) % 4 == 0 { text = PIECES_ORACLE[(rng >> 59) % 16].clone() }
+            let delta = model.apply(model.rev(), ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: from, caret: end }, text: text.clone() })
+            // `ui.doc` rechaza lo que no cambia nada, y ensancha lo que parta una letra visible.
+            let .Some(change) = delta else { continue }
+            assert change.at == from && change.deleted_len == end - from && change.inserted_len == text.len()
+            let before = k.sel
+            let steps = k.h.done.len()
+            k.replace(from, end - from, text, if (rng >> 16) % 4 == 0 { 700 * MS } else { 50 * MS })
+            undone.clear()
+            if k.h.done.len() > steps {
+                done.push(Group { before, after: k.sel, edits: 1 })
+            } else {
+                assert done.len() > 0
+                let .Some(last) = done.try_pop() else { return }
+                done.push(Group { before: last.before, after: k.sel, edits: last.edits + 1 })
+                grouped += 1
+            }
+            edits += 1
+        }
+        let text = text_of(k.d.buffer)
+        assert text == model.to_str()
+        assert !k.h.is_saved() || text == disk
+        if (rng >> 11) % 50 == 0 {
+            k.h.mark_saved()
+            disk = text.clone()
+        }
+    }
+    // Que la prueba haya pasado de verdad por lo que dice probar.
+    assert grouped > 500 && replays > 1000
+}

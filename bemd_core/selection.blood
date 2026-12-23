@@ -15,23 +15,110 @@ pub fn Selection.start(s: Selection) -> u64 { std.num.min(s.anchor, s.head) }
 
 pub fn Selection.end(s: Selection) -> u64 { std.num.max(s.anchor, s.head) }
 
-/// Frontera anterior a `at`. Un `\r\n` cuenta como un solo carácter.
-/// Fase 0: por carácter Unicode. La fase 1 lo cambia a letra visible completa.
-pub fn prev_boundary(b: Buffer, at: u64) -> u64 {
-    if at == 0 { return 0 }
-    let i = at - 1
-    while i > 0 && is_continuation(b.byte(i)) { i -= 1 }
-    if i > 0 && b.byte(i) == '\n' && b.byte(i - 1) == '\r' { i -= 1 }
-    i
+/// La misma selección, dentro del texto y sin partir ninguna letra visible. Conserva el sentido.
+/// Con texto seleccionado se ensancha; un cursor suelto retrocede.
+pub fn Selection.normalized(s: Selection, b: Buffer) -> Selection {
+    let start = floor_boundary(b, s.start())
+    if s.is_empty() { return Selection.at(start) }
+    let end = ceil_boundary(b, s.end())
+    if s.anchor < s.head { Selection { anchor: start, head: end } } else { Selection { anchor: end, head: start } }
 }
 
-pub fn next_boundary(b: Buffer, at: u64) -> u64 {
+/// La palabra que toca `at`, o el tramo de espacios o signos si no toca ninguna.
+/// Vacía en un renglón vacío. Nunca sale del renglón.
+pub fn Selection.word_at(b: Buffer, at: u64) -> Selection {
+    let caret = floor_boundary(b, at)
+    let here = class_at(b, caret)
+    let back = if caret > 0 { class_at(b, prev_boundary(b, caret)) } else { CLASS_BREAK }
+    let class = if here == CLASS_BREAK || here != CLASS_WORD && back == CLASS_WORD { back } else { here }
+    if class == CLASS_BREAK { return Selection.at(caret) }
+    let start = caret
+    while start > 0 {
+        let prev = prev_boundary(b, start)
+        if class_at(b, prev) != class { break }
+        start = prev
+    }
+    let end = caret
+    while class_at(b, end) == class { end = next_boundary(b, end) }
+    Selection { anchor: start, head: end }
+}
+
+/// El renglón del archivo que contiene `at`, sin su salto de línea.
+pub fn Selection.line_at(b: Buffer, at: u64) -> Selection {
     let n = b.len()
-    if at >= n { return n }
-    if b.byte(at) == '\r' && at + 1 < n && b.byte(at + 1) == '\n' { return at + 2 }
-    let i = at + 1
-    while i < n && is_continuation(b.byte(i)) { i += 1 }
-    i
+    let caret = floor_boundary(b, at)
+    let start = caret
+    while start > 0 && b.byte(start - 1) != '\n' { start -= 1 }
+    let end = caret
+    while end < n && b.byte(end) != '\n' { end += 1 }
+    if end < n && end > start && b.byte(end - 1) == '\r' { end -= 1 }
+    Selection { anchor: start, head: end }
 }
 
-priv fn is_continuation(b: u8) -> bool { (b & 0xc0) == 0x80 }
+/// Frontera de letra visible anterior a `at`. Una letra con sus acentos, un emoji compuesto y
+/// `\r\n` cuentan como una sola.
+pub fn prev_boundary(b: Buffer, at: u64) -> u64 {
+    if at == 0 { 0 } else { floor_boundary(b, at - 1) }
+}
+
+/// Frontera de letra visible posterior a `at`.
+pub fn next_boundary(b: Buffer, at: u64) -> u64 {
+    if at >= b.len() { b.len() } else { ceil_boundary(b, at + 1) }
+}
+
+/// La última frontera de letra visible que no pasa de `at`.
+pub fn floor_boundary(b: Buffer, at: u64) -> u64 { snap(b, at, .Before) }
+
+/// La primera frontera de letra visible desde `at`.
+pub fn ceil_boundary(b: Buffer, at: u64) -> u64 { snap(b, at, .After) }
+
+/// `ui.doc.boundary` necesita el texto seguido, y aquí hay un hueco en medio. Se le da solo el
+/// tramo entre los dos cortes seguros que rodean `at`: fuera de él, nada cambia el resultado.
+priv fn snap(b: Buffer, at: u64, edge: ui.doc.Edge) -> u64 {
+    if at >= b.len() { return b.len() }
+    if is_safe_cut(b, at) { return at }
+    let from = at - 1
+    while !is_safe_cut(b, from) { from -= 1 }
+    let to = at + 1
+    while !is_safe_cut(b, to) { to += 1 }
+    from + ui.doc.boundary(b.text(from, to), at - from, edge)
+}
+
+/// Si entre los bytes `i - 1` e `i` hay frontera seguro, sin mirar más lejos: junto a un carácter
+/// de control o entre dos ASCII. La única excepción es `\r\n`.
+priv fn is_safe_cut(b: Buffer, i: u64) -> bool {
+    if i == 0 || i == b.len() { return true }
+    let p = b.byte(i - 1)
+    let c = b.byte(i)
+    if p == '\r' && c == '\n' { return false }
+    p < 0x20 || c < 0x20 || p < 0x80 && c < 0x80
+}
+
+/// Copia de `[from, to)`, que tiene que empezar y acabar en frontera de carácter.
+priv fn Buffer.text(b: Buffer, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    b.copy_into(from, to, mut out)
+    // `Buffer` garantiza UTF-8 válido, así que la conversión no cambia nada.
+    out.into_str_lossy()
+}
+
+const CLASS_BREAK: u8 = 0
+const CLASS_SPACE: u8 = 1
+const CLASS_WORD: u8 = 2
+const CLASS_OTHER: u8 = 3
+
+/// Qué es la letra visible que empieza en `at`, según su primer carácter.
+priv fn class_at(b: Buffer, at: u64) -> u8 {
+    if at >= b.len() { return CLASS_BREAK }
+    let c = b.char_at(at)
+    if c == '\n' || c == '\r' { return CLASS_BREAK }
+    if std.text.is_whitespace(c) { return CLASS_SPACE }
+    if c == '_' || std.text.is_alphanumeric(c) { CLASS_WORD } else { CLASS_OTHER }
+}
+
+/// El hueco nunca parte un carácter, así que está entero a un lado.
+priv fn Buffer.char_at(b: Buffer, at: u64) -> std.text.Char {
+    let gap = b.before().len()
+    let found = if at < gap { try std.bytes.decode_utf8_at(b.before(), at) } else { try std.bytes.decode_utf8_at(b.after(), at - gap) }
+    if found is .Ok(d) { d.c } else { 0xfffd }
+}
