@@ -1,0 +1,371 @@
+namespace bemd_core
+
+@derive(Copy, Eq, Show)
+pub enum CalloutTone { Note, Tip, Important, Warning, Caution }
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    /// Líneas vacías al principio del archivo; en el resto pertenecen al bloque anterior.
+    Blank
+    /// `--- ... ---` al principio del archivo.
+    Frontmatter
+    Heading { level: u8 }
+    Paragraph
+    Quote
+    Callout { tone: CalloutTone }
+    List
+    Code
+    Table
+    Rule
+    Html
+    /// `[nombre]: url`: `md` no la emite como bloque.
+    Reference
+}
+
+/// Un bloque de primer nivel. Guarda longitudes, no posiciones: editar uno no corrige los demás.
+@derive(Copy, Eq)
+pub struct Block {
+    pub kind: BlockKind
+    /// Bytes hasta el bloque siguiente, con sus líneas vacías finales.
+    pub len: u64
+    /// Bytes de contenido, sin el salto de línea final.
+    pub body: u64
+    /// Bytes de marcador que cuelgan en el margen (`## `).
+    pub prefix: u64
+}
+
+/// Los bloques `[first, first + removed)` pasan a ser `[first, first + added)`.
+@derive(Copy, Eq)
+pub struct Change {
+    pub first: u64
+    pub removed: u64
+    pub added: u64
+}
+
+@derive(Copy)
+pub struct BlockPos {
+    pub index: u64
+    pub start: u64
+}
+
+/// Invariante: hay al menos un bloque y las longitudes suman el archivo entero.
+pub struct Blocks {
+    priv items: Vec<Block>
+    priv stream: md.EventStream
+    priv window: Vec<Block>
+    priv text: std.bytes.Bytes
+}
+
+pub fn Blocks.new() -> Blocks {
+    Blocks { items: [], stream: md.EventStream.new(.Gfm), window: [], text: std.bytes.Bytes.new() }
+}
+
+pub fn Blocks.len(b: Blocks) -> u64 { b.items.len() }
+
+pub fn Blocks.get(b: Blocks, i: u64) -> Block { b.items[i] }
+
+/// Fase 0: recorrido lineal. La fase 1 añade sumas por grupos de 256.
+pub fn Blocks.start_of(b: Blocks, index: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..index { at += b.items[i].len }
+    at
+}
+
+/// Bloque que contiene `offset`. El final del archivo pertenece al último.
+pub fn Blocks.find(b: Blocks, offset: u64) -> BlockPos {
+    let start: u64 = 0
+    let last = b.items.len() - 1
+    for i in 0..last {
+        let next = start + b.items[i].len
+        if offset < next { return BlockPos { index: i, start } }
+        start = next
+    }
+    BlockPos { index: last, start }
+}
+
+/// Analiza el archivo entero.
+pub fn Blocks.parse(mut b: Blocks, buffer: Buffer) {
+    b.scan(buffer, 0, buffer.len())
+    std.mem.swap(mut b.items, mut b.window)
+}
+
+/// Pone los bloques al día tras sustituir `removed` bytes en `at` por `inserted`.
+/// `buffer` ya contiene el cambio.
+///
+/// Analiza del bloque anterior al posterior. Si el posterior reaparece intacto en su sitio,
+/// lo que sigue no ha cambiado; si no, analiza el archivo entero.
+pub fn Blocks.edited(mut b: Blocks, buffer: Buffer, at: u64, removed: u64, inserted: u64) -> Change {
+    let first = b.find(at)
+    if b.frontmatter_in_doubt(buffer, first.index) { return b.parse_again(buffer) }
+    let last = b.find(at + removed)
+    let from: u64 = first.index
+    let from_start: u64 = first.start
+    while from > 0 && (from == first.index || b.glued(buffer, from, from_start, at)) {
+        from -= 1
+        from_start -= b.items[from].len
+    }
+    let has_next = last.index + 1 < b.items.len()
+    let to: u64 = if has_next { last.index + 2 } else { last.index + 1 }
+    let next_start = last.start + b.items[last.index].len + inserted - removed
+    let end: u64 = if has_next { next_start + b.items[last.index + 1].len } else { buffer.len() }
+
+    b.scan(buffer, from_start, end)
+    if has_next {
+        let old = b.items[last.index + 1]
+        let new = b.window[b.window.len() - 1]
+        if new != old || end - new.len != next_start { return b.parse_again(buffer) }
+    }
+    b.replace_window(from, to, first.index > 0, has_next)
+}
+
+/// El bloque `i` va justo detrás de un párrafo, sin línea vacía: se lee distinto sin él delante
+/// (cinco espacios son continuación o código según lo que haya antes).
+priv fn Blocks.glued(b: Blocks, buffer: Buffer, i: u64, start: u64, limit: u64) -> bool {
+    let prev = b.items[i - 1]
+    if !(prev.kind is .Paragraph | .Reference) { return false }
+    let breaks: u64 = 0
+    for k in start - (prev.len - prev.body)..std.num.min(start, limit) {
+        if buffer.byte(k) == '\n' { breaks += 1 }
+    }
+    breaks < 2
+}
+
+priv fn Blocks.parse_again(mut b: Blocks, buffer: Buffer) -> Change {
+    let before = b.items.len()
+    b.parse(buffer)
+    Change { first: 0, removed: before, added: b.items.len() }
+}
+
+/// El archivo empieza por `---` y la edición puede decidir dónde se cierra: porque aún no se
+/// cierra, o porque toca el propio frontmatter. El `---` de cierre puede estar en cualquier línea.
+priv fn Blocks.frontmatter_in_doubt(b: Blocks, buffer: Buffer, edited: u64) -> bool {
+    if b.items[0].kind == .Frontmatter && edited > 0 || buffer.len() < 3 { return false }
+    buffer.byte(0) == '-' && buffer.byte(1) == '-' && buffer.byte(2) == '-'
+}
+
+/// Sustituye `[from, to)` por la ventana. Saca del cambio los vecinos que salieron idénticos;
+/// el bloque editado nunca, porque puede medir lo mismo y decir otra cosa.
+priv fn Blocks.replace_window(mut b: Blocks, from: u64, to: u64, has_prev: bool, has_next: bool) -> Change {
+    let old = to - from
+    let new = b.window.len()
+    let head: u64 = if has_prev && b.window[0] == b.items[from] { 1 } else { 0 }
+    let tail: u64 = if has_next && new > head { 1 } else { 0 }
+    if old == new {
+        for i in 0..new { b.items[from + i] = b.window[i] }
+    } else {
+        let rest: Vec<Block> = b.items.slice(to, b.items.len())
+        b.items.truncate(from)
+        b.items.append_copy(b.window)
+        b.items.append_copy(rest)
+    }
+    Change { first: from + head, removed: old - head - tail, added: new - head - tail }
+}
+
+/// Analiza `[from, to)` y deja sus bloques en `window`.
+priv fn Blocks.scan(mut b: Blocks, buffer: Buffer, from: u64, to: u64) {
+    b.text.clear()
+    buffer.copy_into(from, to, mut b.text)
+    b.window.clear()
+    let sink = Sink { out: std.mem.take(mut b.window), at: 0, start: 0, end: 0, prefix: 0, depth: 0, kind: .Blank, open: false }
+    let text = b.text.view_of()
+    let front: u64 = if from == 0 { frontmatter_len(text) } else { 0 }
+    if front > 0 { sink.push(text, 0, front, 0, .Frontmatter) }
+    let tail = text[front..text.len()]
+    b.stream.reset()
+    b.stream.feed(tail) { batch, _ => sink.batch(text, front, batch) }
+    b.stream.finish() { batch, _ => sink.batch(text, front, batch) }
+    sink.finish(text)
+    b.window = sink.out
+}
+
+priv struct Sink {
+    out: Vec<Block>
+    /// Hasta dónde llegan los bloques ya emitidos.
+    at: u64
+    start: u64
+    end: u64
+    prefix: u64
+    depth: u64
+    kind: BlockKind
+    open: bool
+}
+
+priv fn Sink.batch(mut s: Sink, text: [u8], base: u64, batch: md.Batch) {
+    for i in 0..batch.events.len() {
+        let src = batch.sources[i]
+        let from = base + src.start
+        let to = base + src.end
+        if s.depth == 0 {
+            let closing = match batch.events[i] {
+                .EndQuote { .. } => true
+                .EndList { .. } => true
+                .EndItem => true
+                _ => false
+            }
+            if !closing {
+                s.close(text)
+                s.open = true
+                s.start = from
+                s.end = from
+                s.prefix = 0
+                s.kind = kind_of(batch.events[i], text[from..to])
+                if batch.events[i] is .Heading { .. } { s.prefix = atx_prefix(text[from..to]) }
+            }
+        }
+        if to > s.end { s.end = to }
+        match batch.events[i] {
+            .Quote { count } => { s.depth += count }
+            .EndQuote { count } => { s.depth -= std.num.min(count, s.depth) }
+            .Item { position: .First { .. }, .. } => { s.depth += 1 }
+            .EndList { count, .. } => { s.depth -= std.num.min(count, s.depth) }
+            _ => {}
+        }
+    }
+}
+
+priv fn Sink.close(mut s: Sink, text: [u8]) {
+    if !s.open { return }
+    s.open = false
+    s.push(text, s.start, s.end, s.prefix, s.kind)
+}
+
+/// Añade `[from, to)`. Lo que quede suelto antes va al bloque anterior si está vacío,
+/// o forma un bloque `Reference` si tiene texto.
+priv fn Sink.push(mut s: Sink, text: [u8], from: u64, end: u64, prefix: u64, kind: BlockKind) {
+    s.fill_gap(text, from)
+    // `md` no siempre cuenta los espacios finales, y el que se acaba de teclear es contenido.
+    let to = end
+    while to < text.len() && text[to] != '\n' && text[to] != '\r' { to += 1 }
+    let body = trimmed_end(text, s.at, to) - s.at
+    let lead = std.num.min(from - s.at + prefix, body)
+    s.out.push(Block { kind, len: to - s.at, body, prefix: if prefix > 0 { lead } else { 0 } })
+    s.at = to
+}
+
+priv fn Sink.fill_gap(mut s: Sink, text: [u8], to: u64) {
+    // La sangría de la primera línea es del bloque, no del hueco.
+    let line = to
+    while line > s.at && (text[line - 1] == ' ' || text[line - 1] == '\t') { line -= 1 }
+    if line <= s.at { return }
+    let blank_to = s.at
+    while blank_to < line && is_blank(text[blank_to]) { blank_to += 1 }
+    if blank_to < line {
+        // Retrocede al principio de la primera línea con texto.
+        while blank_to > s.at && text[blank_to - 1] != '\n' { blank_to -= 1 }
+    }
+    if blank_to > s.at {
+        if s.out.len() == 0 {
+            s.out.push(Block { kind: .Blank, len: blank_to - s.at, body: 0, prefix: 0 })
+        } else {
+            let last = s.out.len() - 1
+            s.out[last].len += blank_to - s.at
+        }
+        s.at = blank_to
+    }
+    if line > s.at {
+        // `md` puede omitir una cita sin texto.
+        let i = s.at
+        while i < line && text[i] == ' ' { i += 1 }
+        let kind: BlockKind = if text[i] == '>' { .Quote } else { .Reference }
+        s.out.push(Block { kind, len: line - s.at, body: trimmed_end(text, s.at, line) - s.at, prefix: 0 })
+        s.at = line
+    }
+}
+
+priv fn Sink.finish(mut s: Sink, text: [u8]) {
+    s.close(text)
+    s.fill_gap(text, text.len())
+    if s.at < text.len() {
+        // Solo queda sangría suelta al final.
+        if s.out.len() > 0 {
+            let last = s.out.len() - 1
+            s.out[last].len += text.len() - s.at
+        } else {
+            s.out.push(Block { kind: .Blank, len: text.len() - s.at, body: 0, prefix: 0 })
+        }
+        s.at = text.len()
+    }
+    if s.out.len() == 0 { s.out.push(Block { kind: .Paragraph, len: 0, body: 0, prefix: 0 }) }
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn trimmed_end(text: [u8], from: u64, to: u64) -> u64 {
+    let e = to
+    while e > from && (text[e - 1] == '\n' || text[e - 1] == '\r') { e -= 1 }
+    e
+}
+
+/// Bytes de `## ` al principio de un título, o 0 si va subrayado con `===`.
+priv fn atx_prefix(line: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line[i] == ' ' { i += 1 }
+    if i == line.len() || line[i] != '#' { return 0 }
+    while i < line.len() && line[i] == '#' { i += 1 }
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn kind_of(event: md.Block, source: [u8]) -> BlockKind {
+    match event {
+        .Heading { level, .. } => .Heading(level.to_u8())
+        .Quote { .. } => match callout_tone(source) {
+            .Some(tone) => .Callout(tone)
+            .None => .Quote
+        }
+        .Item { .. } => .List
+        .Rule => .Rule
+        .Code { .. } => .Code
+        .Raw { .. } => .Html
+        .Table { .. } => .Table
+        _ => .Paragraph
+    }
+}
+
+const TONES: [(str, CalloutTone); 5] = [
+    ("[!NOTE]", .Note),
+    ("[!TIP]", .Tip),
+    ("[!IMPORTANT]", .Important),
+    ("[!WARNING]", .Warning),
+    ("[!CAUTION]", .Caution),
+]
+
+/// Los callouts de GitHub: `> [!NOTE]` solo en la primera línea de una cita.
+priv fn callout_tone(source: [u8]) -> Option<CalloutTone> {
+    let i: u64 = 0
+    while i < source.len() && (source[i] == ' ' || source[i] == '>') { i += 1 }
+    for t in TONES {
+        let name: [u8] = t.0
+        if i + name.len() > source.len() { continue }
+        let hit = true
+        for k in 0..name.len() {
+            let c = source[i + k]
+            let upper: u8 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+            if upper != name[k] { hit = false }
+        }
+        let rest = i + name.len()
+        while rest < source.len() && (source[rest] == ' ' || source[rest] == '\t') { rest += 1 }
+        if hit && (rest == source.len() || source[rest] == '\n' || source[rest] == '\r') { return .Some(t.1) }
+    }
+    .None
+}
+
+/// Longitud del frontmatter YAML con su línea de cierre, o 0 si no hay o no se cierra.
+pub fn frontmatter_len(text: [u8]) -> u64 {
+    let at: u64 = 0
+    let first = true
+    while at < text.len() {
+        let start = at
+        let line = std.bytes.next_line(text, mut at)
+        let end = line
+        while end > start && (text[end - 1] == ' ' || text[end - 1] == '\t') { end -= 1 }
+        let fence = end - start == 3 && text[start] == '-' && text[start + 1] == '-' && text[start + 2] == '-'
+        if first {
+            if !fence { return 0 }
+            first = false
+        } else if fence {
+            return end
+        }
+    }
+    0
+}

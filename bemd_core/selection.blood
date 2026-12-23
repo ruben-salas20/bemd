@@ -1,0 +1,37 @@
+namespace bemd_core
+
+/// `head` es el cursor; `anchor`, el otro extremo. Iguales si no hay nada seleccionado.
+@derive(Copy, Eq)
+pub struct Selection {
+    pub anchor: u64
+    pub head: u64
+}
+
+pub fn Selection.at(offset: u64) -> Selection { Selection { anchor: offset, head: offset } }
+
+pub fn Selection.is_empty(s: Selection) -> bool { s.anchor == s.head }
+
+pub fn Selection.start(s: Selection) -> u64 { std.num.min(s.anchor, s.head) }
+
+pub fn Selection.end(s: Selection) -> u64 { std.num.max(s.anchor, s.head) }
+
+/// Frontera anterior a `at`. Un `\r\n` cuenta como un solo carácter.
+/// Fase 0: por carácter Unicode. La fase 1 lo cambia a letra visible completa.
+pub fn prev_boundary(b: Buffer, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && is_continuation(b.byte(i)) { i -= 1 }
+    if i > 0 && b.byte(i) == '\n' && b.byte(i - 1) == '\r' { i -= 1 }
+    i
+}
+
+pub fn next_boundary(b: Buffer, at: u64) -> u64 {
+    let n = b.len()
+    if at >= n { return n }
+    if b.byte(at) == '\r' && at + 1 < n && b.byte(at + 1) == '\n' { return at + 2 }
+    let i = at + 1
+    while i < n && is_continuation(b.byte(i)) { i += 1 }
+    i
+}
+
+priv fn is_continuation(b: u8) -> bool { (b & 0xc0) == 0x80 }

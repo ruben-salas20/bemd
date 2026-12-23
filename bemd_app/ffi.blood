@@ -1,0 +1,132 @@
+/// Espejo de c/bemd_platform.h y los servicios de `bemd_render` cumplidos con Pango, Cairo y SDL3.
+namespace bemd_app
+
+pub const HIDDEN: u32 = 1
+pub const OFFSCREEN: u32 = 2
+
+@repr(C) @derive(Copy)
+pub struct Window {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub scale: f32 = 1.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub kind: u32 = 0
+    pub key: u32 = 0
+    pub mods: u32 = 0
+    pub clicks: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub text_len: u32 = 0
+    pub cursor: i32 = -1
+}
+
+pub const EV_QUIT: u32 = 1
+pub const EV_WINDOW: u32 = 2
+pub const EV_KEY: u32 = 3
+pub const EV_TEXT: u32 = 4
+pub const EV_PREEDIT: u32 = 5
+pub const EV_MOUSE_DOWN: u32 = 6
+pub const EV_MOUSE_UP: u32 = 7
+pub const EV_MOUSE_MOVE: u32 = 8
+pub const EV_WHEEL: u32 = 9
+pub const EV_DROP_FILE: u32 = 10
+pub const EV_GPU_RESET: u32 = 11
+
+pub const KEY_BACKSPACE: u32 = 0x100
+pub const KEY_DELETE: u32 = 0x101
+pub const KEY_ENTER: u32 = 0x102
+pub const KEY_TAB: u32 = 0x103
+pub const KEY_ESCAPE: u32 = 0x104
+pub const KEY_LEFT: u32 = 0x105
+pub const KEY_RIGHT: u32 = 0x106
+pub const KEY_UP: u32 = 0x107
+pub const KEY_DOWN: u32 = 0x108
+pub const KEY_HOME: u32 = 0x109
+pub const KEY_END: u32 = 0x10a
+pub const KEY_PAGE_UP: u32 = 0x10b
+pub const KEY_PAGE_DOWN: u32 = 0x10c
+pub const KEY_F11: u32 = 0x10d
+
+pub const MOD_SHIFT: u32 = 1
+pub const MOD_CTRL: u32 = 2
+pub const MOD_ALT: u32 = 4
+
+pub extern service Platform {
+    fn open(title: [u8], w: i32, h: i32, scale: f32, flags: u32) -> i32 = "bp_open"
+    fn close() = "bp_close"
+    fn error(mut out: [u8]) -> u32 = "bp_error"
+    fn driver(mut out: [u8]) -> u32 = "bp_driver"
+    fn window(mut out: Window) = "bp_window"
+    fn set_title(title: [u8]) = "bp_set_title"
+    fn next_event(mut out: Event, timeout_ms: i32) -> i32 = "bp_next_event"
+    fn event_text(mut out: [u8]) -> u32 = "bp_event_text"
+    fn text_area(x: f32, y: f32, h: f32) = "bp_text_area"
+    fn inject(kind: u32, key: u32, mods: u32, text: [u8]) = "bp_inject"
+    fn shape(slot: u32, text: [u8], runs: [bemd_render.Run], para: bemd_render.Para, mut out: bemd_render.Extent) = "bp_shape"
+    fn caret(slot: u32, at: u32, mut out: bemd_render.Rect) = "bp_caret"
+    fn hit(slot: u32, x: f32, y: f32) -> u32 = "bp_hit"
+    fn range_rects(slot: u32, from: u32, to: u32, mut out: [bemd_render.Rect]) -> u32 = "bp_range_rects"
+    fn lines(slot: u32, mut out: [u32]) -> u32 = "bp_lines"
+    fn paint(slot: u32, pad: f32, y0: u32, w: u32, h: u32) = "bp_paint"
+    fn page(page: u32, w: u32, h: u32) -> i32 = "bp_page"
+    fn upload(page: u32, x: u32, y: u32, w: u32, h: u32) = "bp_upload"
+    fn draw(draws: [bemd_render.Draw], clear: u32) = "bp_draw"
+    fn present() = "bp_present"
+    fn snapshot(path: [u8]) -> i32 = "bp_snapshot"
+}
+
+pub layer PangoShaper: bemd_render.Shaper needs { Platform } {
+    fn shape(slot: u32, text: [u8], runs: [bemd_render.Run], para: bemd_render.Para) -> bemd_render.Extent {
+        let out = bemd_render.Extent {}
+        Platform.shape(slot, text, runs, para, mut out)
+        out
+    }
+    fn caret(slot: u32, at: u32) -> bemd_render.Rect {
+        let out = bemd_render.Rect {}
+        Platform.caret(slot, at, mut out)
+        out
+    }
+    fn hit(slot: u32, x: f32, y: f32) -> u32 { Platform.hit(slot, x, y) }
+    fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<bemd_render.Rect>) {
+        // Un tramo de código en línea ocupa pocas líneas; pasar de 64 solo pierde su fondo.
+        let found: [bemd_render.Rect; 64] = [bemd_render.Rect {}; 64]
+        let n = Platform.range_rects(slot, from, to, mut found)
+        for i in 0..n.to_u64() { out.push(found[i]) }
+    }
+    fn lines(slot: u32, count: u32, mut out: Vec<u32>) {
+        out.clear()
+        while out.len() < count.to_u64() { out.push(0) }
+        let n = Platform.lines(slot, mut out.slice_mut(0, out.len()))
+        out.truncate(n.to_u64())
+    }
+}
+
+pub layer SdlPainter: bemd_render.Painter needs { Platform } {
+    fn paint(slot: u32, pad: f32, y0: u32, w: u32, h: u32) { Platform.paint(slot, pad, y0, w, h) }
+    fn page(page: u32, w: u32, h: u32) { let _ = Platform.page(page, w, h) }
+    fn upload(page: u32, x: u32, y: u32, w: u32, h: u32) { Platform.upload(page, x, y, w, h) }
+    fn draw(draws: [bemd_render.Draw], clear: u32) { Platform.draw(draws, clear) }
+}
+
+/// Motivo del último fallo de la plataforma.
+pub fn last_error() -> str needs { Platform } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = Platform.error(mut buf.slice_mut(0, 256))
+    std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+}
+
+/// Por ejemplo `wayland/opengles2`.
+pub fn driver_name() -> str needs { Platform } {
+    let buf = std.bytes.Bytes.zeroed(96)
+    let n = Platform.driver(mut buf.slice_mut(0, 96))
+    std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+}
+
+pub fn window_size() -> Window needs { Platform } {
+    let w = Window {}
+    Platform.window(mut w)
+    w
+}

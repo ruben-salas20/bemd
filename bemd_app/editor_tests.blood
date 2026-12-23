@@ -1,0 +1,124 @@
+namespace bemd_app
+
+priv fn text_of(e: Editor) -> str {
+    let out = std.bytes.Bytes.new()
+    e.doc.buffer.copy_into(0, e.doc.buffer.len(), mut out)
+    out.to_str() ?? "<utf-8 inválido>"
+}
+
+priv fn send(mut e: Editor, kind: u32, key: u32, mods: u32, text: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    Platform.inject(kind, key, mods, text)
+    let ev = Event {}
+    while Platform.next_event(mut ev, 0) == 1 { e.handle(ev) }
+    e.render()
+}
+
+priv fn snapshot(path: str) -> Vec<u8> needs { Platform, std.sys.Fs } fails { std.sys.IoError } {
+    assert Platform.snapshot(path) == 0
+    std.sys.Fs.read(path)?
+}
+
+// El puente C guarda una sola ventana por proceso: todo lo que la usa va en un único test.
+test "teclado, cursor y pintado con SDL, Pango y OpenGL reales" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("test", 800, 600, 1.25, HIDDEN | OFFSCREEN) == 0
+        assert driver_name() == "offscreen/opengles2"
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Acentos: la tecla muerta se ve, pero solo entra el carácter compuesto.
+        let e = Editor.new("# T\n\n", .None, window_size())
+        e.selection = bemd_core.Selection.at(5)
+        for c in ["á", "é", "í", "ó", "ú"] {
+            send(mut e, EV_PREEDIT, 0, 0, "´")
+            assert !text_of(e).contains("´")
+            send(mut e, EV_TEXT, 0, 0, c)
+        }
+        for c in ["ñ", "ü", "¿", "€"] { send(mut e, EV_TEXT, 0, 0, c) }
+        assert text_of(e) == "# T\n\náéíóúñü¿€"
+
+        // Borrar y moverse por letras enteras.
+        send(mut e, EV_KEY, KEY_BACKSPACE, 0, "")
+        send(mut e, EV_KEY, KEY_LEFT, 0, "")
+        send(mut e, EV_KEY, KEY_LEFT, 0, "")
+        send(mut e, EV_KEY, KEY_BACKSPACE, 0, "")
+        assert text_of(e) == "# T\n\náéíóúü¿"
+        send(mut e, EV_KEY, KEY_UP, 0, "")
+        assert e.selection.head <= 3
+        send(mut e, EV_KEY, KEY_DOWN, 0, "")
+        send(mut e, EV_KEY, KEY_END, 0, "")
+        assert e.selection.head == e.doc.buffer.len()
+        send(mut e, EV_KEY, 'z', MOD_CTRL, "")
+        assert text_of(e) == "# T\n\náéíóúñü¿"
+
+        // Cerrar con cambios avisa antes de descartar.
+        send(mut e, EV_KEY, 'q', MOD_CTRL, "")
+        assert !e.quit
+        send(mut e, EV_KEY, 'q', MOD_CTRL, "")
+        assert e.quit
+
+        // Repintar solo las líneas cambiadas da los mismos píxeles que pintar de cero.
+        let p = Editor.new(std.bytes.of_str(SAMPLE), .None, window_size())
+        p.selection = bemd_core.Selection.at(40)
+        p.render()
+        let words = ["g", "á", " ", "**", "j", "`", "[", "\n", "Ñ", "q", "a b", "](u)"]
+        for i in 0..90u64 {
+            if i % 5 == 4 { send(mut p, EV_KEY, KEY_BACKSPACE, 0, "") } else { send(mut p, EV_TEXT, 0, 0, words[i * 7 % 12]) }
+            if i % 9 == 0 { for _ in 0..4 { send(mut p, EV_KEY, KEY_RIGHT, 0, "") } }
+            let partial = snapshot(dir.join("a.png")?)?
+            p.view.forget_gpu()
+            p.render()
+            let full = snapshot(dir.join("b.png")?)?
+            assert std.slice.eq(partial.view_of(), full.view_of())
+        }
+
+        Platform.close()
+    }
+}
+
+test "guardar sin editar deja los bytes idénticos, y respeta enlaces y permisos" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let raw = std.bytes.of_str("\u{feff}---\r\nname: x\r\n---\r\n\r\n#  Título  \r\n\r\n* a\n+ b\t\n\n\n~~~\nsin cierre")
+        let file = dir.join("SKILL.md")?
+        let link = dir.join("enlace.md")?
+        std.os.replace_file_bytes_with_mode(file, raw, .RenameOnly, 416)?
+        std.os.symlink(file, link)?
+
+        let e = Editor.new(read_document(link)?, .Some(link.clone()), Window { width: 1000, height: 800, scale: 1.0 })
+        write_document(link, e.doc.buffer)?
+        assert std.slice.eq(std.sys.Fs.read(file)?.view_of(), raw.view_of())
+        assert std.sys.Fs.lstat(link)?.kind == .Symlink
+        assert (std.sys.Fs.lstat(file)?.mode & 511) == 416
+    }
+}
+
+test "un archivo que no es UTF-8 no se abre, y uno nuevo empieza vacío" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad: Vec<u8> = [104, 111, 108, 97, 255]
+        let malo = dir.join("malo.md")?
+        std.sys.Fs.write(malo, bad)?
+        let refused = try {
+            read_document(malo)?
+            false
+        } catch {
+            OpenError.NotText { .. } => true
+            OpenError.Io { .. } => false
+        }
+        assert refused
+        assert read_document(dir.join("nuevo.md")?)?.len() == 0
+    }
+}
+
+test "los argumentos se leen sin sorpresas" {
+    assert parse_args([]) is .Edit(p) && p.is_none()
+    assert parse_args(["a.md"]) is .Edit(p) && p.is_some()
+    assert parse_args(["--bench-phase0"]) is .Bench(p) && p.is_none()
+    assert parse_args(["--render-smoke", "x.png", "a.md"]) is .Smoke { path, .. } && path.is_some()
+    assert parse_args(["--render-smoke"]) is .Wrong(_)
+    assert parse_args(["--nada"]) is .Wrong(_)
+    assert parse_args(["a.md", "b.md"]) is .Wrong(_)
+}

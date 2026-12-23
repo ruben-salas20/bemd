@@ -1,0 +1,3 @@
+Workspace {
+    members: ["bemd_core", "bemd_render", "bench", "bemd_app"]
+}

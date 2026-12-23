@@ -1,0 +1,23 @@
+namespace bemd_app
+
+/// Documento que se abre sin argumentos, y el que usan la captura de humo y el medidor.
+pub const SAMPLE: str = r#"# Hemostasia
+
+La sangre no espera. Un editor que tarda en responder obliga a la mano a esperar al ojo, y en esa espera se pierde la frase. Aquí cada tecla cuesta `0.25 ms` o menos; el resto lo pone [la pantalla](https://github.com).
+
+## El corte limpio
+
+Escribe aquí con tu teclado: **á é í ó ú**, ñandú, *pingüino*.
+
+> [!NOTE]
+> El archivo es sagrado: `bemd` no cambia un byte que no hayas editado.
+
+- [x] Medir de tecla a fotograma
+- [ ] Pintar solo el bloque tocado
+
+```blood
+pub fn repintar(mut v: Vista, id: u32) {
+    v.franjas.subir(v.hojas[id], "sucio")
+}
+```
+"#

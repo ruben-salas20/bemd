@@ -1,0 +1,561 @@
+#include "bemd_platform.h"
+
+#include <SDL3/SDL.h>
+#include <math.h>
+#include <pango/pangocairo.h>
+#include <string.h>
+
+_Static_assert(sizeof(BpWindow) == 12 && sizeof(BpEvent) == 32, "espejo de ffi.blood");
+_Static_assert(sizeof(BpPara) == 28 && sizeof(BpRun) == 28, "espejo de style.blood");
+_Static_assert(sizeof(BpExtent) == 12 && sizeof(BpRect) == 16, "espejo de layout.blood");
+_Static_assert(sizeof(BpDraw) == 32, "espejo de scene.blood");
+
+enum { DESC_CACHE = 48 };
+
+typedef struct {
+    uint32_t font, style;
+    float size;
+    PangoFontDescription *desc;
+    int ascent, descent; /* unidades de Pango; 0 hasta que se midan */
+} Desc;
+
+typedef struct {
+    PangoLayout *layout;
+    const PangoFontDescription *desc;
+    int line;     /* alto de línea en píxeles */
+    int baseline; /* de lo alto de la línea a la base de las letras */
+    int ascent, descent;
+    uint32_t color;
+} Slot;
+
+static struct {
+    uint32_t flags;
+    float forced_scale;
+    int logical_w, logical_h;
+    SDL_Window *window;
+    SDL_Renderer *renderer;
+    SDL_Texture *target;
+    SDL_Texture *pages[BP_PAGES];
+    PangoContext *pango;
+    Slot slots[BP_SLOTS];
+    Desc descs[DESC_CACHE];
+    int ndescs;
+    cairo_surface_t *scratch; /* vista de pixels, ajustada al ancho pedido */
+    cairo_t *cr;
+    uint8_t *pixels;
+    size_t pixels_cap;
+    uint32_t scratch_w, scratch_h;
+    GString *event_text;
+    char error[256];
+} g;
+
+static const char *const FAMILIES[] = {
+    "Noto Serif Display", "Noto Serif", "Adwaita Sans", "JetBrainsMono Nerd Font"};
+
+static int32_t fail(const char *what, const char *why) {
+    SDL_snprintf(g.error, sizeof g.error, "%s: %s", what, why && *why ? why : "sin detalle");
+    return -1;
+}
+
+static uint32_t copy_out(const char *src, size_t n, uint8_t *out, size_t cap) {
+    if (n > cap) n = cap;
+    if (n) memcpy(out, src, n);
+    return (uint32_t)n;
+}
+
+/* ---- ventana ---- */
+
+static float window_scale(void) {
+    if (g.forced_scale > 0) return g.forced_scale;
+    float s = g.window ? SDL_GetWindowDisplayScale(g.window) : 1.0f;
+    return s > 0 ? s : 1.0f;
+}
+
+static int32_t open_window(const char *title, int w, int h) {
+    SDL_SetAppMetadata("bemd", "0.1.0", "bemd");
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+    if (g.flags & BP_OFFSCREEN) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!SDL_Init(SDL_INIT_VIDEO)) return fail("SDL_Init", SDL_GetError());
+
+    SDL_WindowFlags wf = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (g.flags & BP_HIDDEN) wf |= SDL_WINDOW_HIDDEN;
+    g.window = SDL_CreateWindow(title, w, h, wf);
+    if (!g.window) return fail("SDL_CreateWindow", SDL_GetError());
+    g.renderer = SDL_CreateRenderer(g.window, "opengles2");
+    if (!g.renderer) return fail("SDL_CreateRenderer", SDL_GetError());
+
+    if (g.flags & BP_HIDDEN) {
+        SDL_SetRenderVSync(g.renderer, 0);
+        g.target = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET,
+                                     (int)lroundf((float)w * window_scale()), (int)lroundf((float)h * window_scale()));
+        if (!g.target) return fail("SDL_CreateTexture", SDL_GetError());
+    } else {
+        SDL_SetRenderVSync(g.renderer, 1);
+    }
+    if (!SDL_StartTextInput(g.window)) return fail("SDL_StartTextInput", SDL_GetError());
+    return 0;
+}
+
+int32_t bp_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, float scale, uint32_t flags) {
+    bp_close();
+    g.flags = flags;
+    g.forced_scale = scale;
+    g.logical_w = w;
+    g.logical_h = h;
+    g.event_text = g_string_new(NULL);
+
+    char *t = g_strndup((const char *)title, title_len);
+    int32_t rc = open_window(t, w, h);
+    g_free(t);
+    if (rc) return rc;
+
+    g.pango = pango_font_map_create_context(pango_cairo_font_map_get_default());
+    cairo_font_options_t *o = cairo_font_options_create();
+    cairo_font_options_set_antialias(o, CAIRO_ANTIALIAS_GRAY);
+    cairo_font_options_set_hint_style(o, CAIRO_HINT_STYLE_NONE);
+    cairo_font_options_set_hint_metrics(o, CAIRO_HINT_METRICS_OFF);
+    pango_cairo_context_set_font_options(g.pango, o);
+    cairo_font_options_destroy(o);
+    pango_context_set_round_glyph_positions(g.pango, FALSE);
+    for (int i = 0; i < BP_SLOTS; i++) {
+        g.slots[i].layout = pango_layout_new(g.pango);
+        pango_layout_set_wrap(g.slots[i].layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_auto_dir(g.slots[i].layout, FALSE);
+    }
+    return 0;
+}
+
+void bp_close(void) {
+    for (int i = 0; i < BP_SLOTS; i++)
+        if (g.slots[i].layout) g_object_unref(g.slots[i].layout);
+    for (int i = 0; i < g.ndescs; i++) pango_font_description_free(g.descs[i].desc);
+    if (g.pango) g_object_unref(g.pango);
+    if (g.cr) cairo_destroy(g.cr);
+    if (g.scratch) cairo_surface_destroy(g.scratch);
+    SDL_aligned_free(g.pixels);
+    if (g.renderer) SDL_DestroyRenderer(g.renderer); /* libera también las texturas */
+    if (g.window) SDL_DestroyWindow(g.window);
+    if (g.event_text) g_string_free(g.event_text, TRUE);
+    if (g.window) SDL_Quit();
+    char error[sizeof g.error];
+    memcpy(error, g.error, sizeof error);
+    memset(&g, 0, sizeof g);
+    memcpy(g.error, error, sizeof error);
+}
+
+uint32_t bp_error(uint8_t *out, size_t cap) { return copy_out(g.error, strlen(g.error), out, cap); }
+
+uint32_t bp_driver(uint8_t *out, size_t cap) {
+    char buf[96];
+    const char *video = SDL_GetCurrentVideoDriver();
+    const char *render = g.renderer ? SDL_GetRendererName(g.renderer) : NULL;
+    int n = SDL_snprintf(buf, sizeof buf, "%s/%s", video ? video : "-", render ? render : "-");
+    return copy_out(buf, (size_t)n, out, cap);
+}
+
+void bp_window(BpWindow *out) {
+    int w = (int)lroundf((float)g.logical_w * window_scale()), h = (int)lroundf((float)g.logical_h * window_scale());
+    if (g.window && !(g.flags & BP_HIDDEN)) SDL_GetWindowSizeInPixels(g.window, &w, &h);
+    *out = (BpWindow){(uint32_t)w, (uint32_t)h, window_scale()};
+}
+
+void bp_set_title(const uint8_t *title, size_t len) {
+    if (!g.window) return;
+    char *t = g_strndup((const char *)title, len);
+    SDL_SetWindowTitle(g.window, t);
+    g_free(t);
+}
+
+/* ---- eventos ---- */
+
+static const struct {
+    SDL_Keycode sdl;
+    uint32_t key;
+} KEYS[] = {
+    {SDLK_BACKSPACE, BP_KEY_BACKSPACE}, {SDLK_DELETE, BP_KEY_DELETE},   {SDLK_RETURN, BP_KEY_ENTER},
+    {SDLK_KP_ENTER, BP_KEY_ENTER},      {SDLK_TAB, BP_KEY_TAB},         {SDLK_ESCAPE, BP_KEY_ESCAPE},
+    {SDLK_LEFT, BP_KEY_LEFT},           {SDLK_RIGHT, BP_KEY_RIGHT},     {SDLK_UP, BP_KEY_UP},
+    {SDLK_DOWN, BP_KEY_DOWN},           {SDLK_HOME, BP_KEY_HOME},       {SDLK_END, BP_KEY_END},
+    {SDLK_PAGEUP, BP_KEY_PAGE_UP},      {SDLK_PAGEDOWN, BP_KEY_PAGE_DOWN}, {SDLK_F11, BP_KEY_F11},
+};
+
+static uint32_t key_from_sdl(SDL_Keycode k) {
+    for (size_t i = 0; i < SDL_arraysize(KEYS); i++)
+        if (KEYS[i].sdl == k) return KEYS[i].key;
+    return k >= 0x20 && k < 0x7f ? k : 0;
+}
+
+static SDL_Keycode key_to_sdl(uint32_t key) {
+    for (size_t i = 0; i < SDL_arraysize(KEYS); i++)
+        if (KEYS[i].key == key) return KEYS[i].sdl;
+    return key;
+}
+
+static uint32_t mods_from_sdl(SDL_Keymod m) {
+    /* AltGr escribe símbolos en latam: no cuenta como Alt. */
+    return (m & SDL_KMOD_SHIFT ? BP_SHIFT : 0) | (m & SDL_KMOD_CTRL ? BP_CTRL : 0) |
+           (m & SDL_KMOD_LALT ? BP_ALT : 0);
+}
+
+static void set_text(BpEvent *out, const char *s) {
+    g_string_assign(g.event_text, s ? s : "");
+    out->text_len = (uint32_t)g.event_text->len;
+}
+
+static bool translate(const SDL_Event *e, BpEvent *out) {
+    float d = g.window ? SDL_GetWindowPixelDensity(g.window) : 1.0f;
+    if (d <= 0) d = 1.0f;
+    *out = (BpEvent){.cursor = -1};
+    switch (e->type) {
+    case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: out->kind = BP_EV_QUIT; return true;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_EXPOSED: out->kind = BP_EV_WINDOW; return true;
+    case SDL_EVENT_KEY_DOWN:
+        out->key = key_from_sdl(e->key.key);
+        out->mods = mods_from_sdl(e->key.mod);
+        /* Lo que escribe llega por TEXT_INPUT; aquí solo teclas de control y atajos. */
+        if (!out->key || (out->key < 0x100 && !(out->mods & (BP_CTRL | BP_ALT)))) return false;
+        out->kind = BP_EV_KEY;
+        return true;
+    case SDL_EVENT_TEXT_INPUT: out->kind = BP_EV_TEXT; set_text(out, e->text.text); return true;
+    case SDL_EVENT_TEXT_EDITING:
+        out->kind = BP_EV_PREEDIT;
+        out->cursor = e->edit.start;
+        set_text(out, e->edit.text);
+        return true;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (e->button.button != SDL_BUTTON_LEFT) return false;
+        out->kind = e->button.down ? BP_EV_MOUSE_DOWN : BP_EV_MOUSE_UP;
+        out->clicks = e->button.clicks;
+        out->mods = mods_from_sdl(SDL_GetModState());
+        out->x = e->button.x * d;
+        out->y = e->button.y * d;
+        return true;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (!(e->motion.state & SDL_BUTTON_LMASK)) return false;
+        out->kind = BP_EV_MOUSE_MOVE;
+        out->x = e->motion.x * d;
+        out->y = e->motion.y * d;
+        return true;
+    case SDL_EVENT_MOUSE_WHEEL:
+        out->kind = BP_EV_WHEEL;
+        out->mods = mods_from_sdl(SDL_GetModState());
+        out->x = e->wheel.x;
+        out->y = e->wheel.y;
+        return true;
+    case SDL_EVENT_DROP_FILE: out->kind = BP_EV_DROP_FILE; set_text(out, e->drop.data); return true;
+    case SDL_EVENT_RENDER_TARGETS_RESET:
+    case SDL_EVENT_RENDER_DEVICE_RESET: out->kind = BP_EV_GPU_RESET; return true;
+    default: return false;
+    }
+}
+
+int32_t bp_next_event(BpEvent *out, int32_t timeout_ms) {
+    SDL_Event e;
+    Uint64 deadline = timeout_ms > 0 ? SDL_GetTicks() + (Uint64)timeout_ms : 0;
+    for (;;) {
+        bool got;
+        if (timeout_ms < 0) {
+            got = SDL_WaitEvent(&e);
+        } else if (timeout_ms == 0) {
+            got = SDL_PollEvent(&e);
+        } else {
+            Uint64 now = SDL_GetTicks();
+            got = now < deadline ? SDL_WaitEventTimeout(&e, (Sint32)(deadline - now)) : SDL_PollEvent(&e);
+        }
+        if (!got) {
+            *out = (BpEvent){.cursor = -1};
+            return 0;
+        }
+        if (translate(&e, out)) return 1;
+    }
+}
+
+uint32_t bp_event_text(uint8_t *out, size_t cap) {
+    return copy_out(g.event_text->str, g.event_text->len, out, cap);
+}
+
+void bp_text_area(float x, float y, float h) {
+    if (!g.window) return;
+    float d = SDL_GetWindowPixelDensity(g.window);
+    if (d <= 0) d = 1.0f;
+    SDL_Rect r = {(int)(x / d), (int)(y / d), 1, (int)(h / d)};
+    SDL_SetTextInputArea(g.window, &r, 0);
+}
+
+void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, size_t len) {
+    /* SDL no copia el texto: debe vivir hasta que se lea el evento. */
+    static char ring[16][64];
+    static unsigned at;
+    char *t = ring[at++ % SDL_arraysize(ring)];
+    if (len >= sizeof ring[0]) len = sizeof ring[0] - 1;
+    if (len) memcpy(t, text, len);
+    t[len] = 0;
+
+    SDL_Event e = {0};
+    SDL_WindowID id = SDL_GetWindowID(g.window);
+    if (kind == BP_EV_TEXT) {
+        e.type = SDL_EVENT_TEXT_INPUT;
+        e.text.windowID = id;
+        e.text.text = t;
+    } else if (kind == BP_EV_PREEDIT) {
+        e.type = SDL_EVENT_TEXT_EDITING;
+        e.edit.windowID = id;
+        e.edit.text = t;
+        e.edit.start = (Sint32)g_utf8_strlen(t, -1);
+    } else if (kind == BP_EV_KEY) {
+        e.type = SDL_EVENT_KEY_DOWN;
+        e.key.windowID = id;
+        e.key.down = true;
+        e.key.key = key_to_sdl(key);
+        e.key.mod = (mods & BP_SHIFT ? SDL_KMOD_LSHIFT : 0) | (mods & BP_CTRL ? SDL_KMOD_LCTRL : 0) |
+                    (mods & BP_ALT ? SDL_KMOD_LALT : 0);
+    } else {
+        return;
+    }
+    SDL_PushEvent(&e);
+}
+
+/* ---- composición ---- */
+
+static Desc *find_desc(uint32_t font, uint32_t flags, float size) {
+    uint32_t style = flags & (BP_BOLD | BP_ITALIC);
+    if (font >= SDL_arraysize(FAMILIES)) font = 1;
+    for (int i = 0; i < g.ndescs; i++) {
+        Desc *d = &g.descs[i];
+        if (d->font == font && d->style == style && d->size == size) return d;
+    }
+    if (g.ndescs == DESC_CACHE) { /* solo pasa tras muchos cambios de tamaño */
+        for (int i = 0; i < BP_SLOTS; i++) g.slots[i].desc = NULL;
+        for (int i = 0; i < g.ndescs; i++) pango_font_description_free(g.descs[i].desc);
+        g.ndescs = 0;
+    }
+    Desc *d = &g.descs[g.ndescs++];
+    *d = (Desc){.font = font, .style = style, .size = size, .desc = pango_font_description_new()};
+    pango_font_description_set_family_static(d->desc, FAMILIES[font]);
+    pango_font_description_set_absolute_size(d->desc, size * PANGO_SCALE);
+    pango_font_description_set_weight(d->desc, style & BP_BOLD ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_style(d->desc, style & BP_ITALIC ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+    PangoFontMetrics *m = pango_context_get_metrics(g.pango, d->desc, NULL);
+    d->ascent = pango_font_metrics_get_ascent(m);
+    d->descent = pango_font_metrics_get_descent(m);
+    pango_font_metrics_unref(m);
+    return d;
+}
+
+static void add(PangoAttrList *l, PangoAttribute *a, uint32_t from, uint32_t to) {
+    a->start_index = from;
+    a->end_index = to;
+    pango_attr_list_insert(l, a);
+}
+
+static guint16 channel(uint32_t rgba, int shift) { return (guint16)((rgba >> shift & 255) * 257); }
+
+void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs, size_t nruns,
+              const BpPara *para, BpExtent *out) {
+    Slot *s = &g.slots[slot % BP_SLOTS];
+    PangoLayout *l = s->layout;
+    PangoAttrList *attrs = pango_attr_list_new();
+    for (size_t i = 0; i < nruns; i++) {
+        const BpRun *r = &runs[i];
+        if (r->font != para->font || r->size != para->size || (r->flags ^ para->flags) & (BP_BOLD | BP_ITALIC))
+            add(attrs, pango_attr_font_desc_new(find_desc(r->font, r->flags, r->size)->desc), r->from, r->to);
+        if (r->color != para->color)
+            add(attrs, pango_attr_foreground_new(channel(r->color, 24), channel(r->color, 16), channel(r->color, 8)),
+                r->from, r->to);
+        if (r->flags & BP_UNDERLINE) {
+            add(attrs, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE), r->from, r->to);
+            add(attrs, pango_attr_underline_color_new(channel(r->line_color, 24), channel(r->line_color, 16),
+                                                      channel(r->line_color, 8)), r->from, r->to);
+        }
+        if (r->flags & BP_STRIKE) add(attrs, pango_attr_strikethrough_new(TRUE), r->from, r->to);
+    }
+    if (para->spacing != 0)
+        add(attrs, pango_attr_letter_spacing_new((int)(para->spacing * PANGO_SCALE)), 0, G_MAXUINT);
+
+    /* Se busca al final: find_desc puede vaciar la caché mientras recorre los tramos. */
+    Desc *base = find_desc(para->font, para->flags, para->size);
+    if (s->desc != base->desc) {
+        pango_layout_set_font_description(l, base->desc);
+        s->desc = base->desc;
+    }
+    pango_layout_set_width(l, para->width > 0 ? (int)(para->width * PANGO_SCALE) : -1);
+    pango_layout_set_text(l, (const char *)text, (int)len);
+    pango_layout_set_attributes(l, attrs);
+    pango_attr_list_unref(attrs);
+
+    int lines = pango_layout_get_line_count(l); /* aquí compone de verdad */
+    s->line = SDL_max(1, (int)lroundf(para->line));
+    s->ascent = PANGO_PIXELS(base->ascent);
+    s->descent = PANGO_PIXELS(base->descent);
+    s->baseline = (s->line - s->ascent - s->descent) / 2 + s->ascent;
+    s->color = para->color;
+    int width = 0;
+    pango_layout_get_size(l, &width, NULL);
+    *out = (BpExtent){(uint32_t)PANGO_PIXELS_CEIL(width), (uint32_t)(lines * s->line), (uint32_t)lines};
+}
+
+uint32_t bp_lines(uint32_t slot, uint32_t *out, size_t cap) {
+    size_t n = 0;
+    for (GSList *it = pango_layout_get_lines_readonly(g.slots[slot % BP_SLOTS].layout); it && n < cap; it = it->next)
+        out[n++] = (uint32_t)pango_layout_line_get_start_index(it->data);
+    return (uint32_t)n;
+}
+
+void bp_caret(uint32_t slot, uint32_t byte, BpRect *out) {
+    Slot *s = &g.slots[slot % BP_SLOTS];
+    int line = 0, x = 0;
+    pango_layout_index_to_line_x(s->layout, (int)byte, FALSE, &line, &x);
+    *out = (BpRect){(float)PANGO_PIXELS(x), (float)(line * s->line + s->baseline - s->ascent), 0,
+                    (float)(s->ascent + s->descent)};
+}
+
+uint32_t bp_hit(uint32_t slot, float x, float y) {
+    Slot *s = &g.slots[slot % BP_SLOTS];
+    int n = pango_layout_get_line_count(s->layout);
+    int i = SDL_clamp((int)floorf(y / (float)s->line), 0, n - 1);
+    PangoLayoutLine *line = pango_layout_get_line_readonly(s->layout, i);
+    int index = 0, trailing = 0;
+    pango_layout_line_x_to_index(line, (int)(SDL_max(x, 0.0f) * PANGO_SCALE), &index, &trailing);
+    const char *text = pango_layout_get_text(s->layout);
+    const char *p = text + index;
+    int end = pango_layout_line_get_start_index(line) + pango_layout_line_get_length(line);
+    while (trailing-- > 0 && p - text < end) {
+        const char *next = g_utf8_next_char(p);
+        /* En un salto automático, el final de línea ya se dibuja en la siguiente. */
+        if (next - text == end && i + 1 < n && *p == ' ') break;
+        p = next;
+    }
+    return (uint32_t)(p - text);
+}
+
+uint32_t bp_range_rects(uint32_t slot, uint32_t from, uint32_t to, BpRect *out, size_t cap) {
+    Slot *s = &g.slots[slot % BP_SLOTS];
+    size_t count = 0;
+    int i = 0;
+    for (GSList *it = pango_layout_get_lines_readonly(s->layout); it; it = it->next, i++) {
+        PangoLayoutLine *line = it->data;
+        int start = pango_layout_line_get_start_index(line), end = start + pango_layout_line_get_length(line);
+        if ((int)to <= start) break;
+        if ((int)from >= end && end > start) continue;
+        int *ranges = NULL, n = 0;
+        pango_layout_line_get_x_ranges(line, SDL_max((int)from, start), SDL_min((int)to, end), &ranges, &n);
+        for (int r = 0; r < n && count < cap; r++) {
+            float x0 = (float)PANGO_PIXELS(ranges[r * 2]), x1 = (float)PANGO_PIXELS(ranges[r * 2 + 1]);
+            out[count++] = (BpRect){x0, (float)(i * s->line), x1 - x0, (float)s->line};
+        }
+        g_free(ranges);
+    }
+    return (uint32_t)count;
+}
+
+/* ---- pintado ---- */
+
+static void source(uint32_t rgba) {
+    cairo_set_source_rgba(g.cr, (rgba >> 24 & 255) / 255.0, (rgba >> 16 & 255) / 255.0, (rgba >> 8 & 255) / 255.0,
+                          (rgba & 255) / 255.0);
+}
+
+/* Las filas van seguidas, sin relleno: si no, SDL hace otra copia al subirlas a OpenGL ES. */
+static void fit_scratch(uint32_t w, uint32_t h) {
+    if (g.scratch && w == g.scratch_w && h <= g.scratch_h) return;
+    if (g.cr) cairo_destroy(g.cr);
+    if (g.scratch) cairo_surface_destroy(g.scratch);
+    size_t need = (size_t)w * h * 4;
+    if (need > g.pixels_cap) {
+        SDL_aligned_free(g.pixels);
+        g.pixels = SDL_aligned_alloc(64, need);
+        g.pixels_cap = need;
+    }
+    g.scratch_w = w;
+    g.scratch_h = (uint32_t)(g.pixels_cap / 4 / w);
+    g.scratch = cairo_image_surface_create_for_data(g.pixels, CAIRO_FORMAT_ARGB32, (int)w, (int)g.scratch_h, (int)w * 4);
+    g.cr = cairo_create(g.scratch);
+}
+
+void bp_paint(uint32_t slot, float pad, uint32_t y0, uint32_t w, uint32_t h) {
+    if (!w || !h) return;
+    Slot *s = &g.slots[slot % BP_SLOTS];
+    fit_scratch(w, h);
+    cairo_surface_flush(g.scratch);
+    memset(g.pixels, 0, (size_t)w * h * 4);
+    cairo_surface_mark_dirty(g.scratch);
+
+    cairo_save(g.cr);
+    cairo_rectangle(g.cr, 0, 0, w, h);
+    cairo_clip(g.cr);
+    source(s->color);
+    int i = 0;
+    for (GSList *it = pango_layout_get_lines_readonly(s->layout); it; it = it->next, i++) {
+        int top = i * s->line - (int)y0;
+        if (top + 2 * s->line < 0) continue; /* un trazo puede salirse de su línea */
+        if (top - s->line > (int)h) break;
+        cairo_move_to(g.cr, pad, top + s->baseline);
+        pango_cairo_show_layout_line(g.cr, it->data);
+    }
+    cairo_restore(g.cr);
+}
+
+int32_t bp_page(uint32_t page, uint32_t w, uint32_t h) {
+    if (!g.renderer) return 0;
+    if (page >= BP_PAGES) return fail("bp_page", "página fuera de rango");
+    if (g.pages[page]) SDL_DestroyTexture(g.pages[page]);
+    g.pages[page] = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, (int)w, (int)h);
+    if (!g.pages[page]) return fail("SDL_CreateTexture", SDL_GetError());
+    SDL_SetTextureBlendMode(g.pages[page], SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+    SDL_SetTextureScaleMode(g.pages[page], SDL_SCALEMODE_NEAREST);
+    return 0;
+}
+
+void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (page >= BP_PAGES || !g.pages[page] || !g.scratch) return;
+    cairo_surface_flush(g.scratch);
+    SDL_Rect r = {(int)x, (int)y, (int)w, (int)h};
+    SDL_UpdateTexture(g.pages[page], &r, cairo_image_surface_get_data(g.scratch),
+                      cairo_image_surface_get_stride(g.scratch));
+}
+
+void bp_draw(const BpDraw *draws, size_t n, uint32_t clear) {
+    SDL_Renderer *r = g.renderer;
+    if (!r) return;
+    SDL_SetRenderTarget(r, g.target);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, clear >> 24, clear >> 16 & 255, clear >> 8 & 255, clear & 255);
+    SDL_RenderClear(r);
+    for (size_t i = 0; i < n; i++) {
+        const BpDraw *d = &draws[i];
+        SDL_FRect dst = {d->x, d->y, d->w, d->h};
+        if (d->page < 0) {
+            SDL_SetRenderDrawColor(r, d->color >> 24, d->color >> 16 & 255, d->color >> 8 & 255, d->color & 255);
+            SDL_RenderFillRect(r, &dst);
+        } else if (d->page < BP_PAGES && g.pages[d->page]) {
+            SDL_FRect src = {d->sx, d->sy, d->w, d->h};
+            SDL_RenderTexture(r, g.pages[d->page], &src, &dst);
+        }
+    }
+    SDL_FlushRenderer(r);
+}
+
+void bp_present(void) {
+    if (g.renderer && !(g.flags & BP_HIDDEN)) SDL_RenderPresent(g.renderer);
+}
+
+int32_t bp_snapshot(const uint8_t *path, size_t len) {
+    SDL_Surface *raw = SDL_RenderReadPixels(g.renderer, NULL);
+    if (!raw) return fail("SDL_RenderReadPixels", SDL_GetError());
+    SDL_Surface *px = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_ARGB8888);
+    SDL_DestroySurface(raw);
+    if (!px) return fail("SDL_ConvertSurface", SDL_GetError());
+    cairo_surface_t *s =
+        cairo_image_surface_create_for_data(px->pixels, CAIRO_FORMAT_RGB24, px->w, px->h, px->pitch);
+    char *file = g_strndup((const char *)path, len);
+    cairo_status_t st = cairo_surface_write_to_png(s, file);
+    g_free(file);
+    cairo_surface_destroy(s);
+    SDL_DestroySurface(px);
+    return st == CAIRO_STATUS_SUCCESS ? 0 : fail("PNG", cairo_status_to_string(st));
+}

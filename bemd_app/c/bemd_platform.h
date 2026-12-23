@@ -1,0 +1,137 @@
+/* Puente mínimo entre Blood y SDL3 + Pango + Cairo.
+ *
+ * Traduce y nada más: ninguna decisión de edición vive aquí.
+ * Todas las medidas son píxeles físicos. Blood multiplica por la escala antes de llamar.
+ * Las estructuras son espejo de las @repr(C) de bemd_render/style.blood, layout.blood y
+ * bemd_app/ffi.blood; los _Static_assert de bemd_platform.c vigilan su tamaño. */
+#ifndef BEMD_PLATFORM_H
+#define BEMD_PLATFORM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { BP_SLOTS = 4, BP_PAGES = 4 };
+
+/* bp_open: flags */
+enum {
+    BP_HIDDEN = 1u,    /* ventana oculta; pinta en una textura, no en pantalla */
+    BP_OFFSCREEN = 2u, /* además, sin conectarse a la sesión gráfica: para tests */
+};
+
+/* BpRun.flags y BpPara.flags */
+enum { BP_BOLD = 1u, BP_ITALIC = 2u, BP_UNDERLINE = 4u, BP_STRIKE = 8u };
+
+/* BpEvent.kind */
+enum {
+    BP_EV_NONE = 0,
+    BP_EV_QUIT,
+    BP_EV_WINDOW, /* cambió el tamaño o la escala, o hay que redibujar */
+    BP_EV_KEY,
+    BP_EV_TEXT,
+    BP_EV_PREEDIT, /* composición en curso; texto vacío = terminó */
+    BP_EV_MOUSE_DOWN,
+    BP_EV_MOUSE_UP,
+    BP_EV_MOUSE_MOVE,
+    BP_EV_WHEEL,
+    BP_EV_DROP_FILE,
+    BP_EV_GPU_RESET, /* las texturas perdieron su contenido */
+};
+
+/* BpEvent.key: ASCII en minúscula para letras; estas constantes para el resto */
+enum {
+    BP_KEY_BACKSPACE = 0x100,
+    BP_KEY_DELETE,
+    BP_KEY_ENTER,
+    BP_KEY_TAB,
+    BP_KEY_ESCAPE,
+    BP_KEY_LEFT,
+    BP_KEY_RIGHT,
+    BP_KEY_UP,
+    BP_KEY_DOWN,
+    BP_KEY_HOME,
+    BP_KEY_END,
+    BP_KEY_PAGE_UP,
+    BP_KEY_PAGE_DOWN,
+    BP_KEY_F11,
+};
+
+/* BpEvent.mods */
+enum { BP_SHIFT = 1u, BP_CTRL = 2u, BP_ALT = 4u };
+
+typedef struct {
+    uint32_t width, height;
+    float scale;
+} BpWindow;
+
+typedef struct {
+    uint32_t kind, key, mods, clicks;
+    float x, y; /* posición, o desplazamiento en BP_EV_WHEEL */
+    uint32_t text_len; /* bytes que devolverá bp_event_text */
+    int32_t cursor;    /* cursor dentro de la composición, en caracteres; -1 si no consta */
+} BpEvent;
+
+typedef struct {
+    uint32_t font; /* 0 Display, 1 Serif, 2 Sans, 3 Mono */
+    float size, line, width; /* width <= 0: sin salto de línea */
+    uint32_t color;          /* 0xRRGGBBAA */
+    uint32_t flags;
+    float spacing;
+} BpPara;
+
+typedef struct {
+    uint32_t from, to; /* bytes del texto */
+    uint32_t font;
+    float size;
+    uint32_t color, flags, line_color;
+} BpRun;
+
+typedef struct {
+    uint32_t width, height, lines;
+} BpExtent;
+
+typedef struct {
+    float x, y, w, h;
+} BpRect;
+
+typedef struct {
+    int32_t page; /* -1: rectángulo de color */
+    uint32_t color;
+    float sx, sy;
+    float x, y, w, h;
+} BpDraw;
+
+/* 0 si todo fue bien; si no, bp_error() explica el motivo. */
+int32_t bp_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, float scale, uint32_t flags);
+void bp_close(void);
+uint32_t bp_error(uint8_t *out, size_t cap);
+uint32_t bp_driver(uint8_t *out, size_t cap);
+void bp_window(BpWindow *out);
+void bp_set_title(const uint8_t *title, size_t len);
+
+/* timeout_ms: -1 espera sin consumir CPU, 0 no espera. Devuelve 1 si hay evento. */
+int32_t bp_next_event(BpEvent *out, int32_t timeout_ms);
+uint32_t bp_event_text(uint8_t *out, size_t cap);
+void bp_text_area(float x, float y, float h);
+/* Encola en SDL un evento sintético, para pruebas y medidas: recorre la traducción real.
+ * Hay que leerlo antes de encolar otros 16. */
+void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, size_t len);
+
+void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs, size_t nruns,
+              const BpPara *para, BpExtent *out);
+void bp_caret(uint32_t slot, uint32_t byte, BpRect *out);
+uint32_t bp_hit(uint32_t slot, float x, float y);
+uint32_t bp_range_rects(uint32_t slot, uint32_t from, uint32_t to, BpRect *out, size_t cap);
+
+/* Byte donde empieza cada línea. Devuelve cuántas escribió. */
+uint32_t bp_lines(uint32_t slot, uint32_t *out, size_t cap);
+
+/* Pinta la zona [y0, y0+h) del texto, desplazada pad a la derecha, en la imagen de trabajo. */
+void bp_paint(uint32_t slot, float pad, uint32_t y0, uint32_t w, uint32_t h);
+int32_t bp_page(uint32_t page, uint32_t w, uint32_t h);
+void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+/* Dibuja la lista y la entrega a la GPU, sin presentar. */
+void bp_draw(const BpDraw *draws, size_t n, uint32_t clear);
+void bp_present(void);
+int32_t bp_snapshot(const uint8_t *path, size_t len);
+
+#endif

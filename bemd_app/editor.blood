@@ -1,0 +1,184 @@
+namespace bemd_app
+
+/// Un documento abierto. Recibe eventos planos y no sabe quién los produce, así que los tests
+/// y el medidor recorren la misma ruta que el teclado.
+pub struct Editor {
+    pub doc: bemd_core.Document
+    pub view: bemd_render.View
+    pub selection: bemd_core.Selection
+    pub path: Option<str>
+    priv history: bemd_core.History
+    /// Texto que el teclado está componiendo (`´` antes de `á`). No está en el documento.
+    priv preedit: std.bytes.Bytes
+    priv incoming: std.bytes.Bytes
+    priv crlf: bool
+    priv quit_armed: bool
+    pub quit: bool
+}
+
+pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor {
+    let newline = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    let e = Editor {
+        doc: bemd_core.Document.from_bytes(bytes)
+        view: bemd_render.View.new(window.width.to_f32(), window.height.to_f32(), window.scale)
+        selection: bemd_core.Selection.at(0)
+        path
+        history: bemd_core.History.new()
+        preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
+        crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
+        quit_armed: false, quit: false
+    }
+    // El cursor empieza en el texto, no antes del `# ` oculto.
+    e.selection = bemd_core.Selection.at(e.doc.blocks.get(0).prefix)
+    e.refresh_title()
+    e
+}
+
+pub fn Editor.unsaved(e: Editor) -> bool { !e.history.is_saved() }
+
+priv fn Editor.refresh_title(mut e: Editor) {
+    let unsaved = e.unsaved()
+    if e.path is .Some(p) { e.view.set_title(p, unsaved) } else { e.view.set_title("sin título", unsaved) }
+}
+
+/// Sustituye `[at, at + removed)` por `text`, lo anota y deja el cursor detrás.
+pub fn Editor.replace(mut e: Editor, at: u64, removed: u64, text: [u8]) {
+    let old = std.bytes.Bytes.new()
+    e.doc.buffer.copy_into(at, at + removed, mut old)
+    let before = e.selection
+    e.selection = bemd_core.Selection.at(at + text.len())
+    let inserted: Vec<u8> = []
+    inserted.push_bytes(text)
+    e.history.record(bemd_core.Edit { at, removed: old.into_vec(), inserted, before, after: e.selection, time_ns: std.perf.now_ns() })
+    let change = e.doc.splice(at, removed, text)
+    e.view.apply(change)
+    e.refresh_title()
+}
+
+priv fn Editor.insert(mut e: Editor, text: [u8]) {
+    let s = e.selection
+    e.replace(s.start(), s.end() - s.start(), text)
+}
+
+priv fn Editor.move_to(mut e: Editor, at: u64, keep_goal: bool) {
+    e.selection = bemd_core.Selection.at(at)
+    e.view.reveal_caret(keep_goal)
+}
+
+priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
+    let .Some(s) = step else { return }
+    e.selection = s.selection
+    e.view.apply(s.change)
+    e.refresh_title()
+}
+
+pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    match ev.kind {
+        EV_TEXT => {
+            e.take_text(ev)
+            e.preedit.clear()
+            let text = std.mem.take(mut e.incoming)
+            if text.len() > 0 { e.insert(text) }
+            e.incoming = text
+        }
+        EV_PREEDIT => {
+            e.take_text(ev)
+            std.mem.swap(mut e.preedit, mut e.incoming)
+            e.view.reveal_caret(false)
+        }
+        EV_KEY => { e.key(ev) }
+        EV_MOUSE_DOWN => {
+            e.preedit.clear()
+            let at = e.view.locate(e.doc, ev.x, ev.y)
+            e.move_to(at, false)
+        }
+        EV_WHEEL => { e.view.scroll_by(0.0 - ev.y * 90.0 * e.view.scale) }
+        EV_WINDOW => {
+            let w = window_size()
+            e.view.resize(w.width.to_f32(), w.height.to_f32(), w.scale)
+        }
+        EV_GPU_RESET => { e.view.forget_gpu() }
+        EV_QUIT => { e.ask_quit() }
+        _ => {}
+    }
+}
+
+priv fn Editor.take_text(mut e: Editor, ev: Event) needs { Platform } {
+    e.incoming.clear()
+    e.incoming.resize(ev.text_len.to_u64(), 0)
+    let n = e.incoming.len()
+    if n > 0 { let _ = Platform.event_text(mut e.incoming.slice_mut(0, n)) }
+}
+
+/// Cerrar con cambios pide confirmación: la primera vez avisa, la segunda descarta.
+/// La fase 2 lo cambia por un diálogo.
+priv fn Editor.ask_quit(mut e: Editor) {
+    if !e.unsaved() || e.quit_armed {
+        e.quit = true
+    } else {
+        e.quit_armed = true
+        e.view.set_notice("Hay cambios sin guardar. Ctrl+S guarda; Ctrl+Q otra vez los descarta.")
+    }
+}
+
+priv fn Editor.save(mut e: Editor) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(path) = e.path else {
+        e.view.set_notice("Este documento no tiene archivo. Ábrelo con: bemd archivo.md")
+        return
+    }
+    let failed = try {
+        write_document(path, e.doc.buffer)?
+        ""
+    } catch {
+        std.os.Errno { code } => "No se pudo guardar $path (error $code). El archivo anterior sigue intacto."
+    }
+    e.view.set_notice(failed)
+    if failed.len() == 0 { e.history.mark_saved() }
+    e.refresh_title()
+}
+
+priv fn Editor.key(mut e: Editor, ev: Event) needs { bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    let ctrl = (ev.mods & MOD_CTRL) != 0
+    let shift = (ev.mods & MOD_SHIFT) != 0
+    let head = e.selection.head
+    if ctrl && ev.key == 'q' { return e.ask_quit() }
+    if e.quit_armed {
+        e.quit_armed = false
+        e.view.set_notice("")
+    }
+    match ev.key {
+        's' if ctrl => { e.save() }
+        'z' if ctrl => {
+            let step = if shift { e.history.redo(mut e.doc) } else { e.history.undo(mut e.doc) }
+            e.step(step)
+        }
+        KEY_BACKSPACE => {
+            let from = bemd_core.prev_boundary(e.doc.buffer, head)
+            if from < head { e.replace(from, head - from, "") }
+        }
+        KEY_DELETE => {
+            let to = bemd_core.next_boundary(e.doc.buffer, head)
+            if to > head { e.replace(head, to - head, "") }
+        }
+        KEY_ENTER => { e.insert(if e.crlf { "\r\n" } else { "\n" }) }
+        KEY_TAB => { e.insert("    ") }
+        KEY_LEFT => { e.move_to(bemd_core.prev_boundary(e.doc.buffer, head), false) }
+        KEY_RIGHT => { e.move_to(bemd_core.next_boundary(e.doc.buffer, head), false) }
+        KEY_UP => {
+            let at = e.view.vertical(e.doc, head, false)
+            e.move_to(at, true)
+        }
+        KEY_DOWN => {
+            let at = e.view.vertical(e.doc, head, true)
+            e.move_to(at, true)
+        }
+        KEY_HOME => { e.move_to(if ctrl { 0 } else { e.view.line_edge(e.doc, head, false) }, false) }
+        KEY_END => { e.move_to(if ctrl { e.doc.buffer.len() } else { e.view.line_edge(e.doc, head, true) }, false) }
+        _ => {}
+    }
+}
+
+/// Dibuja el estado actual, sin presentarlo.
+pub fn Editor.render(mut e: Editor) needs { Platform, bemd_render.Shaper, bemd_render.Painter } {
+    e.view.render(e.doc, e.selection.head, e.preedit)
+}

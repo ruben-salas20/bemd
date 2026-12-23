@@ -1,0 +1,53 @@
+namespace bemd_bench
+
+/// Muestras de una etapa, en nanosegundos, con su presupuesto para la mediana.
+pub struct Series {
+    pub name: str
+    pub budget_ns: u64
+    priv values: Vec<u64>
+}
+
+pub fn Series.new(move name: str, budget_ns: u64) -> Series { Series { name, budget_ns, values: Vec.with_capacity(4096) } }
+
+pub fn Series.push(mut s: Series, ns: u64) { s.values.push(ns) }
+
+/// Percentil por rango más cercano. 0 sin muestras.
+pub fn Series.percentile(s: Series, percent: u64) -> u64 {
+    let n = s.values.len()
+    if n == 0 { return 0 }
+    let sorted = s.values.clone()
+    sorted.sort()
+    let rank = (n * percent + 99) / 100
+    sorted[std.num.max(rank, 1) - 1]
+}
+
+pub fn Series.median(s: Series) -> u64 { s.percentile(50) }
+
+pub fn Series.p99(s: Series) -> u64 { s.percentile(99) }
+
+/// `0.174` a partir de nanosegundos.
+pub fn millis(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let out = "${us / 1000}."
+    let rest = us % 1000
+    if rest < 100 { out.push("0") }
+    if rest < 10 { out.push("0") }
+    out.push_u64(rest)
+    out
+}
+
+priv fn pad(s: str, width: u64, right: bool) -> str {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    let fill = std.text.repeat(" ", width.saturating_sub(n))
+    if right { "$fill$s" } else { "$s$fill" }
+}
+
+pub fn table(series: Vec<Series>) -> str {
+    let out = "${pad("etapa (ms)", 26, false)}${pad("mediana", 9, true)}${pad("p99", 9, true)}${pad("previsto", 10, true)}\n"
+    for s in series {
+        let budget = if s.budget_ns > 0 { millis(s.budget_ns) } else { "-" }
+        out.push("${pad(s.name, 26, false)}${pad(millis(s.median()), 9, true)}${pad(millis(s.p99()), 9, true)}${pad(budget, 10, true)}\n")
+    }
+    out
+}

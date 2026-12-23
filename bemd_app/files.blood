@@ -1,0 +1,28 @@
+namespace bemd_app
+
+pub enum OpenError {
+    /// No es UTF-8: abrirlo lo dañaría al guardar.
+    NotText { path: str }
+    Io { path: str }
+}
+
+/// Bytes exactos del archivo. Uno que no existe se abre vacío y se crea al guardar.
+pub fn read_document(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OpenError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => []
+        std.sys.IoError { .. } => fail OpenError.Io { path: path.clone() }
+    }
+    if !std.bytes.is_valid_utf8(bytes) { fail OpenError.NotText { path: path.clone() } }
+    bytes
+}
+
+/// Escribe el búfer tal cual: temporal, `fsync` y renombrado. Conserva los permisos y, si
+/// `path` es un enlace simbólico, escribe en su destino en vez de sustituir el enlace.
+pub fn write_document(path: str, buffer: bemd_core.Buffer) needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    let target = std.path.resolve(path) ?? path.clone()
+    let bytes = std.bytes.Bytes.with_capacity(buffer.len())
+    bytes.push_bytes(buffer.before())
+    bytes.push_bytes(buffer.after())
+    let mode: u32 = 438 // 0o666, que el umask recorta
+    std.os.replace_file_bytes_with_mode(target, bytes, .Synced, mode)?
+}

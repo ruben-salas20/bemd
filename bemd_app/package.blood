@@ -1,0 +1,21 @@
+/// La aplicación: ventana, teclado, archivos y el único código C del proyecto.
+Package {
+    name: "bemd_app"
+    version: "0.1.0"
+    entry: "bemd_app.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "bemd_core" }, Dep { name: "bemd_render" }, Dep { name: "bemd_bench" }]
+    ffi: Ffi {
+        symbols: ["bp_*"]
+        linux: Link {
+            c_sources: ["c/bemd_platform.c"]
+            include_dirs: ["c"]
+            c_flags: [
+                "-std=c23", "-O2", "-Wall", "-Wextra",
+                "-I/usr/include/pango-1.0", "-I/usr/include/cairo", "-I/usr/include/harfbuzz",
+                "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include", "-I/usr/include/freetype2",
+            ]
+            libs: ["SDL3", "pangocairo-1.0", "pango-1.0", "cairo", "gobject-2.0", "glib-2.0", "m"]
+        }
+    }
+}

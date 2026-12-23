@@ -1,0 +1,72 @@
+namespace bemd_render
+
+pub const PAGE_HEIGHT: u32 = 2048
+pub const PAGES: u32 = 4
+/// Una hoja más alta se reparte en varias franjas de esta altura.
+pub const STRIP_HEIGHT: u32 = 512
+const STEP: u32 = 32
+
+/// Un trozo de texto ya pintado en la GPU.
+@derive(Copy)
+pub struct Strip {
+    pub page: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Reparte las páginas en franjas de ancho completo, apiladas.
+/// Fase 0: reutiliza huecos de la misma altura y, si se llena, se vacía entero.
+/// La fase 1 descarta primero lo que lleva más tiempo sin verse.
+pub struct Atlas {
+    pub width: u32
+    priv page: u32
+    priv next_y: u32
+    priv created: u32
+    priv free: Vec<Strip>
+}
+
+pub fn Atlas.new(width: u32) -> Atlas { Atlas { width, page: 0, next_y: 0, created: 0, free: [] } }
+
+/// `.None` si no cabe: hay que llamar a `reset` y volver a pintar lo visible.
+pub fn Atlas.alloc(mut a: Atlas, w: u32, h: u32) -> Option<Strip> needs { Painter } {
+    let room = rounded(h)
+    for i in 0..a.free.len() {
+        if rounded(a.free[i].h) == room {
+            let s = a.free[i]
+            let last = a.free[a.free.len() - 1]
+            a.free[i] = last
+            a.free.truncate(a.free.len() - 1)
+            return .Some(Strip { w: std.num.min(w, a.width), h, ..s })
+        }
+    }
+    if a.next_y + room > PAGE_HEIGHT {
+        if a.page + 1 >= PAGES { return .None }
+        a.page += 1
+        a.next_y = 0
+    }
+    if a.page >= a.created {
+        Painter.page(a.page, a.width, PAGE_HEIGHT)
+        a.created = a.page + 1
+    }
+    let y = a.next_y
+    a.next_y += room
+    .Some(Strip { page: a.page, y, w: std.num.min(w, a.width), h })
+}
+
+pub fn Atlas.release(mut a: Atlas, s: Strip) { a.free.push(s) }
+
+pub fn Atlas.reset(mut a: Atlas) {
+    a.page = 0
+    a.next_y = 0
+    a.free.clear()
+}
+
+/// Las texturas se han perdido: se crean de nuevo al volver a usarlas.
+pub fn Atlas.forget(mut a: Atlas, width: u32) {
+    a.reset()
+    a.created = 0
+    a.width = width
+}
+
+priv fn rounded(h: u32) -> u32 { (h + STEP - 1) / STEP * STEP }

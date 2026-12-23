@@ -1,0 +1,37 @@
+/// `bemd_core`: el documento y todo lo que se sabe de él sin dibujarlo.
+///
+/// Los offsets son bytes UTF-8 del archivo, siempre en frontera de carácter.
+/// Contrato congelado durante la fase 1: ver docs/DESIGN.md, sección 5.
+namespace bemd_core
+
+/// Texto y bloques, siempre de acuerdo entre sí.
+pub struct Document {
+    pub buffer: Buffer
+    pub blocks: Blocks
+    /// Coste de la última edición, para el presupuesto por tecla.
+    pub cost: EditCost
+}
+
+@derive(Copy)
+pub struct EditCost {
+    pub edit_ns: u64 = 0
+    pub parse_ns: u64 = 0
+}
+
+pub fn Document.from_bytes(bytes: [u8]) -> Document {
+    let buffer = Buffer.from_bytes(bytes)
+    let blocks = Blocks.new()
+    blocks.parse(buffer)
+    Document { buffer, blocks, cost: EditCost {} }
+}
+
+/// Única puerta de entrada para cambiar el texto: sustituye `[at, at + removed)` por `text`.
+/// Devuelve qué bloques hay que volver a componer.
+pub fn Document.splice(mut d: Document, at: u64, removed: u64, text: [u8]) -> Change {
+    let t0 = std.perf.now_ns()
+    d.buffer.splice(at, removed, text)
+    let t1 = std.perf.now_ns()
+    let change = d.blocks.edited(d.buffer, at, removed, text.len())
+    d.cost = EditCost { edit_ns: t1 - t0, parse_ns: std.perf.now_ns() - t1 }
+    change
+}

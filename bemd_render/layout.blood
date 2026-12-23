@@ -1,0 +1,156 @@
+namespace bemd_render
+
+/// Espejo de `BpExtent`.
+@repr(C) @derive(Copy, Eq)
+pub struct Extent {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub lines: u32 = 0
+}
+
+/// Espejo de `BpRect`.
+@repr(C) @derive(Copy, Eq)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// Cada ranura guarda una composición hasta el siguiente `shape` sobre ella.
+/// `SLOT_ACTIVE` siempre contiene el bloque del cursor; las demás son de usar y tirar.
+pub const SLOT_ACTIVE: u32 = 0
+pub const SLOT_LEAF: u32 = 1
+pub const SLOT_LABEL: u32 = 2
+
+/// Mide texto. La app lo cumple con Pango; los tests, con una rejilla.
+pub service Shaper {
+    /// Compone `text` (UTF-8 válido, sin bytes de control salvo `\n` y `\t`) en `slot`.
+    fn shape(slot: u32, text: [u8], runs: [Run], para: Para) -> Extent;
+    /// Posición del cursor antes del byte `at`. El ancho es 0.
+    fn caret(slot: u32, at: u32) -> Rect;
+    /// Byte más cercano al punto. Fuera del texto se ajusta a la línea y al extremo.
+    fn hit(slot: u32, x: f32, y: f32) -> u32;
+    /// Añade a `out` un rectángulo por línea que cubra `[from, to)`.
+    fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>);
+    /// Deja en `out` el byte donde empieza cada una de las `count` líneas.
+    fn lines(slot: u32, count: u32, mut out: Vec<u32>);
+}
+
+/// Pinta lo compuesto y habla con la GPU.
+pub service Painter {
+    /// Pinta la zona `[y0, y0 + h)` de `slot` en la imagen de trabajo, con `pad` a la izquierda.
+    fn paint(slot: u32, pad: f32, y0: u32, w: u32, h: u32);
+    /// Crea o vacía una página de franjas.
+    fn page(page: u32, w: u32, h: u32);
+    /// Copia la imagen de trabajo a la página.
+    fn upload(page: u32, x: u32, y: u32, w: u32, h: u32);
+    /// Dibuja la lista en orden. No presenta.
+    fn draw(draws: [Draw], clear: u32);
+}
+
+/// Correspondencia entre el bloque en el archivo y el texto que recibe `Shaper`.
+/// Fase 0: un prefijo oculto y la composición en curso. La fase 2 la amplía a varios tramos
+/// ocultos; `to_visible` y `to_source` no cambian.
+@derive(Copy)
+pub struct TextMap {
+    /// Bytes del bloque que no se muestran al principio.
+    pub hidden: u64 = 0
+    /// Bytes del bloque que se muestran.
+    pub shown: u64 = 0
+    /// Composición insertada: existe en pantalla pero no en el archivo.
+    pub extra_at: u64 = 0
+    pub extra_len: u64 = 0
+}
+
+/// Offset dentro del bloque → byte del texto visible.
+pub fn TextMap.to_visible(m: TextMap, offset: u64) -> u64 {
+    let v = std.num.min(offset.saturating_sub(m.hidden), m.shown)
+    if m.extra_len > 0 && v >= m.extra_at { v + m.extra_len } else { v }
+}
+
+/// Byte del texto visible → offset dentro del bloque.
+pub fn TextMap.to_source(m: TextMap, visible: u64) -> u64 {
+    let v = if visible <= m.extra_at || m.extra_len == 0 {
+        visible
+    } else if visible <= m.extra_at + m.extra_len {
+        m.extra_at
+    } else {
+        visible - m.extra_len
+    }
+    m.hidden + std.num.min(v, m.shown)
+}
+
+/// Prepara el texto visible de un bloque: mismo número de bytes, sin caracteres de control y
+/// con los saltos de línea blandos convertidos en espacios si `breaks` es falso.
+pub fn normalize(mut text: [u8], breaks: bool) {
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == '\n' {
+            let hard = i > 1 && text[i - 1] == ' ' && text[i - 2] == ' ' || i > 0 && text[i - 1] == '\\'
+            if !breaks && !hard { text[i] = ' ' }
+        } else if c < ' ' && c != '\t' || c == 127 {
+            text[i] = ' '
+        }
+    }
+}
+
+/// Huella de cada línea del bloque activo, para repintar solo las que cambian.
+pub struct LineSums {
+    priv starts: Vec<u32>
+    priv now: Vec<u64>
+    priv before: Vec<u64>
+    /// Líneas cambiadas: `[first, end)`.
+    priv first: u32
+    priv end: u32
+}
+
+pub fn LineSums.new() -> LineSums { LineSums { starts: [], now: [], before: [], first: 0, end: 0 } }
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9e3779b97f4a7c15
+    y ^ (y >> 32)
+}
+
+/// Dos líneas con la misma huella tienen el mismo texto y los mismos estilos, así que los
+/// mismos píxeles.
+pub fn LineSums.update(mut s: LineSums, text: [u8], runs: Vec<Run>, compare: bool) {
+    std.mem.swap(mut s.now, mut s.before)
+    s.now.clear()
+    let n = s.starts.len()
+    for i in 0..n {
+        let end = if i + 1 < n { s.starts[i + 1].to_u64() } else { text.len() }
+        let h: u64 = end - s.starts[i].to_u64()
+        for k in s.starts[i].to_u64()..end { h = mix(h, text[k].to_u64()) }
+        s.now.push(h)
+    }
+    for r in runs {
+        // Última línea que empieza en `r.from` o antes.
+        let lo: u64 = 0
+        let hi = n
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if s.starts[mid] <= r.from { lo = mid } else { hi = mid }
+        }
+        while lo < n && s.starts[lo] < r.to {
+            let start = s.starts[lo]
+            let end = if lo + 1 < n { s.starts[lo + 1] } else { text.len().to_u32() }
+            let from = std.num.max(r.from, start) - start
+            let to = std.num.min(r.to, end) - start
+            let h = mix(s.now[lo], from.to_u64() << 32 | to.to_u64())
+            h = mix(h, r.font.to_u64() << 32 | r.color.to_u64())
+            h = mix(h, r.flags.to_u64() << 32 | r.line_color.to_u64())
+            s.now[lo] = mix(h, r.size.to_bits().to_u64())
+            lo += 1
+        }
+    }
+    s.first = 0
+    s.end = 0
+    if !compare || s.before.len() != n { return }
+    for i in 0..n {
+        if s.now[i] == s.before[i] { continue }
+        if s.end == 0 { s.first = i.to_u32() }
+        s.end = i.to_u32() + 1
+    }
+}

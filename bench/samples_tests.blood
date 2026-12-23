@@ -1,0 +1,15 @@
+namespace bemd_bench
+
+test "mediana y p99 por rango más cercano" {
+    let s = Series.new("x", 0)
+    assert s.median() == 0
+    for i in 0..1000u64 { s.push(1000 - i) }
+    assert s.median() == 500
+    assert s.p99() == 990
+}
+
+test "los milisegundos conservan los ceros" {
+    assert millis(0) == "0.000"
+    assert millis(5_400) == "0.005"
+    assert millis(1_045_600) == "1.046"
+}

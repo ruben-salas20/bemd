@@ -1,0 +1,142 @@
+namespace bemd_app
+
+const WIDTH: i32 = 1536
+const HEIGHT: i32 = 960
+/// Escala fija de las capturas y medidas, para que no dependan del monitor.
+const TEST_SCALE: f32 = 1.25
+
+const HELP: str = """
+    bemd: editor de Markdown
+
+    bemd [archivo.md]                      abre un archivo, o un documento de muestra
+    bemd --bench [archivo.md]              mide la latencia por tecla; falla si pasa de 0.40 ms
+    bemd --render-smoke img.png [arch.md]  guarda un fotograma en PNG, sin abrir ventana
+    bemd --version
+    """
+
+priv enum Command {
+    Edit { path: Option<str> }
+    Bench { path: Option<str> }
+    Smoke { image: str, path: Option<str> }
+    Help
+    Version
+    Wrong { why: str }
+}
+
+priv fn parse_args(args: Vec<str>) -> Command {
+    if args.len() == 0 { return .Edit(.None) }
+    match args[0] {
+        "--help" | "-h" => .Help
+        "--version" => .Version
+        "--bench" | "--bench-phase0" => if args.len() > 2 { extra(args[2]) } else { .Bench(args.get_cloned(1)) }
+        "--render-smoke" => {
+            let .Some(image) = args.get_cloned(1) else { return .Wrong("falta la ruta del PNG en --render-smoke") }
+            if args.len() > 3 { extra(args[3]) } else { .Smoke { image, path: args.get_cloned(2) } }
+        }
+        "--" => if args.len() == 2 { .Edit(args.get_cloned(1)) } else { .Wrong("tras -- va un solo archivo") }
+        _ => if args[0].starts_with("-") { extra(args[0]) } else if args.len() > 1 { extra(args[1]) } else { .Edit(args.get_cloned(0)) }
+    }
+}
+
+priv fn extra(arg: str) -> Command { .Wrong("no entiendo el argumento «$arg»") }
+
+priv fn open_window(title: str, scale: f32, flags: u32) -> bool needs { Platform, std.sys.Stdio } {
+    if Platform.open(title, WIDTH, HEIGHT, scale, flags) == 0 { return true }
+    std.sys.Stdio.eprintln("bemd: no pude abrir la ventana: ${last_error()}")
+    false
+}
+
+/// El archivo pedido, o la muestra. `.None` si no se pudo leer; el motivo ya está en stderr.
+priv fn load(path: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = path else { return .Some(std.bytes.of_str(SAMPLE)) }
+    try { .Some(read_document(p)?) } catch {
+        OpenError.NotText { path: bad } => {
+            std.sys.Stdio.eprintln("bemd: $bad no es texto UTF-8; no lo abro para no dañarlo")
+            .None
+        }
+        OpenError.Io { path: bad } => {
+            std.sys.Stdio.eprintln("bemd: no pude leer $bad")
+            .None
+        }
+    }
+}
+
+priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let .Some(bytes) = load(path) else { return 1 }
+    let title = if path is .Some(p) { "$p · bemd" } else { "bemd" }
+    if !open_window(title, 0.0, 0) { return 1 }
+    let e = Editor.new(bytes, path.clone(), window_size())
+    let ev = Event {}
+    e.render()
+    Platform.present()
+    while !e.quit {
+        // Espera dormido y luego vacía la cola: muchos eventos, un solo fotograma.
+        let more = Platform.next_event(mut ev, -1)
+        while more == 1 {
+            e.handle(ev)
+            more = Platform.next_event(mut ev, 0)
+        }
+        e.render()
+        let r = e.view.caret_rect()
+        Platform.text_area(r.x, r.y, r.h)
+        Platform.present()
+    }
+    Platform.close()
+    0
+}
+
+/// Un fotograma real a PNG. Con la muestra, además teclea acentos por la cola de eventos y
+/// deja una tecla muerta a medias.
+priv fn smoke(image: str, path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let .Some(bytes) = load(path) else { return 1 }
+    if !open_window("bemd", TEST_SCALE, HIDDEN) { return 1 }
+    let e = Editor.new(bytes, path.clone(), window_size())
+    let ev = Event {}
+    if path is .None {
+        let mark = "*pingüino*."
+        e.selection = bemd_core.Selection.at((SAMPLE.find(mark) ?? 0) + mark.len())
+        for text in [" ", "Tecleado: ", "á", " é", " í", " ó", " ú", " ñ", " ü", " "] {
+            Platform.inject(EV_PREEDIT, 0, 0, "´")
+            Platform.inject(EV_TEXT, 0, 0, text)
+            while Platform.next_event(mut ev, 0) == 1 { e.handle(ev) }
+        }
+        Platform.inject(EV_PREEDIT, 0, 0, "´")
+    }
+    while Platform.next_event(mut ev, 0) == 1 { e.handle(ev) }
+    e.render()
+    let code = Platform.snapshot(image)
+    if code != 0 { std.sys.Stdio.eprintln("bemd: no pude guardar $image: ${last_error()}") }
+    Platform.close()
+    if code == 0 { 0 } else { 1 }
+}
+
+priv fn measure(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let .Some(bytes) = load(path) else { return 1 }
+    if !open_window("bemd", TEST_SCALE, HIDDEN) { return 1 }
+    let (report, ok) = bench(bytes)
+    std.sys.Stdio.write_out(report) ?? ()
+    Platform.close()
+    if ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        match parse_args(std.os.args()) {
+            .Edit(path) => edit(path)
+            .Bench(path) => measure(path)
+            .Smoke { image, path } => smoke(image, path)
+            .Help => {
+                std.sys.Stdio.write_out(HELP) ?? ()
+                0
+            }
+            .Version => {
+                std.sys.Stdio.write_out("bemd 0.1.0\n") ?? ()
+                0
+            }
+            .Wrong(why) => {
+                std.sys.Stdio.eprintln("bemd: $why\n\n$HELP")
+                2
+            }
+        }
+    }
+}

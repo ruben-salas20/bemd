@@ -1,0 +1,7 @@
+/// Texto, historial y análisis de Markdown. Sin ventana, sin archivos y sin C.
+Package {
+    name: "bemd_core"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "md", source: .Blood, caps: [] }]
+}

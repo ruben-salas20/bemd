@@ -1,0 +1,7 @@
+/// Estilos, hojas y lista de dibujo. Pide medir y pintar a `Shaper` y `Painter`; no llama a C.
+Package {
+    name: "bemd_render"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "bemd_core" }]
+}

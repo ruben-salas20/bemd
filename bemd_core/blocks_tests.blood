@@ -1,0 +1,105 @@
+namespace bemd_core
+
+priv fn kinds(src: str) -> str {
+    let b = Document.from_bytes(src).blocks
+    let out = ""
+    let sum: u64 = 0
+    for i in 0..b.len() {
+        let x = b.get(i)
+        if i > 0 { out.push(" ") }
+        let name = match x.kind {
+            .Blank => "vacío"
+            .Frontmatter => "front"
+            .Heading { level } => "h$level"
+            .Paragraph => "p"
+            .Quote => "cita"
+            .Callout { .. } => "callout"
+            .List => "lista"
+            .Code => "código"
+            .Table => "tabla"
+            .Rule => "regla"
+            .Html => "html"
+            .Reference => "ref"
+        }
+        out.push("$name:${x.prefix}/${x.body}/${x.len}")
+        sum += x.len
+    }
+    if sum != src.len() { out.push(" ¡faltan bytes!") }
+    out
+}
+
+test "un SKILL.md separa frontmatter, título y cuerpo" {
+    assert kinds("---\nname: x\ndescription: y\n---\n\n# Uso\n\nTexto.\n") == "front:0/30/32 h1:2/5/7 p:0/6/7"
+}
+
+test "el frontmatter exige estar al principio y cerrarse" {
+    assert frontmatter_len("---\na: 1\n---\n") == 12
+    assert frontmatter_len("---\r\na: 1\r\n---  \r\nx") == 14
+    assert frontmatter_len("---\na: 1\n") == 0
+    assert frontmatter_len("\n---\na: 1\n---\n") == 0
+}
+
+test "reconoce los bloques de GitHub" {
+    assert kinds("- [ ] a\n- [x] b\n\n  c\n") == "lista:0/20/21"
+    assert kinds("> [!NOTE]\n> ojo\n\n> [!otra]\n") == "callout:0/15/17 cita:0/9/10"
+    assert kinds("| a | b |\n|---|---|\n| 1 | 2 |\n") == "tabla:0/29/30"
+    assert kinds("```sh\nls\n\ncd\n```\n***\n") == "código:0/16/17 regla:0/3/4"
+}
+
+test "ningún byte se queda sin bloque" {
+    assert kinds("") == "p:0/0/0"
+    assert kinds("\n\n") == "vacío:0/0/2"
+    assert kinds("\n\n# a") == "vacío:0/0/2 h1:2/3/3"
+    assert kinds("uno\n\n[x]: /u\n\ndos\n") == "p:0/3/5 ref:0/7/9 p:0/3/4"
+}
+
+const PIECES: [str; 16] = [
+    "a", "ñ", " ", "\n", "\n\n", "# ", "- ", "> ", "```\n", "**", "---\n", "| a |\n|---|\n", "[x]: /u\n", "    ", "===\n", "<div>\n",
+]
+
+test "analizar por ventana equivale a analizar todo" (seed: u64) {
+    let rng = seed * 2 + 1
+    let d = Document.from_bytes("---\nname: x\n---\n\n# Título\n\nUn párrafo.\n\n- uno\n- dos\n\n> cita\n\nfin\n")
+    let shown: Vec<Block> = [d.blocks.get(i) for i in 0..d.blocks.len()]
+    for step in 0..400 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let at = (rng >> 33) % (d.buffer.len() + 1)
+        while at > 0 && at < d.buffer.len() && (d.buffer.byte(at) & 0xc0) == 0x80 { at -= 1 }
+        let removed: u64 = 0
+        if (rng >> 7) % 3 == 0 { removed = next_boundary(d.buffer, next_boundary(d.buffer, at)) - at }
+        let change = d.splice(at, removed, PIECES[(rng >> 50) % 16])
+
+        // `change` debe bastar para actualizar una lista paralela.
+        let next: Vec<Block> = shown.slice(0, change.first)
+        for i in 0..change.added { next.push(d.blocks.get(change.first + i)) }
+        next.append_copy(shown.slice(change.first + change.removed, shown.len()))
+        shown = next
+
+        let full = Blocks.new()
+        full.parse(d.buffer)
+        assert full.len() == d.blocks.len() && shown.len() == full.len()
+        let same = true
+        for i in 0..full.len() {
+            if full.get(i) != d.blocks.get(i) || shown[i] != full.get(i) { same = false }
+        }
+        assert same
+    }
+}
+
+priv fn spans(src: str) -> str {
+    let scan = InlineScanner.new()
+    let found: Vec<InlineSpan> = []
+    scan.scan(src, mut found)
+    let out = ""
+    for f in found {
+        out.push("[${src[f.start.to_u64()..f.end.to_u64()]}]${f.style}")
+    }
+    out
+}
+
+test "localiza los marcadores en línea" {
+    assert spans("a **b *c* d** e") == "[**]32[b ]1[*]33[c]3[*]33[ d]1[**]32"
+    assert spans("`x*y*` z") == "[`]32[x*y*]4[`]32"
+    assert spans("ver [web](http://a.b/c_(d)) ya") == "[[]32[web]16[](http://a.b/c_(d))]32"
+    assert spans("2 * 3 * 4, snake_case_x, \\*no\\*, [ ] a") == ""
+}

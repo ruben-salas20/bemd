@@ -1,0 +1,120 @@
+namespace bemd_app
+
+const KEYS: u64 = 1000
+const ROUNDS: u64 = 5
+/// Puerta de la fase 0: por encima de esto se revisa el diseño.
+const GATE_NS: u64 = 400_000
+const GOAL_NS: u64 = 250_000
+const GOAL_P99_NS: u64 = 600_000
+
+const LETTERS: [str; 16] = ["l", "a", " ", "s", "á", "n", "g", "r", "é", " ", "ñ", "ü", "ó", "e", "í", "ú"]
+
+priv struct Run { series: Vec<bemd_bench.Series>, allocs: u64 }
+
+/// Teclea `KEYS` veces en mitad del primer párrafo: 64 letras, 64 borrados, y otra vez, para que
+/// el párrafo conserve su tamaño. Cada tecla entra por la cola de SDL, como las reales.
+priv fn type_keys(mut e: Editor, pause_ms: i32) -> Run needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    let s: Vec<bemd_bench.Series> = [
+        bemd_bench.Series.new("evento SDL", 0),
+        bemd_bench.Series.new("editar el búfer", 5_000),
+        bemd_bench.Series.new("analizar la ventana", 15_000),
+        bemd_bench.Series.new("marcadores y estilos", 10_000),
+        bemd_bench.Series.new("componer con Pango", 80_000),
+        bemd_bench.Series.new("pintar con Cairo", 45_000),
+        bemd_bench.Series.new("subir a la GPU", 60_000),
+        bemd_bench.Series.new("emitir el dibujo", 30_000),
+        bemd_bench.Series.new("TOTAL", GOAL_NS),
+    ]
+    let ev = Event {}
+    while Platform.next_event(mut ev, 0) == 1 { e.handle(ev) }
+    e.render()
+    let allocs = std.perf.heap_allocs()
+    for i in 0..KEYS {
+        if pause_ms > 0 { let _ = Platform.next_event(mut ev, pause_ms) }
+        if i / 64 % 2 == 0 { Platform.inject(EV_TEXT, 0, 0, LETTERS[i % 16]) } else { Platform.inject(EV_KEY, KEY_BACKSPACE, 0, "") }
+        e.view.cost = bemd_render.StageCost {}
+        let t0 = std.perf.now_ns()
+        let event_ns: u64 = 0
+        while Platform.next_event(mut ev, 0) == 1 {
+            event_ns = std.perf.now_ns() - t0
+            e.handle(ev)
+        }
+        e.render()
+        let total = std.perf.now_ns() - t0
+        let c = e.view.cost
+        s[0].push(event_ns)
+        s[1].push(e.doc.cost.edit_ns)
+        s[2].push(e.doc.cost.parse_ns)
+        s[3].push(c.style_ns)
+        s[4].push(c.shape_ns)
+        s[5].push(c.paint_ns)
+        s[6].push(c.upload_ns)
+        s[7].push(c.draw_ns)
+        s[8].push(total)
+    }
+    Run { series: s, allocs: (std.perf.heap_allocs() - allocs) / KEYS }
+}
+
+priv fn middle_of_first_paragraph(d: bemd_core.Document) -> u64 {
+    let start: u64 = 0
+    for i in 0..d.blocks.len() {
+        let b = d.blocks.get(i)
+        if b.kind is .Paragraph && b.body > 0 {
+            let at = start + b.body / 2
+            return bemd_core.next_boundary(d.buffer, at)
+        }
+        start += b.len
+    }
+    d.buffer.len()
+}
+
+priv fn scenario(name: str, text: [u8], window: Window, pause_ms: i32, mut out: str) -> Run needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    let e = Editor.new(text, .None, window)
+    e.selection = bemd_core.Selection.at(middle_of_first_paragraph(e.doc))
+    let run = type_keys(mut e, pause_ms)
+    out.push("\n$name\n${bemd_bench.table(run.series)}peticiones de memoria de Blood por tecla: ${run.allocs}\n")
+    run
+}
+
+/// Trabajo fijo, sin memoria ni gráficos. Si tarda más de lo normal, la máquina va lenta y las
+/// demás cifras salen infladas en la misma proporción.
+@overflow(wrap)
+priv fn cpu_reference() -> u64 {
+    let t0 = std.perf.now_ns()
+    let x: u64 = 1
+    for i in 0..1_000_000u64 { x = (x ^ i) * 0x9e3779b97f4a7c15 }
+    x.black_box()
+    std.perf.now_ns() - t0
+}
+
+/// Mide la puerta de la fase 0. Devuelve el informe y si la supera.
+///
+/// Decide la mediana de `ROUNDS` rondas: una sola depende demasiado de lo que haga el equipo.
+pub fn bench(document: [u8]) -> (str, bool) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    let w = window_size()
+    let out = "bemd --bench: $KEYS teclas, ${w.width}×${w.height} a escala ${w.scale}, ${driver_name()}, ventana oculta\n"
+    let medians = bemd_bench.Series.new("medianas", 0)
+    let tails = bemd_bench.Series.new("p99", 0)
+    let rounds = ""
+    for i in 0..ROUNDS {
+        let reference = cpu_reference()
+        let detail = ""
+        let run = scenario("Párrafo normal, sin pausa (última ronda de $ROUNDS)", document, w, 0, mut detail)
+        medians.push(run.series[8].median())
+        tails.push(run.series[8].p99())
+        rounds.push("  ronda ${i + 1}: mediana ${bemd_bench.millis(run.series[8].median())}  p99 ${bemd_bench.millis(run.series[8].p99())}  referencia de CPU ${bemd_bench.millis(reference)}\n")
+        if i + 1 == ROUNDS { out.push(detail) }
+    }
+    out.push("\nRondas (ms). Si la referencia sube, la máquina iba lenta:\n$rounds")
+    scenario("Párrafo normal, una tecla cada 8 ms (informativo)", document, w, 8, mut out)
+    let long = std.text.repeat("La sangre no espera y el párrafo sigue creciendo. ", 30)
+    scenario("Párrafo de 1500 caracteres, sin pausa (informativo)", long, w, 0, mut out)
+
+    let median = medians.median()
+    let p99 = tails.median()
+    let ok = median < GATE_NS
+    out.push("\npuerta de la fase 0 (mediana < 0.400 ms): ${if ok { "SUPERADA" } else { "NO SUPERADA" }}, ${bemd_bench.millis(median)} ms\n")
+    out.push("objetivo (mediana < 0.250 ms): ${if median < GOAL_NS { "cumplido" } else { "pendiente" }}\n")
+    out.push("objetivo (p99 < 0.600 ms): ${if p99 < GOAL_P99_NS { "cumplido" } else { "pendiente" }}, ${bemd_bench.millis(p99)} ms\n")
+    (out, ok)
+}

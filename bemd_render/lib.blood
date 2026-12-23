@@ -1,0 +1,16 @@
+/// `bemd_render`: de un `bemd_core.Document` a una lista de rectángulos y franjas.
+///
+/// Unidades: los estilos van en píxeles lógicos; todo lo que cruza `Shaper`, `Painter` o
+/// `Draw` va en píxeles físicos.
+/// Contrato congelado durante la fase 1: ver docs/DESIGN.md, sección 5.
+namespace bemd_render
+
+/// Tiempo de cada etapa desde el último `StageCost {}`, para el presupuesto por tecla.
+@derive(Copy)
+pub struct StageCost {
+    pub style_ns: u64 = 0
+    pub shape_ns: u64 = 0
+    pub paint_ns: u64 = 0
+    pub upload_ns: u64 = 0
+    pub draw_ns: u64 = 0
+}

@@ -1,0 +1,56 @@
+namespace bemd_core
+
+/// Un cambio reversible: en `at` había `removed` y ahora hay `inserted`.
+pub struct Edit {
+    pub at: u64
+    pub removed: Vec<u8>
+    pub inserted: Vec<u8>
+    pub before: Selection
+    pub after: Selection
+    /// Reloj monótono al editar; decide si se agrupa con la edición anterior.
+    pub time_ns: u64
+}
+
+/// Registro de cambios. Fase 0: cada edición es un paso.
+/// La fase 1 agrupa lo tecleado (pausa de 600 ms, salto de línea o movimiento) y limita a 64 MB.
+pub struct History {
+    priv done: Vec<Edit>
+    priv undone: Vec<Edit>
+    priv saved_at: Option<u64>
+}
+
+pub fn History.new() -> History { History { done: [], undone: [], saved_at: .Some(0) } }
+
+pub fn History.record(mut h: History, move edit: Edit) {
+    if h.saved_at is .Some(n) && n > h.done.len() { h.saved_at = .None }
+    h.undone.clear()
+    h.done.push(edit)
+}
+
+/// Marca el estado actual como el que está en disco.
+pub fn History.mark_saved(mut h: History) { h.saved_at = .Some(h.done.len()) }
+
+pub fn History.is_saved(h: History) -> bool { h.saved_at is .Some(n) && n == h.done.len() }
+
+/// Deshace el último cambio en `d`. `.None` si no queda nada.
+pub fn History.undo(mut h: History, mut d: Document) -> Option<Step> {
+    let .Some(e) = h.done.try_pop() else { return .None }
+    let change = d.splice(e.at, e.inserted.len(), e.removed)
+    let step = Step { change, selection: e.before }
+    h.undone.push(e)
+    .Some(step)
+}
+
+pub fn History.redo(mut h: History, mut d: Document) -> Option<Step> {
+    let .Some(e) = h.undone.try_pop() else { return .None }
+    let change = d.splice(e.at, e.removed.len(), e.inserted)
+    let step = Step { change, selection: e.after }
+    h.done.push(e)
+    .Some(step)
+}
+
+@derive(Copy)
+pub struct Step {
+    pub change: Change
+    pub selection: Selection
+}

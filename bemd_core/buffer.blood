@@ -1,0 +1,82 @@
+namespace bemd_core
+
+/// Búfer con hueco: el espacio libre vive junto al cursor, así que teclear no mueve el resto.
+pub struct Buffer {
+    priv data: Vec<u8>
+    priv gap_start: u64
+    priv gap_end: u64
+}
+
+const MIN_GAP: u64 = 4096
+
+pub fn Buffer.new() -> Buffer { Buffer.from_bytes("") }
+
+pub fn Buffer.from_bytes(bytes: [u8]) -> Buffer {
+    let data: Vec<u8> = Vec.with_capacity(bytes.len() + MIN_GAP)
+    data.push_bytes(bytes)
+    push_zeros(mut data, MIN_GAP)
+    Buffer { data, gap_start: bytes.len(), gap_end: bytes.len() + MIN_GAP }
+}
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.data.len() - (b.gap_end - b.gap_start) }
+
+pub fn Buffer.byte(b: Buffer, i: u64) -> u8 {
+    if i < b.gap_start { b.data[i] } else { b.data[i + (b.gap_end - b.gap_start)] }
+}
+
+/// Lo que hay antes y después del hueco. Juntos son el archivo exacto.
+pub fn Buffer.before(b: Buffer) -> [u8] { b.data.view_of()[0..b.gap_start] }
+
+pub fn Buffer.after(b: Buffer) -> [u8] { b.data.view_of()[b.gap_end..b.data.len()] }
+
+/// Añade `[from, to)` a `out`.
+pub fn Buffer.copy_into(b: Buffer, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let gap = b.gap_end - b.gap_start
+    let all = b.data.view_of()
+    if to <= b.gap_start {
+        out.push_bytes(all[from..to])
+    } else if from >= b.gap_start {
+        out.push_bytes(all[from + gap..to + gap])
+    } else {
+        out.push_bytes(all[from..b.gap_start])
+        out.push_bytes(all[b.gap_end..to + gap])
+    }
+}
+
+/// Sustituye `[at, at + removed)` por `text`. No pide memoria mientras quepa en el hueco.
+pub fn Buffer.splice(mut b: Buffer, at: u64, removed: u64, text: [u8]) {
+    b.move_gap(at)
+    b.gap_end += removed
+    if text.len() > b.gap_end - b.gap_start { b.grow(text.len()) }
+    b.data.items.copy_from_slice(b.gap_start, text, 0, text.len())
+    b.gap_start += text.len()
+}
+
+priv fn Buffer.move_gap(mut b: Buffer, at: u64) {
+    if at < b.gap_start {
+        let n = b.gap_start - at
+        b.data.items.copy_within(b.gap_end - n, at, n)
+        b.gap_start = at
+        b.gap_end -= n
+    } else if at > b.gap_start {
+        let n = at - b.gap_start
+        b.data.items.copy_within(b.gap_start, b.gap_end, n)
+        b.gap_start = at
+        b.gap_end += n
+    }
+}
+
+priv fn Buffer.grow(mut b: Buffer, need: u64) {
+    let spare = need + MIN_GAP + b.len() / 8
+    let next: Vec<u8> = Vec.with_capacity(b.len() + spare)
+    next.push_bytes(b.before())
+    push_zeros(mut next, spare)
+    next.push_bytes(b.after())
+    b.gap_end = b.gap_start + spare
+    b.data = next
+}
+
+priv fn push_zeros(mut v: Vec<u8>, n: u64) {
+    v.reserve(n)
+    for _ in 0..n { v.push(0) }
+}

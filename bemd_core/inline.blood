@@ -1,0 +1,171 @@
+namespace bemd_core
+
+pub const STRONG: u32 = 1
+pub const EMPHASIS: u32 = 2
+pub const CODE: u32 = 4
+pub const STRIKE: u32 = 8
+pub const LINK: u32 = 16
+/// Sintaxis (`**`, `` ` ``, `](url)`): lo que la vista viva oculta fuera del cursor.
+pub const MARKER: u32 = 32
+
+/// Un tramo con estilo. `[start, end)` son bytes del texto analizado.
+@derive(Copy, Eq)
+pub struct InlineSpan {
+    pub start: u32
+    pub end: u32
+    pub style: u32
+}
+
+@derive(Copy)
+priv struct Token {
+    at: u32
+    len: u32
+    style: u32
+    glyph: u8
+    can_open: bool
+    can_close: bool
+    /// 0 sin pareja, 1 abre, 2 cierra.
+    role: u8
+}
+
+/// Memoria reutilizable del analizador.
+pub struct InlineScanner { priv tokens: Vec<Token> }
+
+pub fn InlineScanner.new() -> InlineScanner { InlineScanner { tokens: [] } }
+
+/// Deja en `out` los tramos con estilo de `text`, ordenados y sin solaparse. Lo que no
+/// aparece es texto normal.
+///
+/// Fase 0: énfasis, código, tachado y enlaces en línea con reglas simplificadas.
+/// La fase 1 las sustituye por las de CommonMark y GFM, comparadas con `md`.
+pub fn InlineScanner.scan(mut s: InlineScanner, text: [u8], mut out: Vec<InlineSpan>) {
+    out.clear()
+    s.tokens.clear()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == '\\' {
+            i += 2
+        } else if c == '`' {
+            i = s.code(text, i)
+        } else if c == '*' || c == '_' || c == '~' {
+            i = s.delimiter(text, i, c)
+        } else if c == '[' {
+            s.tokens.push(Token { at: i.to_u32(), len: 1, style: LINK, glyph: c, can_open: true, can_close: false, role: 0 })
+            i += 1
+        } else if c == ']' {
+            i = s.link_end(text, i)
+        } else {
+            i += 1
+        }
+    }
+    s.emit(text.len().to_u32(), mut out)
+}
+
+priv fn run_len(text: [u8], at: u64, c: u8) -> u64 {
+    let n = at
+    while n < text.len() && text[n] == c { n += 1 }
+    n - at
+}
+
+priv fn InlineScanner.code(mut s: InlineScanner, text: [u8], at: u64) -> u64 {
+    let n = run_len(text, at, '`')
+    let i = at + n
+    while i < text.len() {
+        if text[i] != '`' {
+            i += 1
+            continue
+        }
+        let m = run_len(text, i, '`')
+        if m == n {
+            s.tokens.push(Token { at: at.to_u32(), len: n.to_u32(), style: CODE, glyph: '`', can_open: false, can_close: false, role: 1 })
+            s.tokens.push(Token { at: i.to_u32(), len: n.to_u32(), style: CODE, glyph: '`', can_open: false, can_close: false, role: 2 })
+            return i + n
+        }
+        i += m
+    }
+    at + n
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_word(c: u8) -> bool {
+    c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+priv fn InlineScanner.delimiter(mut s: InlineScanner, text: [u8], at: u64, c: u8) -> u64 {
+    let n = run_len(text, at, c)
+    let end = at + n
+    let before: u8 = if at > 0 { text[at - 1] } else { ' ' }
+    let after: u8 = if end < text.len() { text[end] } else { ' ' }
+    let can_open = !is_space(after) && !(c == '_' && is_word(before))
+    let can_close = !is_space(before) && !(c == '_' && is_word(after))
+    if n > 3 || c == '~' && n != 2 { return end }
+    let i = at
+    while i < end {
+        let take: u64 = if end - i >= 2 { 2 } else { 1 }
+        let style: u32 = if c == '~' { STRIKE } else if take == 2 { STRONG } else { EMPHASIS }
+        s.pair(Token { at: i.to_u32(), len: take.to_u32(), style, glyph: c, can_open, can_close, role: 0 })
+        i += take
+    }
+    end
+}
+
+/// Cierra el último delimitador igual que siga abierto, o queda a la espera de pareja.
+priv fn InlineScanner.pair(mut s: InlineScanner, token: Token) {
+    let t = token
+    if t.can_close {
+        let i = s.tokens.len()
+        while i > 0 {
+            i -= 1
+            let o = s.tokens[i]
+            if o.role == 0 && o.style == t.style && o.glyph == t.glyph && o.can_open && o.at + o.len < t.at {
+                s.tokens[i].role = 1
+                t.role = 2
+                break
+            }
+        }
+    }
+    s.tokens.push(t)
+}
+
+priv fn InlineScanner.link_end(mut s: InlineScanner, text: [u8], at: u64) -> u64 {
+    let i = s.tokens.len()
+    while i > 0 {
+        i -= 1
+        let o = s.tokens[i]
+        if o.style != LINK || o.role != 0 { continue }
+        s.tokens[i].role = 3
+        if at + 1 >= text.len() || text[at + 1] != '(' { return at + 1 }
+        let depth: u64 = 0
+        for k in at + 1..text.len() {
+            let c = text[k]
+            if c == '\n' { break }
+            if c == '(' { depth += 1 }
+            if c == ')' {
+                depth -= 1
+                if depth == 0 {
+                    s.tokens[i].role = 1
+                    s.tokens.push(Token { at: at.to_u32(), len: (k + 1 - at).to_u32(), style: LINK, glyph: ']', can_open: false, can_close: false, role: 2 })
+                    return k + 1
+                }
+            }
+        }
+        return at + 1
+    }
+    at + 1
+}
+
+priv fn InlineScanner.emit(s: InlineScanner, len: u32, mut out: Vec<InlineSpan>) {
+    let style: u32 = 0
+    let at: u32 = 0
+    for t in s.tokens {
+        if t.role != 1 && t.role != 2 { continue }
+        if style != 0 && t.at > at { out.push(InlineSpan { start: at, end: t.at, style }) }
+        let inside: u32 = if t.role == 1 { style } else { style & ~t.style }
+        out.push(InlineSpan { start: t.at, end: t.at + t.len, style: inside | MARKER })
+        style = if t.role == 1 { style | t.style } else { inside }
+        at = t.at + t.len
+    }
+    if style != 0 && len > at { out.push(InlineSpan { start: at, end: len, style }) }
+}
