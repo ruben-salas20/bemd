@@ -27,6 +27,8 @@ _Static_assert((int)BP_PAGES <= (int)BP_IMAGE_PAGE, "una franja no se confunde c
 enum { DESC_CACHE = 48, IMAGE_CACHE = 32, IMAGE_MAX_SIDE = 8192 };
 /* Lo que ocupan entre todas las imágenes decodificadas. La última cargada cabe siempre. */
 static const size_t IMAGE_MAX_BYTES = 256u << 20;
+/* Mesa tarda hasta siete veces más con una subida de entre 0.5 y 1 MB que con la misma a trozos. */
+static const uint32_t UPLOAD_BYTES = 256u << 10;
 
 typedef struct {
     uint32_t font, style;
@@ -42,6 +44,9 @@ typedef struct {
     int baseline; /* de lo alto de la línea a la base de las letras */
     int ascent, descent;
     uint32_t color;
+    uint8_t *input; /* lo que está compuesto: párrafo, tramos y texto, seguidos */
+    size_t input_len, input_cap;
+    BpExtent extent;
 } Slot;
 
 typedef struct {
@@ -63,6 +68,7 @@ static struct {
     SDL_Renderer *renderer;
     SDL_Texture *target;
     SDL_Texture *pages[BP_PAGES];
+    uint32_t page_w, page_h;
     PangoContext *pango;
     Slot slots[BP_SLOTS];
     Desc descs[DESC_CACHE];
@@ -107,6 +113,13 @@ static void drop_image_textures(void) {
     for (int i = 0; i < images.count; i++) {
         if (images.items[i].texture) SDL_DestroyTexture(images.items[i].texture);
         images.items[i].texture = NULL;
+    }
+}
+
+static void drop_pages(void) {
+    for (int i = 0; i < BP_PAGES; i++) {
+        if (g.pages[i]) SDL_DestroyTexture(g.pages[i]);
+        g.pages[i] = NULL;
     }
 }
 
@@ -192,8 +205,10 @@ void bp_close(void) {
     bp_unwatch_file();
     bp_image_clear_cache(); /* antes que el renderer, dueño de las texturas */
     if (g.window) drop_app_events();
-    for (int i = 0; i < BP_SLOTS; i++)
+    for (int i = 0; i < BP_SLOTS; i++) {
         if (g.slots[i].layout) g_object_unref(g.slots[i].layout);
+        g_free(g.slots[i].input);
+    }
     for (int i = 0; i < g.ndescs; i++) pango_font_description_free(g.descs[i].desc);
     if (g.pango) g_object_unref(g.pango);
     if (g.cr) cairo_destroy(g.cr);
@@ -349,6 +364,7 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
     case SDL_EVENT_RENDER_TARGETS_RESET:
     case SDL_EVENT_RENDER_DEVICE_RESET:
         drop_image_textures();
+        drop_pages();
         out->kind = BP_EV_GPU_RESET;
         return true;
     default: return false;
@@ -597,9 +613,33 @@ static void add(PangoAttrList *l, PangoAttribute *a, uint32_t from, uint32_t to)
 
 static guint16 channel(uint32_t rgba, int shift) { return (guint16)((rgba >> shift & 255) * 257); }
 
+/* Una hoja que entra poco a poco en la ventana se pide igual en varios fotogramas seguidos. Verdadero si la
+ * ranura ya la tiene; si no, apunta la nueva. */
+static bool already_shaped(Slot *s, const uint8_t *text, size_t len, const BpRun *runs, size_t nruns,
+                           const BpPara *para) {
+    size_t styles = nruns * sizeof *runs, need = sizeof *para + styles + len;
+    if (s->input_len == need && !memcmp(s->input, para, sizeof *para) &&
+        (!styles || !memcmp(s->input + sizeof *para, runs, styles)) &&
+        (!len || !memcmp(s->input + sizeof *para + styles, text, len)))
+        return true;
+    if (need > s->input_cap) {
+        s->input_cap = need * 2;
+        s->input = g_realloc(s->input, s->input_cap);
+    }
+    memcpy(s->input, para, sizeof *para);
+    if (styles) memcpy(s->input + sizeof *para, runs, styles);
+    if (len) memcpy(s->input + sizeof *para + styles, text, len);
+    s->input_len = need;
+    return false;
+}
+
 void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs, size_t nruns,
               const BpPara *para, BpExtent *out) {
     Slot *s = &g.slots[slot % BP_SLOTS];
+    if (already_shaped(s, text, len, runs, nruns, para)) {
+        *out = s->extent;
+        return;
+    }
     PangoLayout *l = s->layout;
     PangoAttrList *attrs = pango_attr_list_new();
     for (size_t i = 0; i < nruns; i++) {
@@ -640,7 +680,8 @@ void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs,
     s->color = para->color;
     int width = 0;
     pango_layout_get_size(l, &width, NULL);
-    *out = (BpExtent){(uint32_t)PANGO_PIXELS_CEIL(width), (uint32_t)(lines * s->line), (uint32_t)lines};
+    s->extent = (BpExtent){(uint32_t)PANGO_PIXELS_CEIL(width), (uint32_t)(lines * s->line), (uint32_t)lines};
+    *out = s->extent;
 }
 
 uint32_t bp_lines(uint32_t slot, uint32_t *out, size_t cap) {
@@ -744,23 +785,42 @@ void bp_paint(uint32_t slot, float pad, uint32_t y0, uint32_t w, uint32_t h) {
     cairo_restore(g.cr);
 }
 
+static bool create_page(uint32_t page) {
+    SDL_Texture *t = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, (int)g.page_w,
+                                       (int)g.page_h);
+    if (!t) return false;
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST);
+    g.pages[page] = t;
+    return true;
+}
+
+/* Crear una página cuesta más de 1 ms, un fotograma entero de presupuesto: con la primera se crean todas, para
+ * que ninguna toque en mitad de un desplazamiento. Las que ya tienen ese tamaño sirven: una franja se sube entera
+ * antes de dibujarla, así que lo que quede de antes no se ve. */
 int32_t bp_page(uint32_t page, uint32_t w, uint32_t h) {
     if (!g.renderer) return 0;
     if (page >= BP_PAGES) return fail("bp_page", "página fuera de rango");
-    if (g.pages[page]) SDL_DestroyTexture(g.pages[page]);
-    g.pages[page] = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, (int)w, (int)h);
-    if (!g.pages[page]) return fail("SDL_CreateTexture", SDL_GetError());
-    SDL_SetTextureBlendMode(g.pages[page], SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-    SDL_SetTextureScaleMode(g.pages[page], SDL_SCALEMODE_NEAREST);
+    if (w != g.page_w || h != g.page_h) drop_pages();
+    g.page_w = w;
+    g.page_h = h;
+    if (!g.pages[page] && !create_page(page)) return fail("SDL_CreateTexture", SDL_GetError());
+    /* Si falta sitio para las demás, se vuelve a intentar cuando se pidan. */
+    for (uint32_t i = 0; i < BP_PAGES; i++)
+        if (!g.pages[i] && !create_page(i)) break;
     return 0;
 }
 
 void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (page >= BP_PAGES || !g.pages[page] || !g.scratch) return;
+    if (page >= BP_PAGES || !g.pages[page] || !g.scratch || !w) return;
     cairo_surface_flush(g.scratch);
-    SDL_Rect r = {(int)x, (int)y, (int)w, (int)h};
-    SDL_UpdateTexture(g.pages[page], &r, cairo_image_surface_get_data(g.scratch),
-                      cairo_image_surface_get_stride(g.scratch));
+    const uint8_t *pixels = cairo_image_surface_get_data(g.scratch);
+    int stride = cairo_image_surface_get_stride(g.scratch);
+    uint32_t rows = SDL_max(UPLOAD_BYTES / (w * 4), 1u);
+    for (uint32_t from = 0; from < h; from += rows) {
+        SDL_Rect r = {(int)x, (int)(y + from), (int)w, (int)SDL_min(rows, h - from)};
+        SDL_UpdateTexture(g.pages[page], &r, pixels + (size_t)from * (size_t)stride, stride);
+    }
 }
 
 /* ---- imágenes ---- */

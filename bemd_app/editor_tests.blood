@@ -76,6 +76,48 @@ test "teclado, cursor y pintado con SDL, Pango y OpenGL reales" {
     }
 }
 
+/// Lo que hace una tecla, menos apuntarla en el historial, que guarda una copia del texto.
+priv fn type_and_draw(mut e: Editor, at: u64) needs { Platform, bemd_render.Shaper, bemd_render.Painter } {
+    for i in 0..64u64 {
+        e.view.splice(mut e.doc, at + i, 0, "x", at + i + 1)
+        e.selection = bemd_core.Selection.at(at + i + 1)
+        e.render()
+    }
+    for i in 0..64u64 {
+        e.view.splice(mut e.doc, at + 63 - i, 1, "", at + 63 - i)
+        e.selection = bemd_core.Selection.at(at + 63 - i)
+        e.render()
+    }
+}
+
+/// Con las hojas ya pintadas.
+priv fn scroll_and_draw(mut e: Editor) needs { Platform, bemd_render.Shaper, bemd_render.Painter } {
+    for down in [90.0f32, 90.0, 0.0 - 90.0, 0.0 - 90.0] {
+        e.view.scroll_by(down)
+        e.render()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn draw_without_heap(mut e: Editor, at: u64) needs { Platform, bemd_render.Shaper, bemd_render.Painter } {
+    type_and_draw(mut e, at)
+    scroll_and_draw(mut e)
+}
+
+test "editar, componer y pintar una tecla no pide memoria, y desplazarse tampoco" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("memoria", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        let e = Editor.new("# Uno\n\nUn **párrafo** con `código` y [enlace](u).\n\n${std.text.repeat("Otro.\n\n", 60)}", .None, window_size())
+        let before = text_of(e)
+        // La primera vuelta deja hecha la memoria que las demás reutilizan.
+        type_and_draw(mut e, 10)
+        scroll_and_draw(mut e)
+        for _ in 0..3u64 { draw_without_heap(mut e, 10) }
+        assert text_of(e) == before
+        Platform.close()
+    }
+}
+
 test "guardar sin editar deja los bytes idénticos, y respeta enlaces y permisos" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("bemd")?
@@ -810,6 +852,135 @@ test "Ctrl+O salta a un título y Esc deja el cursor donde estaba" {
         write(mut s, "dos")
         tap(mut s, KEY_ESCAPE, 0)
         assert show_marked(s) == before && s.view.typing() == .Document
+        Platform.close()
+    }
+}
+
+test "Ctrl+V pega en la búsqueda, un solo renglón, y no toca el documento" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("pegar", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("Sal gorda\n\nca|sa\n\nun pingüino\n\notro pingüino\n")
+        let before = text_of(e)
+        e.render()
+        tap(mut e, 'f', MOD_CTRL)
+        assert set_clipboard("pingüino")
+        tap(mut e, 'v', MOD_CTRL)
+        assert e.view.query() == "pingüino" && e.view.typing() == .Search
+        assert show_marked(e).contains("un ^pingüino|\n") && text_of(e) == before
+
+        // Se añade a lo que ya había escrito.
+        for _ in 0..8u64 { tap(mut e, KEY_BACKSPACE, 0) }
+        write(mut e, "otro ")
+        tap(mut e, 'v', MOD_CTRL)
+        assert e.view.query() == "otro pingüino" && show_marked(e).contains("^otro pingüino|")
+
+        // Copiar un renglón entero suele arrastrar sus saltos de línea.
+        for (copied, query) in [("\r\n  \r\ngorda\r\ncasa\r\n", "gorda"), ("casa\n", "casa"), ("", ""), ("\n\n", "")] {
+            tap(mut e, KEY_ESCAPE, 0)
+            tap(mut e, 'f', MOD_CTRL)
+            assert set_clipboard(copied)
+            tap(mut e, 'v', MOD_CTRL)
+            assert e.view.query() == query && text_of(e) == before
+        }
+
+        // Un renglón enorme se corta sin partir una letra.
+        tap(mut e, KEY_ESCAPE, 0)
+        tap(mut e, 'f', MOD_CTRL)
+        assert set_clipboard("a${std.text.repeat("ñ", 5000)}")
+        tap(mut e, 'v', MOD_CTRL)
+        assert e.view.query().len() == 999 && text_of(e) == before
+
+        // En Lectura se busca igual.
+        tap(mut e, KEY_ESCAPE, 0)
+        e.set_mode(.Read)
+        tap(mut e, 'f', MOD_CTRL)
+        assert set_clipboard("gorda")
+        tap(mut e, 'v', MOD_CTRL)
+        assert e.view.query() == "gorda" && show_marked(e).starts_with("Sal ^gorda|") && text_of(e) == before
+
+        // Fuera de la búsqueda, pegar vuelve a ser del documento.
+        tap(mut e, KEY_ESCAPE, 0)
+        e.set_mode(.Live)
+        tap(mut e, 'v', MOD_CTRL)
+        assert text_of(e) == before
+        assert set_clipboard("fina")
+        tap(mut e, 'v', MOD_CTRL)
+        assert show_marked(e).starts_with("Sal gordafina|\n")
+        Platform.close()
+    }
+}
+
+/// Primera altura, de arriba abajo, en la que la paleta tiene el título que empieza en `at`.
+priv fn palette_row(e: Editor, x: f32, at: u64) -> f32 {
+    for y in 0..700u64 { if e.view.palette_at(e.doc, x, y.to_f32()) == .Some(at) { return y.to_f32() } }
+    -1.0
+}
+
+test "pulsar un título en la paleta salta a él, y el resto de la paleta no hace nada" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        for scale in [1.0f32, 1.25] {
+            assert Platform.open("paleta y ratón", 1100, 700, scale, HIDDEN | OFFSCREEN) == 0
+            let x = 550.0 * scale
+            let e = load_marked("# Uno\n\nA|\n\n## Dos\n\n${std.text.repeat("Un párrafo.\n\n", 60)}## Tres\n\n${std.text.repeat("Fin.\n\n", 60)}")
+            let before = show_marked(e)
+            let text = text_of(e)
+            let two = (text.find("## Dos") ?? 0) + 3
+            let three = (text.find("## Tres") ?? 0) + 3
+            e.render()
+            assert palette_row(e, x, two) < 0.0
+            tap(mut e, 'o', MOD_CTRL)
+
+            // Las filas van seguidas y en orden, y el filtro queda por encima de la primera.
+            let first = palette_row(e, x, 2)
+            let second = palette_row(e, x, two)
+            let third = palette_row(e, x, three)
+            assert first > 0.0 && second - first == third - second && second > first
+            assert e.view.palette_at(e.doc, x, third + (second - first)) is .None
+
+            // En el filtro no hay título: la paleta sigue abierta y el cursor en su sitio.
+            click(mut e, x, first - 10.0, 1)
+            assert e.view.typing() == .Palette && show_marked(e) == before
+
+            click(mut e, x, third + 4.0, 1)
+            assert e.view.typing() == .Document && e.selection == bemd_core.Selection.at(three)
+            assert e.view.caret_rect().y < 200.0 * scale && text_of(e) == text
+            // La segunda mitad de un doble clic no llega al texto que ha quedado debajo.
+            click(mut e, x, third + 4.0, 2)
+            assert e.selection == bemd_core.Selection.at(three)
+
+            // Con filtro, la fila es la del resultado y no la del documento.
+            tap(mut e, 'o', MOD_CTRL)
+            write(mut e, "dos")
+            let row = palette_row(e, x, two)
+            assert row == first && palette_row(e, x, three) < 0.0
+            click(mut e, x, row, 1)
+            assert e.selection == bemd_core.Selection.at(two) && e.view.typing() == .Document
+
+            // Fuera de la paleta, la cierra sin mover el cursor; el siguiente clic ya es del texto.
+            tap(mut e, 'o', MOD_CTRL)
+            click(mut e, x, 690.0 * scale, 1)
+            assert e.selection == bemd_core.Selection.at(two) && e.view.typing() == .Document
+            click(mut e, x, 690.0 * scale, 1)
+            assert e.selection != bemd_core.Selection.at(two)
+            Platform.close()
+        }
+    }
+}
+
+test "con la lista desplazada, pulsar una fila de la paleta lleva al título que se ve" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("paleta larga", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let text = ""
+        for i in 0..30u64 { text.push("## T${i + 10}\n\n") }
+        let e = Editor.new(text, .None, window_size())
+        e.render()
+        tap(mut e, 'o', MOD_CTRL)
+        for _ in 0..19u64 { tap(mut e, KEY_DOWN, 0) }
+        // Se ven del 11.º al 20.º, y cada título ocupa 8 bytes.
+        let top = palette_row(e, 550.0, 10 * 8 + 3)
+        assert top > 0.0 && palette_row(e, 550.0, 9 * 8 + 3) < 0.0 && palette_row(e, 550.0, 20 * 8 + 3) < 0.0
+        click(mut e, 550.0, top, 1)
+        assert e.selection.head == 10 * 8 + 3
         Platform.close()
     }
 }

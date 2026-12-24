@@ -20,6 +20,9 @@ pub const TOP_BAR: f32 = 36.0
 const TOP: f32 = 72.0
 const BOTTOM: f32 = 120.0
 const PAD: f32 = 6.0
+/// Alto máximo de cada franja de texto. Más bajas que `STRIP_HEIGHT`, para que un párrafo que asoma
+/// solo pinte y suba las líneas que se ven.
+const SLICE_HEIGHT: u32 = 160
 
 /// Un trozo de bloque que se compone de una vez.
 pub struct Leaf {
@@ -92,11 +95,12 @@ priv fn Leaf.fit(mut leaf: Leaf, extent: Extent, fills: Vec<Rect>) {
     while leaf.strips.len() < count { leaf.strips.push(.None) }
 }
 
-/// Altura de cada franja de la hoja: las líneas enteras que caben en `STRIP_HEIGHT`. Una franja
+/// Altura de cada franja de la hoja: las líneas enteras que caben en `SLICE_HEIGHT`. Una franja
 /// que corta una línea por la mitad pierde píxeles en el borde de sus letras.
 priv fn strip_step(leaf: Leaf) -> u32 {
     if leaf.whole { return std.num.max(leaf.height, 1) }
-    if leaf.line == 0 || leaf.line > STRIP_HEIGHT { STRIP_HEIGHT } else { STRIP_HEIGHT / leaf.line * leaf.line }
+    if leaf.line == 0 || leaf.line > STRIP_HEIGHT { return STRIP_HEIGHT }
+    std.num.max(SLICE_HEIGHT / leaf.line, 1) * leaf.line
 }
 
 /// Las hojas de un bloque de `bemd_core`. Siempre hay al menos una.
@@ -1817,6 +1821,22 @@ priv fn paint_label(mut l: Label, mut atlas: Atlas, mut cost: StageCost, scale: 
     }
     l.dirty = false
     true
+}
+
+/// Dónde empieza el texto del título cuya fila de la paleta hay bajo un punto. `.None` en el filtro y
+/// fuera de la paleta.
+pub fn View.palette_at(v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<u64> {
+    let p = v.palette
+    if !p.open || v.outline_stale || !contains(p.area, x, y) { return .None }
+    // Las mismas medidas que `Palette.update`.
+    let row = std.f32.round(PALETTE_ROW * v.ui_scale)
+    let b = hairline(v.ui_scale)
+    let top = p.area.y + std.f32.round(PALETTE_INPUT * v.ui_scale) + b
+    if y < top || y >= p.area.y + p.area.h - b { return .None }
+    let i = p.first + ((y - top) / row).to_u64()
+    if i >= p.hits.len() { return .None }
+    let h = v.headings[p.hits[i].index]
+    .Some(h.byte_offset + d.blocks.get(h.block_index).prefix)
 }
 
 /// Offset del archivo bajo un punto de la ventana.
