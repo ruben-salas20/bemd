@@ -1,0 +1,158 @@
+namespace bemd_core
+
+/// Los tramos como `[texto]Tono`; los marcadores, como `[texto]M`.
+priv fn painted(state: SyntaxState, text: str) -> str {
+    let s = state
+    let h = Highlighter.new()
+    let spans: Vec<SyntaxSpan> = []
+    h.scan(mut s, text, mut spans)
+    assert ordered(spans, text)
+    show_spans(spans, text)
+}
+
+priv fn show_spans(spans: Vec<SyntaxSpan>, text: str) -> str {
+    let out = ""
+    for s in spans {
+        let piece: view str = text[s.start.to_u64()..s.end.to_u64()]
+        let tone = match s.tone {
+            .Plain => "P"
+            .Keyword => "K"
+            .TypeConst => "T"
+            .String => "S"
+            .Number => "N"
+            .Function => "F"
+            .Comment => "C"
+            .Added => "A"
+            .Removed => "R"
+        }
+        out.push("[$piece]")
+        out.push(if s.marker { "M" } else { tone })
+    }
+    out
+}
+
+priv fn ordered(spans: Vec<SyntaxSpan>, text: str) -> bool {
+    let at: u32 = 0
+    for s in spans {
+        if s.start < at || s.end <= s.start || s.end.to_u64() > text.len() { return false }
+        if !text.is_char_boundary(s.start.to_u64()) || !text.is_char_boundary(s.end.to_u64()) { return false }
+        at = s.end
+    }
+    true
+}
+
+priv fn code(language: str, text: str) -> str { painted(SyntaxState.language(language), text) }
+priv fn front(text: str) -> str { painted(SyntaxState.frontmatter_block(), text) }
+
+test "cada lenguaje de pkg/syntax sale con sus tonos" {
+    assert code("blood", "pub fn main() -> u64 { 42 } // año") == "[pub]K[fn]K[main]F[u64]T[42]N[// año]C"
+    assert code("rust", "let s: Vec<u8> = f(\"ñ\", 1);") == "[let]K[Vec]T[u8]T[f]F[\"ñ\"]S[1]N"
+    assert code("c", "int x = 0x1f; /* n */") == "[int]T[0x1f]N[/* n */]C"
+    assert code("js", "const a = f('x') // y") == "[const]K[f]F['x']S[// y]C"
+    assert code("ts", "const a: string = null") == code("typescript", "const a: string = null")
+    assert code("py", "def f(x): return 'a' # b") == "[def]K[f]F[return]K['a']S[# b]C"
+    assert code("sh", "export A=\"b\" # c") == "[export]K[\"b\"]S[# c]C"
+    assert code("bash", "if true; then") == code("sh", "if true; then")
+    assert code("json", "{\"a\": \"b\", \"c\": 1, \"d\": true}") == "[\"a\"]T[\"b\"]S[\"c\"]T[1]N[\"d\"]T[true]T"
+    assert code("sql", "SELECT id FROM t WHERE a = 1 -- n") == "[SELECT]K[FROM]K[WHERE]K[1]N[-- n]C"
+}
+
+test "un campo no lleva color, y un lenguaje desconocido tampoco" {
+    assert code("rust", "a.campo") == ""
+    for name in ["", "go", "toml", "klingon", "text"] { assert code(name, "func main() { \"a\" } # x") == "" }
+}
+
+test "el lenguaje sale de lo que sigue a la valla" {
+    for info in ["rust", " Rust ", "RS", "rust,ignore", "rust title=\"a\"", "{.rust .numerado}", "rust{1,3}", "rust:src/a.rs"] {
+        assert code(info, "let a") == "[let]K"
+    }
+}
+
+test "las vallas son marcadores y cierran el lenguaje" {
+    let whole = SyntaxState.code_block()
+    assert painted(whole, "```rust\nlet a\n```") == "[```rust]M[let]K[```]M"
+    assert painted(whole, "~~~~ rust\r\nlet a\r\n~~~\r\n~~~~  \r\n") == "[~~~~ rust]M[let]K[~~~~  ]M"
+    assert painted(whole, "  ```yaml\n  a: 1\n  ```\n") == "[  ```yaml]M[a]T[  ```]M"
+    assert painted(whole, "```\nlet a\n```\n") == "[```]M[```]M"
+    assert painted(whole, "```rust\nlet a") == "[```rust]M[let]K"
+    // Con sangría no hay vallas ni lenguaje.
+    assert painted(whole, "    let a = 1\n    ```rust\n") == ""
+}
+
+test "un comentario de varias líneas sigue en la siguiente hoja" {
+    let text = "```rust\n/* uno\ndos */ let a = \"x\";\n```\n"
+    let want = painted(SyntaxState.code_block(), text)
+    assert want == "[```rust]M[/* uno]C[dos */]C[let]K[\"x\"]S[```]M"
+    // Partido en cada salto de línea y continuado con el mismo estado, sale lo mismo.
+    for cut in 1..text.len() {
+        let bytes: [u8] = text
+        if bytes[cut - 1] != '\n' { continue }
+        let s = SyntaxState.code_block()
+        let h = Highlighter.new()
+        let spans: Vec<SyntaxSpan> = []
+        h.scan(mut s, text[0..cut], mut spans)
+        let got = show_spans(spans, text[0..cut])
+        h.scan(mut s, text[cut..text.len()], mut spans)
+        got.push(show_spans(spans, text[cut..text.len()]))
+        assert got == want
+        assert s == SyntaxState {}
+    }
+}
+
+test "el diff distingue lo añadido, lo quitado y las cabeceras" {
+    let text = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n igual\n-viejo\n+nuevo\n"
+    assert code("diff", text) == "[--- a/x]C[+++ b/x]C[@@ -1,2 +1,2 @@]C[-viejo]R[+nuevo]A"
+    assert code("patch", "+uno\n+dos\n") == "[+uno]A[+dos]A"
+    // Dentro de un trozo, `--- ` es una línea quitada que empezaba por `-- `.
+    assert code("diff", "@@ -1 +1 @@\n--- nota\n+++ nota\n") == "[@@ -1 +1 @@]C[--- nota]R[+++ nota]A"
+}
+
+test "frontmatter: claves, cadenas, comentarios y separadores" {
+    assert front("---\nname: skill # nota\n\"a b\": 'it''s'\nurl: http://x#y\n---\n") == "[---]M[name]T[# nota]C[\"a b\"]T['it''s']S[url]T[---]M"
+    assert front("---\r\nname: \"añ\\\"o\" # fin\r\n---  \r\n") == "[---]M[name]T[\"añ\\\"o\"]S[# fin]C[---  ]M"
+    assert front("---\ntags: [uno, \"dos\", {k: v, 'm': 1}] # c\n---") == "[---]M[tags]T[\"dos\"]S[k]T['m']T[# c]C[---]M"
+    assert front("---\n# suelto\nvacio:\nm:\n  - tipo: b\n  - - \"x\"\n---") == "[---]M[# suelto]C[vacio]T[m]T[tipo]T[\"x\"]S[---]M"
+    // Lo que sigue al cierre ya no es YAML, y sin apertura no hay nada que colorear.
+    assert front("---\na: 1\n---\nb: 2\n") == "[---]M[a]T[---]M"
+    assert front("a: 1\n") == ""
+}
+
+test "los textos de varias líneas no se toman por claves" {
+    assert front("---\nd: >-  # c\n  usar: así\n\n  # no\nm: |\n  x: 1\nn: 2\n---") == "[---]M[d]T[# c]C[m]T[n]T[---]M"
+    assert front("---\nl:\n  - |\n    a: 1\n  - k: >\n      b: 1\n    c: 2\n---") == "[---]M[l]T[k]T[c]T[---]M"
+    assert front("---\nd: \"uno\n  dos: x\n  tres\" # c\ne: 1\n---") == "[---]M[d]T[\"uno]S[dos: x]S[tres\"]S[# c]C[e]T[---]M"
+    assert front("---\nd: usa esto\n  una frase: no\n---") == "[---]M[d]T[---]M"
+    assert front("---\nl: [a,\n  b: 1,\n  c]\nd: 1\n---") == "[---]M[l]T[b]T[d]T[---]M"
+    // El `---` cierra aunque quede una comilla abierta, como en `frontmatter_len`.
+    assert front("---\nd: \"uno\n---\n") == "[---]M[d]T[\"uno]S[---]M"
+}
+
+test "etiquetas, anclas y signos sueltos de YAML" {
+    assert code("yaml", "a: &x \"b\"\nc: !!str 'd'\ne: *x\nf: >= 1\ng: a#b\n--- # doc\n...") == "[a]T[\"b\"]S[c]T['d']S[e]T[f]T[g]T[---]M[# doc]C[...]M"
+    assert code("yml", "a: &x |\n  b: 1\nc: 1") == "[a]T[c]T"
+}
+
+test "ningún texto rompe los tramos" {
+    let bits = ["a", ":", " ", "\"", "'", "\\", "#", "-", "---", "[", "}", "{", "]", ",", "|", ">", "&", "!", "\n", "\r\n", "ñ", "👩‍👧", "```", "/*", "$$(", "@@ -1 +1 @@", "\t", "~~~"]
+    let seed: u64 = 7
+    let names = ["blood", "rust", "tsx", "py", "sh", "json", "c", "sql", "diff", "yaml"]
+    for n in 0..1500u64 {
+        let text = ""
+        for _ in 0..14 {
+            seed = (seed * 48271) % 2147483647
+            text.push(bits[seed % bits.len()])
+        }
+        let _ = code(names[n % names.len()], text)
+        let _ = front("---\n$text")
+        let _ = painted(SyntaxState.code_block(), "```${names[n % names.len()]}\n$text")
+    }
+}
+
+test "un texto que no es UTF-8 se queda sin color" {
+    let bad: Vec<u8> = ['l', 'e', 't', 255]
+    let h = Highlighter.new()
+    let s = SyntaxState.language("rust")
+    let spans: Vec<SyntaxSpan> = []
+    h.scan(mut s, bad, mut spans)
+    assert spans.len() == 0
+}

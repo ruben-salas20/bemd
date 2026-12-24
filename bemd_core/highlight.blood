@@ -1,0 +1,307 @@
+/// Colores del código, del diff y del YAML, línea a línea.
+///
+/// Los lenguajes los reconoce `pkg/syntax`: Blood, Rust, JavaScript y TypeScript, Python, shell,
+/// JSON, C, SQL y diff. El YAML se analiza aquí, porque ese paquete no lo conoce. Un bloque en
+/// cualquier otro lenguaje se queda sin colorear.
+namespace bemd_core
+
+/// Los tonos de la sección 2.1 de docs/DESIGN.md.
+@derive(Copy, Eq, Show)
+pub enum SyntaxTone { Plain, Keyword, TypeConst, String, Number, Function, Comment, Added, Removed }
+
+/// `[start, end)` son bytes del texto analizado.
+@derive(Copy, Eq)
+pub struct SyntaxSpan {
+    pub start: u32
+    pub end: u32
+    pub tone: SyntaxTone
+    /// Sintaxis de Markdown (una valla, el `---` del frontmatter): va en `marcador`, sin mirar `tone`.
+    pub marker: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum SyntaxMode { Plain, Lexer, Yaml }
+
+/// Lo que hay que saber de las líneas anteriores para colorear la siguiente. Si tras una edición
+/// una línea acaba en el mismo estado que antes, las que siguen conservan sus colores.
+@derive(Copy, Eq)
+pub struct SyntaxState {
+    priv mode: SyntaxMode = .Plain
+    priv lexer: syntax.Lexer = syntax.start("")
+    /// La próxima línea abre el bloque: una valla o el `---` del frontmatter.
+    priv opening: bool = false
+    priv frontmatter: bool = false
+    /// Signo y longitud de la valla abierta; 0 si no hay.
+    priv fence: u8 = 0
+    priv fence_len: u64 = 0
+    // Solo YAML.
+    /// Dentro de un texto `|` o `>`, la sangría mínima de sus líneas; 0 fuera.
+    priv folded: u64 = 0
+    /// Comilla que falta por cerrar, o 0.
+    priv quote: u8 = 0
+    /// Corchetes y llaves abiertos.
+    priv flow: u64 = 0
+}
+
+/// Un bloque de código entero, con sus vallas: el lenguaje sale de la primera. Sin valla es código
+/// con sangría, que no se colorea.
+pub fn SyntaxState.code_block() -> SyntaxState { SyntaxState { opening: true } }
+
+/// El frontmatter, con sus dos `---`.
+pub fn SyntaxState.frontmatter_block() -> SyntaxState { SyntaxState { mode: .Yaml, opening: true, frontmatter: true } }
+
+/// Código sin vallas. `info` es lo que sigue a la valla: `rust`, `js title="a"` o `{.python}`.
+pub fn SyntaxState.language(info: [u8]) -> SyntaxState {
+    let from = skip_gap(info, 0, info.len())
+    if from < info.len() && info[from] == '{' { from += 1 }
+    if from < info.len() && info[from] == '.' { from += 1 }
+    let to = from
+    while to < info.len() && !is_gap(info[to]) && info[to] != ',' && info[to] != ':' && info[to] != '{' && info[to] != '}' { to += 1 }
+    let name = std.text.from_utf8_lossy(info[from..to])
+    if name.eq_ignore_ascii_case("yaml") || name.eq_ignore_ascii_case("yml") { return SyntaxState { mode: .Yaml } }
+    let lexer = syntax.start(name)
+    SyntaxState { mode: if lexer.language == .Plain { .Plain } else { .Lexer }, lexer }
+}
+
+/// Memoria reutilizable del coloreado.
+pub struct Highlighter {
+    priv text: str
+    priv found: Vec<syntax.Span>
+}
+
+pub fn Highlighter.new() -> Highlighter { Highlighter { text: "", found: [] } }
+
+/// Deja en `out` los tramos con color de `text`, ordenados y sin solaparse. Lo que no aparece va
+/// en el color del bloque. `text` son líneas enteras; las siguientes se colorean con otra llamada
+/// que reciba el mismo `state`.
+pub fn Highlighter.scan(mut h: Highlighter, mut state: SyntaxState, text: [u8], mut out: Vec<SyntaxSpan>) {
+    out.clear()
+    // `pkg/syntax` pide `str`. Un texto que no es UTF-8 se queda sin colorear.
+    h.text.clear()
+    let valid = try {
+        h.text.push_utf8(text)?
+        true
+    } catch { std.Malformed { .. } => false }
+    if !valid { return }
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if state.edge(text, start, end) {
+            if end > start { out.push(SyntaxSpan { start: start.to_u32(), end: end.to_u32(), tone: .Plain, marker: true }) }
+            continue
+        }
+        match state.mode {
+            .Plain => {}
+            .Lexer => {
+                let line: view str = h.text[start..end]
+                syntax.lex_line(mut state.lexer, line, mut h.found)
+                for f in h.found {
+                    push_tone(mut out, start + f.start, start + f.end, tone_of(state.lexer.language, f.tone))
+                }
+            }
+            .Yaml => { state.yaml_line(text, start, end, mut out) }
+        }
+    }
+}
+
+/// Une los tramos seguidos del mismo tono.
+priv fn push_tone(mut out: Vec<SyntaxSpan>, start: u64, end: u64, tone: SyntaxTone) {
+    if tone == .Plain || start == end { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].end.to_u64() == start && out[n - 1].tone == tone && !out[n - 1].marker {
+        out[n - 1].end = end.to_u32()
+        return
+    }
+    out.push(SyntaxSpan { start: start.to_u32(), end: end.to_u32(), tone })
+}
+
+priv fn tone_of(language: syntax.Lang, tone: syntax.Tone) -> SyntaxTone {
+    match tone {
+        .Keyword => .Keyword
+        .Type | .Constant => .TypeConst
+        // En JSON es una clave, como las de YAML; en los demás, `.campo`.
+        .Property => if language == .Json { .TypeConst } else { .Plain }
+        .StringLit => .String
+        .Number => .Number
+        .Function => .Function
+        // `Info` son las cabeceras de un diff.
+        .Comment | .Info => .Comment
+        .Addition => .Added
+        .Deletion => .Removed
+        .Plain | .Space | .Parameter | .Variable | .Operator | .Punctuation => .Plain
+    }
+}
+
+/// La línea abre o cierra el bloque.
+priv fn SyntaxState.edge(mut s: SyntaxState, text: [u8], start: u64, end: u64) -> bool {
+    if s.frontmatter {
+        let dashes = is_yaml_mark(text, start, end, '-') && skip_gap(text, start + 3, end) == end
+        if s.opening {
+            s.opening = false
+            if !dashes { s = SyntaxState {} }
+        } else if dashes {
+            s = SyntaxState {}
+        }
+        return dashes
+    }
+    if !s.opening && s.fence == 0 { return false }
+    let i = start
+    while i < end && text[i] == ' ' { i += 1 }
+    let run = i
+    while run < end && text[run] == text[i] { run += 1 }
+    let is_fence = i - start <= 3 && run - i >= 3 && (text[i] == '`' || text[i] == '~')
+    if s.opening {
+        s.opening = false
+        if !is_fence { return false }
+        s = SyntaxState { fence: text[i], fence_len: run - i, ..SyntaxState.language(text[run..end]) }
+        return true
+    }
+    if !is_fence || text[i] != s.fence || run - i < s.fence_len || skip_gap(text, run, end) < end { return false }
+    s = SyntaxState {}
+    true
+}
+
+// ---- YAML ----
+
+priv fn is_gap(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn skip_gap(text: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && is_gap(text[i]) { i += 1 }
+    i
+}
+
+/// `---` o `...` al principio de la línea, seguidos de un espacio o de nada.
+priv fn is_yaml_mark(text: [u8], start: u64, end: u64, c: u8) -> bool {
+    end - start >= 3 && text[start] == c && text[start + 1] == c && text[start + 2] == c && (end - start == 3 || is_gap(text[start + 3]))
+}
+
+priv fn SyntaxState.yaml_line(mut s: SyntaxState, text: [u8], start: u64, end: u64, mut out: Vec<SyntaxSpan>) {
+    if is_yaml_mark(text, start, end, '-') || is_yaml_mark(text, start, end, '.') {
+        s.folded = 0
+        s.quote = 0
+        s.flow = 0
+        out.push(SyntaxSpan { start: start.to_u32(), end: start.to_u32() + 3, tone: .Plain, marker: true })
+        s.yaml_nodes(text, start + 3, end, 0, false, mut out)
+        return
+    }
+    let i = skip_gap(text, start, end)
+    if i == end { return }
+    if s.quote != 0 {
+        let close = yaml_quote_end(text, i, end, s.quote)
+        push_tone(mut out, i, if close == 0 { end } else { close }, .String)
+        if close == 0 { return }
+        s.quote = 0
+        s.yaml_nodes(text, close, end, 0, false, mut out)
+        return
+    }
+    if s.folded > 0 {
+        if i - start >= s.folded { return }
+        s.folded = 0
+    }
+    let column = i - start
+    while s.flow == 0 && text[i] == '-' && (i + 1 == end || is_gap(text[i + 1])) {
+        column = i - start
+        i = skip_gap(text, i + 1, end)
+        if i == end { return }
+    }
+    let before = i
+    // La clave, si la hay, está más a la derecha que el guion de su elemento.
+    let keyed = s.flow == 0 && s.key_close(text, i, end) > i
+    s.yaml_nodes(text, i, end, if keyed { before - start } else { column }, true, mut out)
+}
+
+/// Colorea desde `from` hasta el final de la línea. `column` es la sangría del nodo que contiene
+/// lo que se lee, y `key` dice que ahí puede empezar una clave.
+priv fn SyntaxState.yaml_nodes(mut s: SyntaxState, text: [u8], from: u64, end: u64, column: u64, key: bool, mut out: Vec<SyntaxSpan>) {
+    let i = from
+    let may_key = key
+    while i < end {
+        let c = text[i]
+        if is_gap(c) {
+            i += 1
+        } else if c == '#' && (i == 0 || text[i - 1] <= ' ') {
+            push_tone(mut out, i, end, .Comment)
+            return
+        } else if may_key && s.key_close(text, i, end) > i {
+            let close = s.key_close(text, i, end)
+            push_tone(mut out, i, close, .TypeConst)
+            i = skip_gap(text, close, end) + 1
+            may_key = false
+        } else if c == '"' || c == '\'' {
+            let close = yaml_quote_end(text, i + 1, end, c)
+            push_tone(mut out, i, if close == 0 { end } else { close }, .String)
+            if close == 0 {
+                s.quote = c
+                return
+            }
+            i = close
+            may_key = false
+        } else if c == '[' || c == '{' {
+            s.flow += 1
+            i += 1
+            may_key = true
+        } else if s.flow > 0 && (c == ']' || c == '}' || c == ',') {
+            if c != ',' { s.flow -= 1 }
+            i += 1
+            may_key = c == ','
+        } else if c == '&' || c == '!' {
+            // Un ancla o una etiqueta: el valor viene detrás.
+            while i < end && !is_gap(text[i]) && !(s.flow > 0 && is_flow_mark(text[i])) { i += 1 }
+        } else if s.flow == 0 && (c == '|' || c == '>') && is_block_header(text, i + 1, end) {
+            s.folded = column + 1
+            while i < end && !is_gap(text[i]) { i += 1 }
+        } else {
+            // Texto sin comillas: dentro no hay cadenas ni corchetes.
+            while i < end && !(text[i] == '#' && is_gap(text[i - 1])) && !(s.flow > 0 && is_flow_mark(text[i])) { i += 1 }
+            may_key = false
+        }
+    }
+}
+
+priv fn is_flow_mark(c: u8) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+
+/// Tras `|` o `>` solo caben un signo y un número, y después un comentario.
+priv fn is_block_header(text: [u8], from: u64, end: u64) -> bool {
+    let i = from
+    while i < end && (text[i] == '+' || text[i] == '-' || text[i] >= '0' && text[i] <= '9') { i += 1 }
+    let rest = skip_gap(text, i, end)
+    rest == end || rest > i && text[rest] == '#'
+}
+
+/// Final de la clave que empieza en `from`, o `from` si no lo es. Fuera de `{ }`, una clave sin
+/// comillas no lleva espacios: así no se confunde con una frase que tenga dos puntos.
+priv fn SyntaxState.key_close(s: SyntaxState, text: [u8], from: u64, end: u64) -> u64 {
+    let c = text[from]
+    if c == '"' || c == '\'' {
+        let close = yaml_quote_end(text, from + 1, end, c)
+        if close == 0 { return from }
+        let colon = skip_gap(text, close, end)
+        return if colon < end && text[colon] == ':' && (s.flow > 0 || colon + 1 == end || is_gap(text[colon + 1])) { close } else { from }
+    }
+    if c == '#' || c == '&' || c == '!' || is_flow_mark(c) { return from }
+    for i in from..end {
+        if text[i] == ':' && (i + 1 == end || is_gap(text[i + 1]) || s.flow > 0 && is_flow_mark(text[i + 1])) { return i }
+        if s.flow == 0 && is_gap(text[i]) { return from }
+        if s.flow > 0 && (is_flow_mark(text[i]) || text[i] == '#' && is_gap(text[i - 1])) { return from }
+    }
+    from
+}
+
+/// Detrás de la comilla que cierra, o 0 si no está en la línea.
+priv fn yaml_quote_end(text: [u8], from: u64, end: u64, quote: u8) -> u64 {
+    let i = from
+    while i < end {
+        if quote == '"' && text[i] == '\\' {
+            i += 2
+            continue
+        }
+        if text[i] == quote {
+            if quote == '"' || i + 1 == end || text[i + 1] != quote { return i + 1 }
+            i += 1
+        }
+        i += 1
+    }
+    0
+}

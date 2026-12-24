@@ -1,0 +1,260 @@
+/// Imágenes PNG, tablas y superíndices con Cairo, Pango y OpenGL ES reales.
+namespace bemd_app
+
+const H1_PNG: str = "bemd_app/reference/h1.png"
+
+/// Lo que devuelve C para una ruta: `< 0` si no la acepta. `out` queda siempre escrito.
+priv fn load_code(path: [u8]) -> i32 needs { Platform, std.test.Asserts } {
+    let w: u32 = 7
+    let h: u32 = 7
+    let id = Platform.image_load(path, mut w, mut h)
+    if id < 0 { assert w == 0 && h == 0 && last_error().starts_with("imagen: ") } else { assert w > 0 && h > 0 }
+    id
+}
+
+priv fn loaded(path: str) -> Image needs { Platform, std.test.Asserts } {
+    let found = load_image(path)
+    assert found.is_some()
+    found ?? Image { id: -1, width: 0, height: 0 }
+}
+
+priv fn picture_now(dir: std.r#test.TempDir) -> Picture needs { Platform, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.compress.deflate.Error } {
+    let file = dir.join("imagen.png")?
+    assert Platform.snapshot(file) == 0
+    decode_png(std.sys.Fs.read(file)?)?
+}
+
+/// `0xRRGGBBFF`, como la paleta.
+priv fn color_at(p: Picture, x: u64, y: u64) -> u32 {
+    let i = (y * p.width + x) * 3
+    p.rgb[i].to_u32() << 24 | p.rgb[i + 1].to_u32() << 16 | p.rgb[i + 2].to_u32() << 8 | 255
+}
+
+/// Rectángulo mínimo que contiene los píxeles de `color`.
+priv fn area_of(p: Picture, color: u32) -> Box {
+    let b = Box { x: p.width, y: p.height }
+    let (right, bottom) = (0u64, 0u64)
+    for y in 0..p.height {
+        for x in 0..p.width {
+            if color_at(p, x, y) != color { continue }
+            b.x = std.num.min(b.x, x)
+            b.y = std.num.min(b.y, y)
+            right = std.num.max(right, x + 1)
+            bottom = y + 1
+            b.count += 1
+        }
+    }
+    if b.count == 0 { Box {} } else { Box { w: right - b.x, h: bottom - b.y, ..b } }
+}
+
+test "carga un PNG local sin ventana, y repetir da el mismo número" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let real = decode_png(std.sys.Fs.read(H1_PNG)?)?
+        let a = loaded(H1_PNG)
+        assert a.id >= 0 && a.width.to_u64() == real.width && a.height.to_u64() == real.height
+        assert load_image(H1_PNG) == .Some(a)
+        let b = loaded("bemd_app/reference/cita.png")
+        assert b.id != a.id
+
+        // Un número no pasa a otra imagen: tras vaciar la caché es nuevo.
+        Platform.image_clear_cache()
+        let c = loaded(H1_PNG)
+        assert c.id != a.id && c.id != b.id && c.width == a.width
+        Platform.image_clear_cache()
+    }
+}
+
+test "rechaza lo que no existe, no es PNG, no es local o es gigante" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let png = std.sys.Fs.read(H1_PNG)?
+        assert load_code(dir.join("no-existe.png")?) < 0
+        assert load_code(dir.path()) < 0
+        assert load_code("") < 0 && load_code("a\0b.png") < 0 && load_code("/dev/zero") < 0
+
+        for url in ["https://e.org/a.png", "HTTP://e.org/a.png", "file:///tmp/a.png", "data:image/png;base64,iVBORw0KGgo=", "//e.org/a.png"] {
+            assert load_code(url) < 0
+            assert last_error() == "imagen: solo se abren archivos locales"
+        }
+
+        let file = dir.join("falso.png")?
+        for text in ["", "hola", "\u{89}PNG\r\n", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"/>"] {
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            assert load_code(file) < 0
+        }
+        // Cortado a la mitad, o con la cabecera cambiada.
+        for keep in [8u64, 24, 40, png.len() / 2] {
+            std.sys.Fs.write(file, png.slice(0, keep))?
+            assert load_code(file) < 0
+        }
+        for (at, value) in [(1u64, 0x4au8), (12, 0x58), (18, 0x20), (22, 0x20), (29, 0)] {
+            let bad = png.slice(0, png.len())
+            bad[at] = if bad[at] == value { value + 1 } else { value }
+            std.sys.Fs.write(file, bad)?
+            assert load_code(file) < 0
+        }
+        // 8193 de ancho: se rechaza por la cabecera, sin decodificar.
+        let wide = png.slice(0, png.len())
+        wide[18] = 0x20
+        wide[19] = 0x01
+        std.sys.Fs.write(file, wide)?
+        assert load_code(file) < 0 && last_error() == "imagen: pasa de 8192 píxeles de lado"
+
+        // Con dos puntos en el nombre, una ruta normal sigue siendo local.
+        let colon = dir.join("a:b.png")?
+        std.sys.Fs.write(colon, png.slice(0, png.len()))?
+        assert load_code(colon) >= 0
+        Platform.image_clear_cache()
+    }
+}
+
+test "si el archivo cambia, la imagen es otra; y la caché descarta la menos usada" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.png")?
+        std.sys.Fs.write(file, std.sys.Fs.read(H1_PNG)?)?
+        let first = load_code(file)
+        assert load_code(file) == first
+        // Otra imagen con el mismo nombre, puesta de golpe como hace un guardado.
+        std.os.replace_file_bytes_with_mode(file, std.sys.Fs.read("bemd_app/reference/cita.png")?, .RenameOnly, 0o600)?
+        let second = load_code(file)
+        assert second > first
+
+        let png = std.sys.Fs.read("bemd_app/reference/cita.png")?
+        let kept = load_code(H1_PNG)
+        for i in 0..40u64 {
+            let other = dir.join("$i.png")?
+            std.sys.Fs.write(other, png.slice(0, png.len()))?
+            assert load_code(other) >= 0
+            assert load_code(H1_PNG) == kept
+        }
+        assert load_code(file) != second
+        Platform.image_clear_cache()
+    }
+}
+
+test "una imagen se dibuja en su sitio, en el orden de la lista y al tamaño pedido" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert Platform.open("imagen", 1200, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        defer Platform.close()
+        let real = decode_png(std.sys.Fs.read(H1_PNG)?)?
+        let image = loaded(H1_PNG)
+
+        // A su tamaño, píxel a píxel.
+        let (w, h) = (image.width.to_f32(), image.height.to_f32())
+        let whole = bemd_render.image_draw(image.id, 20.0, 30.0, w, h)
+        Platform.draw([whole], bemd_render.VACIO)
+        let shown = picture_now(dir)?
+        let off: u64 = 0
+        for y in 0..real.height { for x in 0..real.width { if color_at(shown, 20 + x, 30 + y) != color_at(real, x, y) { off += 1 } } }
+        assert off == 0
+
+        // `image_draw` directo da lo mismo, y lo que va detrás en la lista queda encima.
+        Platform.draw([], bemd_render.VACIO)
+        Platform.image_draw(image.id, 20.0, 30.0, w, h)
+        assert std.slice.eq(picture_now(dir)?.rgb.view_of(), shown.rgb.view_of())
+        Platform.draw([whole, bemd_render.Draw { color: bemd_render.CARMESI, x: 20.0, y: 30.0, w: 50.0, h: 40.0 }], bemd_render.VACIO)
+        let covered = picture_now(dir)?
+        assert color_at(covered, 25, 35) == bemd_render.CARMESI && color_at(covered, 80, 35) == color_at(shown, 80, 35)
+
+        // Reducida a la columna: ocupa justo su rectángulo y conserva la proporción.
+        let (sw, sh) = bemd_render.image_size(image.width, image.height, 720.0, 1.0)
+        assert sw == 720.0 && sh == std.f32.round(720.0 * h / w)
+        Platform.draw([bemd_render.image_draw(image.id, 100.0, 50.0, sw, sh)], 0x00ff00ff)
+        let small = picture_now(dir)?
+        assert color_at(small, 99, 60) == 0x00ff00ff && color_at(small, 820, 60) == 0x00ff00ff && color_at(small, 110, 49) == 0x00ff00ff
+        assert color_at(small, 100, 50) == color_at(real, 0, 0) && color_at(small, 819, 50 + sh.to_u64() - 1) == color_at(real, real.width - 1, real.height - 1)
+        assert color_at(small, 110, 50 + sh.to_u64()) == 0x00ff00ff
+
+        // Un número que ya no vale, o un tamaño imposible, no dibuja ni rompe nada.
+        Platform.image_clear_cache()
+        Platform.draw([whole, bemd_render.image_draw(9999, 0.0, 0.0, 10.0, 10.0)], bemd_render.VACIO)
+        assert color_at(picture_now(dir)?, 400, 200) == 0x0a0a0aff
+        let again = loaded(H1_PNG)
+        for bad in [0.0f32, -5.0, std.f32.NAN] { Platform.image_draw(again.id, 0.0, 0.0, bad, 10.0) }
+        Platform.image_draw(again.id, 0.0, 0.0, 1.0e7, 1.0e7)
+    }
+}
+
+const TABLE: str = """
+| Nombre | Descripción larga | Precio |
+|:-------|:-----------------:|-------:|
+| Ñandú | Un texto que **no cabe** en una sola línea de su columna, así que se parte en varias y cada una queda centrada, con `código` y una nota[^1] | 1,50 € |
+|  | celda vacía a la izquierda | 1 000 € |
+"""
+
+test "una tabla real: columnas dentro de la página, texto alineado y nada fuera de su celda" {
+    provide { std.sys.Host, std.os.Libc, Platform, PangoShaper, SdlPainter } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert Platform.open("tabla", 900, 400, 1.25, HIDDEN | OFFSCREEN) == 0
+        defer Platform.close()
+        let text = TABLE.trim()
+        let t = bemd_render.TableLayout.new()
+        assert t.parse(text) && t.rows() == 3 && t.columns() == 3
+        t.layout(text, 900.0, 1.25)
+        assert t.width() <= 900.0 && t.row_height(1) > t.row_height(2)
+
+        // La página empieza sucia: pintar una fila tiene que cubrir su franja entera.
+        let width: u32 = 915
+        Platform.shape(bemd_render.SLOT_LEAF, std.text.repeat("█", 3000), [], bemd_render.Para { font: bemd_render.MONO, size: 20.0, line: 20.0, width: 915.0 }, mut bemd_render.Extent {})
+        assert Platform.page(0, width, 1024) == 0
+        Platform.paint(bemd_render.SLOT_LEAF, 0.0, 0, width, 600)
+        Platform.upload(0, 0, 0, width, 600)
+
+        let draws: Vec<bemd_render.Draw> = []
+        t.emit(100.0, 40.0, mut draws)
+        for row in 0..t.rows() {
+            let top = t.row_top(row)
+            t.paint_row(text, row, 0, top.to_u32(), width)
+            draws.push(bemd_render.Draw { page: 0, sy: top, x: 92.0, y: 40.0 + top, w: width.to_f32(), h: t.row_height(row) })
+        }
+        let tasks: Vec<bemd_render.TaskCheckbox> = []
+        bemd_render.task_checkboxes("- [ ] a\n- [x] b\n", mut tasks)
+        tasks[0].place(140.0, 400.0, 1.25).emit(mut draws)
+        tasks[1].place(180.0, 400.0, 1.25).emit(mut draws)
+        Platform.draw(draws, bemd_render.VACIO)
+        let p = picture_now(dir)?
+
+        let rule = area_of(p, bemd_render.COAGULO)
+        assert rule.x == 100 && rule.w == t.width().to_u64() && rule.h == 1
+        // La última columna termina donde la tabla, y a su derecha no hay nada.
+        let ink: u64 = 0
+        for y in 40..40 + t.height().to_u64() {
+            for x in 0..p.width {
+                let c = color_at(p, x, y)
+                if (c >> 24) > 60 && c != bemd_render.COAGULO { ink = std.num.max(ink, x) }
+            }
+        }
+        let edge = 100 + t.width().to_u64()
+        assert ink < edge && ink + 6 > edge
+    }
+}
+
+test "el superíndice sube el texto sin cambiar el alto de la línea" {
+    provide { std.sys.Host, std.os.Libc, Platform, PangoShaper, SdlPainter } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert Platform.open("nota", 200, 100, 1.0, HIDDEN | OFFSCREEN) == 0
+        defer Platform.close()
+        let para = bemd_render.Para { font: bemd_render.SERIF, size: 18.0, line: 30.0 }
+        let boxes: Vec<Box> = []
+        for flags in [0u32, bemd_render.SUPERSCRIPT] {
+            let run = bemd_render.Run { from: 0, to: 1, font: bemd_render.SERIF, size: 12.0, color: 0xffffffff, flags, line_color: 0 }
+            let extent = bemd_render.Shaper.shape(bemd_render.SLOT_LEAF, "■", [run], para)
+            assert extent.height == 30 && extent.lines == 1
+            assert Platform.page(0, 100, 30) == 0
+            Platform.paint(bemd_render.SLOT_LEAF, 0.0, 0, 100, 30)
+            Platform.upload(0, 0, 0, 100, 30)
+            Platform.draw([bemd_render.Draw { page: 0, x: 0.0, y: 0.0, w: 100.0, h: 30.0 }], 0x000000ff)
+            boxes.push(area_of(picture_now(dir)?, 0xffffffff))
+        }
+        assert boxes[0].count > 0 && boxes[1].h == boxes[0].h
+        let rise = boxes[0].y - boxes[1].y
+        assert rise >= 5 && rise <= 7
+    }
+}

@@ -1,0 +1,342 @@
+namespace bemd_render
+
+/// Cada letra mide 10 píxeles, y el texto se parte por donde toque al llenar el ancho.
+priv layer LetterShaper: Shaper {
+    fn shape(slot: u32, text: [u8], runs: [Run], para: Para) -> Extent {
+        let letters: u32 = 0
+        for c in text { if (c & 0xc0) != 0x80 { letters += 1 } }
+        let fit = if para.width > 0.0 { std.num.max((para.width / 10.0).to_u32(), 1) } else { std.num.max(letters, 1) }
+        let lines = std.num.max((letters + fit - 1) / fit, 1)
+        Extent { width: std.num.min(letters, fit) * 10, height: lines * para.line.to_u32(), lines }
+    }
+    fn caret(slot: u32, at: u32) -> Rect { Rect {} }
+    fn hit(slot: u32, x: f32, y: f32) -> u32 { 0 }
+    fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>) {
+        out.push(Rect { x: from.to_f32() * 10.0, y: 0.0, w: (to - from).to_f32() * 10.0, h: 26.0 })
+    }
+    fn lines(slot: u32, count: u32, mut out: Vec<u32>) {
+        out.clear()
+        for _ in 0..count { out.push(0) }
+    }
+}
+
+// ---- Código ----
+
+test "los tonos del código son los de la sección 2.1" {
+    assert syntax_color(.Keyword) == 0xff5a6cff
+    assert syntax_color(.TypeConst) == 0xd1bc8cff
+    assert syntax_color(.String) == 0xe0876cff
+    assert syntax_color(.Number) == 0xc98aa0ff
+    assert syntax_color(.Function) == 0xf2f2f2ff
+    assert syntax_color(.Comment) == 0x9a958dff
+    assert syntax_color(.Plain) == 0xd8d5cfff
+    assert syntax_color(.Added) == 0x8fb573ff
+    assert syntax_color(.Removed) == 0xff5a6cff
+}
+
+test "solo los comentarios van en cursiva, y las vallas en marcador" {
+    let h = bemd_core.Highlighter.new()
+    let s = bemd_core.SyntaxState.code_block()
+    let spans: Vec<bemd_core.SyntaxSpan> = []
+    h.scan(mut s, "```rust\nlet a // b\n```", mut spans)
+    let runs: Vec<Run> = []
+    syntax_runs(block_style(.Code).para, spans, mut runs)
+    assert [r.color for r in runs] == [MARCADOR, ENLACE, CENIZA, MARCADOR]
+    assert [r.flags for r in runs] == [0u32, 0, ITALIC, 0]
+    assert runs[1].from == 8 && runs[1].to == 11 && runs[1].font == MONO
+
+    // En el frontmatter, los valores conservan el color del bloque.
+    let f = bemd_core.SyntaxState.frontmatter_block()
+    h.scan(mut f, "---\na: b # c\n---", mut spans)
+    runs.clear()
+    syntax_runs(block_style(.Frontmatter).para, spans, mut runs)
+    assert [r.color for r in runs] == [MARCADOR, CLAVE_YAML, CENIZA, MARCADOR]
+    assert block_style(.Frontmatter).para.color == 0xc9c5beff
+}
+
+// ---- Notas al pie ----
+
+priv fn notes_in(text: str) -> Vec<FootnoteSpan> {
+    let scanner = bemd_core.InlineScanner.new()
+    let spans: Vec<bemd_core.InlineSpan> = []
+    scanner.scan_leaf(text, mut spans)
+    let out: Vec<FootnoteSpan> = []
+    footnotes(text, spans, mut out)
+    out
+}
+
+/// `llamada` o `=definición`, separadas por espacios.
+priv fn notes_shown(text: str) -> str {
+    let out = ""
+    for n in notes_in(text) {
+        if out.len() > 0 { out.push(" ") }
+        if n.definition { out.push("=") }
+        out.push(text[n.id_from..n.id_to])
+        let whole: view str = text[n.from..n.to]
+        assert whole.starts_with("[^") && whole.ends_with(if n.definition { "]:" } else { "]" })
+    }
+    out
+}
+
+test "llamadas y definiciones de notas al pie" {
+    assert notes_shown("dato[^1], **otro[^año]** y [^1][^2]") == "1 año 1 2"
+    assert notes_shown("[^1]: texto") == "=1"
+    assert notes_shown("  [^1]: ver [^2]\n[^b]: y `[^3]`") == "=1 2 =b"
+    assert notes_shown("a [^1]: b") == "1"
+    // Ni en código, ni escapada, ni con espacios, ni vacía, ni un enlace.
+    assert notes_shown("`[^1]` \\[^2] [^a b] [^] [^1](u)") == ""
+    assert notes_shown("    [^1]: código") == "1"
+    for text in ["", "[", "[^", "[^]: a", "[^1]", "[^1] :", "[^a b]: c"] { assert footnote_definition(text) == .None }
+}
+
+test "la llamada va en superíndice, en enlace y sin subrayar" {
+    let text = "a[^12] [b](u)"
+    let scanner = bemd_core.InlineScanner.new()
+    let spans: Vec<bemd_core.InlineSpan> = []
+    scanner.scan_leaf(text, mut spans)
+    let notes: Vec<FootnoteSpan> = []
+    footnotes(text, spans, mut notes)
+    mark_footnotes(notes, mut spans)
+    let para = block_style(.Paragraph).para
+    let runs: Vec<Run> = [plain_run(para, 0, 1, HUESO)]
+    rich_runs(para, spans, mut runs)
+    let raised = [r for r in runs if (r.flags & SUPERSCRIPT) != 0]
+    assert raised.len() == 1 && raised[0].from == 3 && raised[0].to == 5
+    assert raised[0].color == 0xff5a6cff && raised[0].flags == SUPERSCRIPT && raised[0].size < para.size
+    let links = [r for r in runs if (r.flags & UNDERLINE) != 0]
+    assert links.len() == 1 && links[0].from == 8
+
+    let small = footnote_style().para
+    assert small.font == SERIF && small.size == 14.0 && small.line == 22.0
+}
+
+// ---- Casillas ----
+
+test "detecta la casilla de un elemento y el byte que la alterna" {
+    for item in ["- [ ] a", "* [ ] a", "+ [ ] a", "1. [ ] a", "12) [ ] a", "  - [ ] a", "-   [ ] a", "- [ ]\ta", "- [ ] "] {
+        let .Some(t) = task_checkbox(item) else {
+            assert item == "tiene casilla"
+            return
+        }
+        let bytes: [u8] = item
+        assert !t.checked && t.toggled() == 'x' && bytes[t.at] == ' ' && bytes[t.at - 1] == '[' && bytes[t.at + 1] == ']'
+        assert t.text == item.len() || bytes[t.text] == 'a'
+    }
+    for item in ["- [x] a", "- [X] a"] {
+        assert task_checkbox(item) == .Some(TaskCheckbox { at: 3, text: 6, checked: true })
+        assert task_checkbox(item) is .Some(t) && t.toggled() == ' '
+    }
+    for item in ["", "-", "- ", "[ ] a", "- [ ]", "- [ ]a", "- [] a", "- [y] a", "- [ x] a", "-[ ] a", "-     [ ] a", "- a [ ] b", "- [ ](u)", "- [x][r]", "- \n  [ ] a", "año"] {
+        assert task_checkbox(item) == .None
+    }
+}
+
+test "alternar cambia un byte y se deshace con otro" {
+    let list = "- [ ] uno\n  - [x] dós\n    ```\n    - [ ] no\n    ```\n- tres\n\n1. [X] cuatro\n"
+    let found: Vec<TaskCheckbox> = []
+    task_checkboxes(list, mut found)
+    assert [t.checked for t in found] == [false, true, true]
+    let numbered: Vec<TaskCheckbox> = []
+    task_checkboxes("1. [X] cuatro\n2. [ ] cinco\n", mut numbered)
+    assert [t.at for t in numbered] == [4u64, 18]
+
+    let d = bemd_core.Document.from_bytes(list)
+    for t in found {
+        let _ = d.splice(t.at, 1, [t.toggled()])
+        assert d.buffer.len() == list.len()
+        let now = std.bytes.Bytes.new()
+        d.buffer.copy_into(0, d.buffer.len(), mut now)
+        let changed: Vec<u64> = []
+        let before: [u8] = list
+        for i in 0..list.len() { if now.byte(i) != before[i] { changed.push(i) } }
+        assert changed == [t.at]
+        let again: Vec<TaskCheckbox> = []
+        task_checkboxes(now, mut again)
+        let hit = false
+        for a in again { if a.at == t.at { hit = a.checked != t.checked } }
+        assert hit
+        let _ = d.splice(t.at, 1, [before[t.at]])
+    }
+}
+
+/// Lo que ocupan juntos los rectángulos de un color.
+priv fn bounds(draws: Vec<Draw>, color: u32) -> Rect {
+    let x0: f32 = 1.0e9
+    let y0: f32 = 1.0e9
+    let x1: f32 = 0.0
+    let y1: f32 = 0.0
+    for d in draws {
+        if d.color != color { continue }
+        x0 = std.num.min(x0, d.x)
+        y0 = std.num.min(y0, d.y)
+        x1 = std.num.max(x1, d.x + d.w)
+        y1 = std.num.max(y1, d.y + d.h)
+    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+priv fn covers(draws: Vec<Draw>, color: u32, x: f32, y: f32) -> bool {
+    for d in draws { if d.color == color && x >= d.x && x < d.x + d.w && y >= d.y && y < d.y + d.h { return true } }
+    false
+}
+
+test "la casilla mide 14, tiene las esquinas quitadas y solo se llena si está hecha" {
+    for scale in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
+        let side = std.f32.round(14.0 * scale)
+        for checked in [false, true] {
+            let p = TaskCheckbox { at: 3, text: 6, checked }.place(200.0, 100.0, scale)
+            assert p.rect.w == side && p.rect.h == side && p.rect.x + side < 200.0
+            let draws: Vec<Draw> = []
+            p.emit(mut draws)
+            assert bounds(draws, CARMESI) == p.rect
+            for (x, y) in [(0.5f32, 0.5f32), (side - 0.5, 0.5), (0.5, side - 0.5), (side - 0.5, side - 0.5)] {
+                assert !covers(draws, CARMESI, p.rect.x + x, p.rect.y + y)
+            }
+            assert covers(draws, CARMESI, p.rect.x + 0.5, p.rect.y + side / 2.0)
+            assert covers(draws, CARMESI, p.rect.x + side / 2.0, p.rect.y + side / 2.0) == checked
+            let mark = bounds(draws, HUESO_VIVO)
+            assert covers(draws, HUESO_VIVO, p.rect.x + 6.5 * scale, p.rect.y + 9.5 * scale) == checked
+            if checked { assert mark.x > p.rect.x && mark.y > p.rect.y && mark.x + mark.w < p.rect.x + side && mark.y + mark.h < p.rect.y + side }
+        }
+    }
+    let para = block_style(.List).para
+    assert TaskCheckbox { at: 3, text: 6, checked: true }.para(para).color == 0x9a958dff
+    assert TaskCheckbox { at: 3, text: 6, checked: false }.para(para) == para
+}
+
+test "el clic vale en la casilla y en un margen pequeño" {
+    let p = TaskCheckbox { at: 3, text: 6, checked: false }.place(200.0, 100.0, 1.0)
+    let r = p.rect
+    assert p.hit_checkbox(r.x, r.y) && p.hit_checkbox(r.x + 13.0, r.y + 13.0) && p.hit_checkbox(r.x - 3.0, r.y + 16.0)
+    assert !p.hit_checkbox(r.x - 5.0, r.y) && !p.hit_checkbox(r.x, r.y + 19.0) && !p.hit_checkbox(200.0, r.y)
+}
+
+// ---- Imágenes ----
+
+test "una imagen se reduce entera hasta la columna y nunca se amplía" {
+    assert image_size(400, 100, 900.0, 1.25) == (500.0, 125.0)
+    assert image_size(1440, 900, 900.0, 1.25) == (900.0, 563.0)
+    assert image_size(8000, 1, 720.0, 1.0) == (720.0, 1.0)
+    assert image_size(0, 5, 720.0, 1.0) == (0.0, 0.0)
+    let d = image_draw(3, 10.4, 20.6, 5.0, 6.0)
+    assert d.page == 1003 && d.x == 10.0 && d.y == 21.0
+}
+
+// ---- Tablas ----
+
+/// Las celdas con `|` entre columnas y `/` entre filas, o `no` si no es una tabla.
+priv fn grid(text: str) -> str {
+    let t = TableLayout.new()
+    if !t.parse(text) { return "no" }
+    let out = ""
+    let cell = std.bytes.Bytes.new()
+    for row in 0..t.rows() {
+        if row > 0 { out.push("/") }
+        for k in 0..t.columns() {
+            if k > 0 { out.push("|") }
+            t.cell(row, k).copy_into(text, mut cell)
+            out.push(std.text.from_utf8_lossy(cell))
+        }
+    }
+    out
+}
+
+test "lee filas, celdas vacías y UTF-8" {
+    assert grid("| a | b |\n|---|---|\n| 1 | 2 |\n") == "a|b/1|2"
+    assert grid("a | b\r\n-|-\r\n1 | 2\r\n\r\nfin") == "a|b/1|2"
+    assert grid("  | año | 👩‍👧 |\n  |:-:|--|\n  | ñ | € |") == "año|👩‍👧/ñ|€"
+    assert grid("| a | b | c |\n|-|-|-|\n| | 2 | |\n||||\n|") == "a|b|c/|2|/||/||"
+    // Una fila corta se completa y una larga se recorta.
+    assert grid("|a|b|\n|-|-|\n|1|\n|1|2|3|\nx") == "a|b/1|/1|2/x|"
+    assert grid("|a|\n|-|") == "a"
+}
+
+test "la barra escapada no separa, tampoco en código" {
+    assert grid("|a|b|\n|-|-|\n| x\\|y | `p\\|q` |") == "a|b/x|y|`p|q`"
+    assert grid("|a|\n|-|\n| x\\\\|y |") == "a/x\\\\"
+}
+
+test "sin una línea de guiones que cuadre no es una tabla" {
+    for text in ["", "a", "| a |", "|a|b|\n|-|", "|a|\n|-|-|", "|a|\n|:|", "|a|\n|- -|", "|a|\n|x|", "|a|\n\n|-|", "|a|\n||"] { assert grid(text) == "no" }
+}
+
+test "la alineación sale de los dos puntos" {
+    let t = TableLayout.new()
+    assert t.parse("|a|b|c|d|\n|---|:--|:-:|-:|\n")
+    assert t.aligns == [Align.Left, .Left, .Center, .Right]
+    // Reutilizarla no deja restos.
+    assert !t.parse("nada") && t.rows() == 0 && t.columns() == 0 && t.height() == 0.0
+    assert t.parse("|a|\n|:-:|") && t.aligns == [Align.Center]
+}
+
+test "las columnas miden su texto si caben y ceden las anchas si no" {
+    provide { LetterShaper } {
+        let text = "| ab | c |\n|---|---|\n| ñandú | **dd** |\n"
+        let t = TableLayout.new()
+        assert t.parse(text)
+        t.layout(text, 720.0, 1.0)
+        // Las letras se cuentan sin bytes de más y sin los asteriscos ocultos.
+        assert t.widths == [50.0f32, 20.0] && t.lefts == [0.0f32, 74.0] && t.width() == 94.0
+        assert t.tops == [0.0f32, 42.0, 76.0]
+
+        let long = "| a | b |\n|---|---|\n| corto | ${std.text.repeat("x", 100)} |\n| ${std.text.repeat("y", 20)} | z |\n"
+        assert t.parse(long)
+        t.layout(long, 720.0, 1.0)
+        assert t.widths == [200.0f32, 496.0] && t.width() == 720.0
+        // 100 letras a 49 por línea son tres líneas.
+        assert t.row_height(1) == 86.0 && t.row_height(2) == 34.0 && t.height() == 162.0
+        // Con otra escala, todo en proporción.
+        t.layout(long, 1440.0, 2.0)
+        assert t.lefts[1] - t.widths[0] == 48.0 && t.width() <= 1440.0
+    }
+}
+
+test "el reparto nunca pasa de la columna" {
+    for n in 1..12u64 {
+        for seed in 0..40u64 {
+            let widths: Vec<f32> = []
+            let want: Vec<f32> = []
+            for i in 0..n { widths.push(((seed * 7919 + i * i * 104729 + i) % 900).to_f32()) }
+            for w in widths { want.push(w) }
+            share_width(mut widths, 700.0, 24.0)
+            let total: f32 = 0.0
+            let before: f32 = 0.0
+            for i in 0..n {
+                assert widths[i] <= want[i]
+                total += widths[i]
+                before += want[i]
+            }
+            assert total <= 700.0
+            // No se desperdicia sitio: solo lo que se pierde al redondear.
+            if before > 700.0 { assert total > 700.0 - n.to_f32() } else { assert widths == want }
+        }
+    }
+    // Sin sitio para nadie, se respeta el mínimo.
+    let tight: Vec<f32> = [100.0, 10.0]
+    share_width(mut tight, -50.0, 24.0)
+    assert tight == [24.0f32, 10.0]
+}
+
+test "línea de coágulo bajo la cabecera, sutil entre filas y ninguna vertical" {
+    provide { LetterShaper } {
+        let text = "|a|b|\n|-|-:|\n|1|`22`|\n|3|4|\n"
+        let t = TableLayout.new()
+        assert t.parse(text)
+        t.layout(text, 720.0, 1.0)
+        let draws: Vec<Draw> = []
+        t.emit(100.0, 200.0, mut draws)
+        assert bounds(draws, 0x7a1020ff) == Rect { x: 100.0, y: 241.0, w: t.width(), h: 1.0 }
+        assert bounds(draws, 0x24211fff) == Rect { x: 100.0, y: 275.0, w: t.width(), h: 1.0 }
+        for d in draws { if d.color != SUPERFICIE_ALTA { assert d.h == 1.0 } }
+        assert draws.len() == 3 && draws[2].color == SUPERFICIE_ALTA && draws[2].w == 26.0
+
+        assert t.cell_at(0.0, 0.0) == .Some(t.cell(0, 0))
+        assert t.cell_at(t.lefts[1], 50.0) == .Some(t.cell(1, 1))
+        assert t.cell_at(9000.0, 9000.0) == .Some(t.cell(2, 1)) && t.cell_at(-5.0, -5.0) == .Some(t.cell(0, 0))
+    }
+}
+
+test "la cabecera y las celdas usan sus fuentes" {
+    assert table_para(true) == Para { font: SANS, size: 12.5, line: 26.0, flags: BOLD }
+    assert table_para(false) == Para { font: SERIF, size: 16.0, line: 26.0 }
+}

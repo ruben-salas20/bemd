@@ -1,13 +1,16 @@
+#define _DEFAULT_SOURCE /* O_CLOEXEC y st_mtim no son C estándar */
 #include "bemd_platform.h"
 
 #include <SDL3/SDL.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(BpWindow) == 12 && sizeof(BpEvent) == 32, "espejo de ffi.blood");
@@ -18,8 +21,12 @@ _Static_assert(BP_EV_DROP_FILE == 10 && BP_EV_GPU_RESET == 11 && BP_EV_DIALOG_OP
 _Static_assert(sizeof(BpPara) == 28 && sizeof(BpRun) == 28, "espejo de style.blood");
 _Static_assert(sizeof(BpExtent) == 12 && sizeof(BpRect) == 16, "espejo de layout.blood");
 _Static_assert(sizeof(BpDraw) == 32, "espejo de scene.blood");
+_Static_assert(BP_SUPER == 16 && BP_IMAGE_PAGE == 1000, "constantes SUPERSCRIPT e IMAGE_PAGE de rich.blood");
+_Static_assert((int)BP_PAGES <= (int)BP_IMAGE_PAGE, "una franja no se confunde con una imagen");
 
-enum { DESC_CACHE = 48 };
+enum { DESC_CACHE = 48, IMAGE_CACHE = 32, IMAGE_MAX_SIDE = 8192 };
+/* Lo que ocupan entre todas las imágenes decodificadas. La última cargada cabe siempre. */
+static const size_t IMAGE_MAX_BYTES = 256u << 20;
 
 typedef struct {
     uint32_t font, style;
@@ -36,6 +43,17 @@ typedef struct {
     int ascent, descent;
     uint32_t color;
 } Slot;
+
+typedef struct {
+    int32_t id;
+    char *path;
+    struct stat file; /* para saber si el archivo cambió */
+    cairo_surface_t *pixels;
+    int w, h;
+    SDL_Texture *texture; /* al tamaño con que se dibujó por última vez; NULL si falta */
+    int tw, th;
+    uint64_t used;
+} Image;
 
 static struct {
     uint32_t flags;
@@ -58,6 +76,14 @@ static struct {
     char error[256];
 } g;
 
+/* Fuera de `g`: se puede cargar una imagen sin ventana. Las primeras `count` están ocupadas. */
+static struct {
+    Image items[IMAGE_CACHE];
+    int count;
+    int32_t next_id;
+    uint64_t clock;
+} images;
+
 /* Fuera de `g`: también los usan el hilo que vigila y el de los diálogos. */
 static Uint32 app_event; /* tipo de SDL para los eventos propios; user.code es el BP_EV_* */
 static SDL_AtomicInt change_queued;
@@ -74,6 +100,14 @@ static const char *const FAMILIES[] = {
 static int32_t fail(const char *what, const char *why) {
     SDL_snprintf(g.error, sizeof g.error, "%s: %s", what, why && *why ? why : "sin detalle");
     return -1;
+}
+
+/* Las texturas se rehacen al dibujar. */
+static void drop_image_textures(void) {
+    for (int i = 0; i < images.count; i++) {
+        if (images.items[i].texture) SDL_DestroyTexture(images.items[i].texture);
+        images.items[i].texture = NULL;
+    }
 }
 
 static uint32_t copy_out(const char *src, size_t n, uint8_t *out, size_t cap) {
@@ -156,6 +190,7 @@ static void drop_app_events(void) {
 
 void bp_close(void) {
     bp_unwatch_file();
+    bp_image_clear_cache(); /* antes que el renderer, dueño de las texturas */
     if (g.window) drop_app_events();
     for (int i = 0; i < BP_SLOTS; i++)
         if (g.slots[i].layout) g_object_unref(g.slots[i].layout);
@@ -312,7 +347,10 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
         return true;
     case SDL_EVENT_DROP_FILE: out->kind = BP_EV_DROP_FILE; set_text(out, e->drop.data); return true;
     case SDL_EVENT_RENDER_TARGETS_RESET:
-    case SDL_EVENT_RENDER_DEVICE_RESET: out->kind = BP_EV_GPU_RESET; return true;
+    case SDL_EVENT_RENDER_DEVICE_RESET:
+        drop_image_textures();
+        out->kind = BP_EV_GPU_RESET;
+        return true;
     default: return false;
     }
 }
@@ -577,6 +615,8 @@ void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs,
                                                       channel(r->line_color, 8)), r->from, r->to);
         }
         if (r->flags & BP_STRIKE) add(attrs, pango_attr_strikethrough_new(TRUE), r->from, r->to);
+        if (r->flags & BP_SUPER)
+            add(attrs, pango_attr_rise_new((int)(para->size * 0.35f * PANGO_SCALE)), r->from, r->to);
     }
     if (para->spacing != 0)
         add(attrs, pango_attr_letter_spacing_new((int)(para->spacing * PANGO_SCALE)), 0, G_MAXUINT);
@@ -723,6 +763,201 @@ void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
                       cairo_image_surface_get_stride(g.scratch));
 }
 
+/* ---- imágenes ---- */
+
+/* `https://`, `data:`, `file:`... o `//servidor/`. Con dos letras o más antes de los dos puntos. */
+static bool is_remote(const char *path) {
+    if (path[0] == '/' && path[1] == '/') return true;
+    if (!g_ascii_isalpha(path[0])) return false;
+    size_t n = 1;
+    while (g_ascii_isalnum(path[n]) || strchr("+-.", path[n]) != NULL) {
+        if (!path[n]) return false;
+        n++;
+    }
+    return path[n] == ':' && n > 1;
+}
+
+static cairo_status_t read_png(void *fd, unsigned char *out, unsigned int len) {
+    while (len) {
+        ssize_t n = read(*(int *)fd, out, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return CAIRO_STATUS_READ_ERROR;
+        out += n;
+        len -= (unsigned int)n;
+    }
+    return CAIRO_STATUS_SUCCESS;
+}
+
+static uint32_t big_endian(const uint8_t *b) {
+    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+}
+
+/* Mira el tamaño en la cabecera antes de pedir memoria para los píxeles. */
+static const char *check_png(int fd) {
+    uint8_t head[24];
+    if (read_png(&fd, head, sizeof head) != CAIRO_STATUS_SUCCESS || memcmp(head, "\x89PNG\r\n\x1a\n", 8) ||
+        memcmp(head + 12, "IHDR", 4))
+        return "no es un PNG";
+    uint32_t w = big_endian(head + 16), h = big_endian(head + 20);
+    if (!w || !h) return "no tiene píxeles";
+    if (w > IMAGE_MAX_SIDE || h > IMAGE_MAX_SIDE) return "pasa de 8192 píxeles de lado";
+    return lseek(fd, 0, SEEK_SET) == 0 ? NULL : g_strerror(errno);
+}
+
+/* Un PNG de 16 bits por canal ocupa cuatro veces más: se guarda en 8. */
+static cairo_surface_t *to_argb(cairo_surface_t *s, int w, int h, cairo_filter_t filter) {
+    cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(out);
+    cairo_scale(cr, (double)w / cairo_image_surface_get_width(s), (double)h / cairo_image_surface_get_height(s));
+    cairo_set_source_surface(cr, s, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), filter);
+    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD); /* sin borde transparente */
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(out);
+    return out;
+}
+
+static cairo_surface_t *decode_png(int fd, const char **why) {
+    if ((*why = check_png(fd))) return NULL;
+    cairo_surface_t *s = cairo_image_surface_create_from_png_stream(read_png, &fd);
+    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+        cairo_format_t format = cairo_image_surface_get_format(s);
+        if (format == CAIRO_FORMAT_ARGB32 || format == CAIRO_FORMAT_RGB24) return s;
+        cairo_surface_t *small = to_argb(s, cairo_image_surface_get_width(s), cairo_image_surface_get_height(s),
+                                         CAIRO_FILTER_NEAREST);
+        cairo_surface_destroy(s);
+        s = small;
+    }
+    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) return s;
+    *why = cairo_status_to_string(cairo_surface_status(s));
+    cairo_surface_destroy(s);
+    return NULL;
+}
+
+static void drop_image(int i) {
+    Image *m = &images.items[i];
+    if (m->texture) SDL_DestroyTexture(m->texture);
+    cairo_surface_destroy(m->pixels);
+    g_free(m->path);
+    *m = images.items[--images.count];
+    images.items[images.count] = (Image){0};
+}
+
+void bp_image_clear_cache(void) {
+    while (images.count) drop_image(images.count - 1);
+}
+
+static size_t image_bytes(cairo_surface_t *s) {
+    return (size_t)cairo_image_surface_get_stride(s) * (size_t)cairo_image_surface_get_height(s);
+}
+
+/* Descarta las que llevan más tiempo sin usarse hasta que quepa otra de `need` bytes. */
+static void make_room(size_t need) {
+    while (images.count) {
+        size_t total = need;
+        int oldest = 0;
+        for (int i = 0; i < images.count; i++) {
+            total += image_bytes(images.items[i].pixels);
+            if (images.items[i].used < images.items[oldest].used) oldest = i;
+        }
+        if (images.count < IMAGE_CACHE && total <= IMAGE_MAX_BYTES) return;
+        drop_image(oldest);
+    }
+}
+
+static bool same_file(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+static Image *load_image(const char *path, int fd, const char **why) {
+    struct stat file;
+    if (fstat(fd, &file) < 0) return *why = g_strerror(errno), NULL;
+    if (!S_ISREG(file.st_mode)) return *why = "no es un archivo", NULL;
+    for (int i = 0; i < images.count; i++) {
+        if (strcmp(images.items[i].path, path)) continue;
+        if (same_file(&images.items[i].file, &file)) return &images.items[i];
+        drop_image(i);
+        break;
+    }
+    cairo_surface_t *s = decode_png(fd, why);
+    if (!s) return NULL;
+    make_room(image_bytes(s));
+    Image *m = &images.items[images.count++];
+    *m = (Image){.id = images.next_id, .path = g_strdup(path), .file = file, .pixels = s,
+                 .w = cairo_image_surface_get_width(s), .h = cairo_image_surface_get_height(s)};
+    images.next_id = images.next_id == INT32_MAX - BP_IMAGE_PAGE ? 0 : images.next_id + 1;
+    return m;
+}
+
+int32_t bp_image_load(const uint8_t *path, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    *out_w = *out_h = 0;
+    if (!len || memchr(path, 0, len)) return fail("imagen", "la ruta no es válida");
+    char *file = g_strndup((const char *)path, len);
+    const char *why = NULL;
+    Image *m = NULL;
+    if (is_remote(file)) {
+        why = "solo se abren archivos locales";
+    } else {
+        /* O_NONBLOCK: abrir una tubería sin nadie al otro lado bloquearía la ventana. */
+        int fd = open(file, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) why = g_strerror(errno);
+        else m = load_image(file, fd, &why);
+        if (fd >= 0) close(fd);
+    }
+    g_free(file);
+    if (!m) return fail("imagen", why);
+    m->used = ++images.clock;
+    *out_w = (uint32_t)m->w;
+    *out_h = (uint32_t)m->h;
+    return m->id;
+}
+
+/* Reducir en la GPU da dientes de sierra: Cairo la deja al tamaño exacto y la GPU la copia tal cual.
+ * Ampliar sí lo hace la GPU, para no gastar memoria. */
+static void fit_texture(Image *m, float w, float h) {
+    Sint64 most = SDL_GetNumberProperty(SDL_GetRendererProperties(g.renderer), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0);
+    if (most <= 0) most = 2048;
+    int tw = (int)SDL_min(SDL_min(w, (float)m->w), (float)most), th = (int)SDL_min(SDL_min(h, (float)m->h), (float)most);
+    if (m->texture && m->tw == tw && m->th == th) return;
+    if (m->texture) SDL_DestroyTexture(m->texture);
+    m->texture = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, tw, th);
+    if (!m->texture) return;
+    m->tw = tw;
+    m->th = th;
+    cairo_surface_t *s = to_argb(m->pixels, tw, th, CAIRO_FILTER_GOOD);
+    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS)
+        SDL_UpdateTexture(m->texture, NULL, cairo_image_surface_get_data(s), cairo_image_surface_get_stride(s));
+    cairo_surface_destroy(s);
+    SDL_SetTextureBlendMode(m->texture, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+}
+
+static void draw_image(int32_t id, SDL_FRect dst) {
+    dst = (SDL_FRect){roundf(dst.x), roundf(dst.y), roundf(dst.w), roundf(dst.h)};
+    if (!g.renderer || !(dst.w >= 1) || !(dst.h >= 1)) return;
+    for (int i = 0; i < images.count; i++) {
+        Image *m = &images.items[i];
+        if (m->id != id) continue;
+        m->used = ++images.clock;
+        fit_texture(m, dst.w, dst.h);
+        if (!m->texture) return;
+        bool exact = (float)m->tw == dst.w && (float)m->th == dst.h;
+        SDL_SetTextureScaleMode(m->texture, exact ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+        SDL_RenderTexture(g.renderer, m->texture, NULL, &dst);
+        return;
+    }
+}
+
+void bp_image_draw(int32_t image_id, float x, float y, float w, float h) {
+    if (!g.renderer) return;
+    SDL_SetRenderTarget(g.renderer, g.target);
+    draw_image(image_id, (SDL_FRect){x, y, w, h});
+    SDL_FlushRenderer(g.renderer);
+}
+
 void bp_draw(const BpDraw *draws, size_t n, uint32_t clear) {
     SDL_Renderer *r = g.renderer;
     if (!r) return;
@@ -739,6 +974,8 @@ void bp_draw(const BpDraw *draws, size_t n, uint32_t clear) {
         } else if (d->page < BP_PAGES && g.pages[d->page]) {
             SDL_FRect src = {d->sx, d->sy, d->w, d->h};
             SDL_RenderTexture(r, g.pages[d->page], &src, &dst);
+        } else if (d->page >= BP_IMAGE_PAGE) {
+            draw_image(d->page - BP_IMAGE_PAGE, dst);
         }
     }
     SDL_FlushRenderer(r);

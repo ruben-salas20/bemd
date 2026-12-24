@@ -18,8 +18,11 @@ enum {
     BP_OFFSCREEN = 2u, /* además, sin conectarse a la sesión gráfica: para tests */
 };
 
-/* BpRun.flags y BpPara.flags */
-enum { BP_BOLD = 1u, BP_ITALIC = 2u, BP_UNDERLINE = 4u, BP_STRIKE = 8u };
+/* BpRun.flags y BpPara.flags. BP_SUPER, solo en BpRun: superíndice. */
+enum { BP_BOLD = 1u, BP_ITALIC = 2u, BP_UNDERLINE = 4u, BP_STRIKE = 8u, BP_SUPER = 16u };
+
+/* BpDraw.page desde aquí en adelante: la imagen page - BP_IMAGE_PAGE */
+enum { BP_IMAGE_PAGE = 1000 };
 
 /* BpEvent.kind */
 enum {
@@ -97,7 +100,7 @@ typedef struct {
 } BpRect;
 
 typedef struct {
-    int32_t page; /* -1: rectángulo de color */
+    int32_t page; /* -1: rectángulo de color; desde BP_IMAGE_PAGE, una imagen estirada a w×h */
     uint32_t color;
     float sx, sy;
     float x, y, w, h;
@@ -150,6 +153,20 @@ uint32_t bp_lines(uint32_t slot, uint32_t *out, size_t cap);
 void bp_paint(uint32_t slot, float pad, uint32_t y0, uint32_t w, uint32_t h);
 int32_t bp_page(uint32_t page, uint32_t w, uint32_t h);
 void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+
+/* ---- imágenes PNG locales ---- */
+
+/* Lee un PNG y lo guarda en una caché pequeña, que descarta primero la imagen que lleva más tiempo sin
+ * usarse. Devuelve su número, >= 0, y su tamaño en píxeles. Si el archivo no ha cambiado, el número es el de
+ * antes; un número nunca pasa a otra imagen. Devuelve < 0 si no es un archivo local, no es un PNG
+ * válido o un lado pasa de 8192 píxeles. Una ruta relativa parte de la carpeta del proceso. No necesita
+ * ventana. */
+int32_t bp_image_load(const uint8_t *path, size_t len, uint32_t *out_w, uint32_t *out_h);
+/* Dibuja encima de lo que haya. Para respetar el orden de una lista, usa BpDraw con BP_IMAGE_PAGE.
+ * No hace nada si la imagen ya no está en la caché: hay que volver a cargarla. */
+void bp_image_draw(int32_t image_id, float x, float y, float w, float h);
+void bp_image_clear_cache(void);
+
 /* Dibuja la lista y la entrega a la GPU, sin presentar. */
 void bp_draw(const BpDraw *draws, size_t n, uint32_t clear);
 void bp_present(void);

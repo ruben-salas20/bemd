@@ -85,6 +85,9 @@ pub extern service Platform {
     fn page(page: u32, w: u32, h: u32) -> i32 = "bp_page"
     fn upload(page: u32, x: u32, y: u32, w: u32, h: u32) = "bp_upload"
     fn draw(draws: [bemd_render.Draw], clear: u32) = "bp_draw"
+    fn image_load(path: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "bp_image_load"
+    fn image_draw(image_id: i32, x: f32, y: f32, w: f32, h: f32) = "bp_image_draw"
+    fn image_clear_cache() = "bp_image_clear_cache"
     fn present() = "bp_present"
     fn snapshot(path: [u8]) -> i32 = "bp_snapshot"
 }
@@ -163,6 +166,25 @@ pub fn clipboard_text() -> Option<str> needs { Platform } {
 
 /// Falso si no se pudo copiar; `last_error` dice por qué.
 pub fn set_clipboard(text: [u8]) -> bool needs { Platform } { Platform.clipboard_set(text) == 0 }
+
+/// Una imagen de la caché de la plataforma. `width` y `height` son sus píxeles.
+@derive(Copy, Eq, Show)
+pub struct Image {
+    pub id: i32
+    pub width: u32
+    pub height: u32
+}
+
+/// `.None` si no es un PNG local válido, o si pasa de 8192 píxeles de lado; `last_error` dice por
+/// qué. Una ruta relativa parte de la carpeta del proceso, no de la del documento. Repetir la
+/// llamada solo consulta el archivo, así que hay que pedirla antes de cada fotograma: con muchas
+/// imágenes, la caché pudo descartar esta.
+pub fn load_image(path: [u8]) -> Option<Image> needs { Platform } {
+    let width: u32 = 0
+    let height: u32 = 0
+    let id = Platform.image_load(path, mut width, mut height)
+    if id < 0 { .None } else { .Some(Image { id, width, height }) }
+}
 
 pub fn window_size() -> Window needs { Platform } {
     let w = Window {}
