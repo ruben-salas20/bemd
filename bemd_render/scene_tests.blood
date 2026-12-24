@@ -578,7 +578,7 @@ priv fn click_row(mut v: View, d: bemd_core.Document, g: u64, row: u64, block: u
         let map = map_cell(mut v.groups[g].grid[0].layout.cell, source, c)
         for i in 0..map.shown {
             let at = map.to_source(i)
-            let r = grid_caret(mut v.groups[g].grid[0], row, at)
+            let r = grid_caret(mut v.groups[g].grid[0], row, at, "")
             assert v.locate(d, x + r.x, y + r.y + r.h / 2.0) == block + at
         }
     }
@@ -609,6 +609,13 @@ test "el cursor se dibuja en su byte también dentro de un marcador" {
             for caret in 0..text.len() + 1 {
                 v.render(d, caret, "")
                 let pos = d.blocks.find(caret)
+                if is_grid(v, pos.index) {
+                    // En una celda, donde se dibuja el cursor es donde un clic lo pone. En sus bordes vale la más cercana.
+                    let r = v.caret_rect()
+                    let exact = if v.table_at(d, caret) is .Some(t) { t.start + v.table(t.group).snap(caret - t.start) } else { caret }
+                    assert v.locate(d, r.x, r.y + r.h / 2.0) == exact
+                    continue
+                }
                 let from = if v.active is .Some(a) { v.groups[a.group].leaves[a.leaf].part.from } else { 0 }
                 let inside = caret - pos.start - from
                 let back = v.active_map.to_source(v.active_map.to_visible(inside))

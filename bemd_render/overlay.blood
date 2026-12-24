@@ -289,12 +289,14 @@ pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Head
     s.paint.clear()
     s.area = l.side
     s.count = headings.len()
-    if s.area.w <= 0.0 || s.area.h <= 0.0 {
+    let k = l.scale
+    s.row = std.f32.round(SIDEBAR_ROW * k)
+    // Sin sitio para una fila no hay a dónde desplazar la lista.
+    if s.area.w <= 0.0 || s.area.h < s.row {
+        s.area = Rect {}
         s.followed = .None
         return
     }
-    let k = l.scale
-    s.row = std.f32.round(SIDEBAR_ROW * k)
     if active != s.followed {
         s.followed = active
         if active is .Some(i) {

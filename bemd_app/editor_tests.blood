@@ -1238,3 +1238,411 @@ test "seleccionar por debajo de líneas vacías solo mide las seleccionadas" {
         Platform.close()
     }
 }
+
+// ---- Ayuda ----
+
+/// El centro del texto de un panel, como lo dibujó el último fotograma.
+priv fn label_center(p: bemd_render.OverlayPaint, text: str) -> (f32, f32) {
+    for l in p.labels() {
+        let shown = std.text.from_utf8_lossy(l.text)
+        if shown == text { return (l.band.x + 10.0, l.band.y + l.band.h / 2.0) }
+    }
+    (0.0 - 1.0, 0.0 - 1.0)
+}
+
+test "F1, Ctrl+/ y la pista de la barra abren la ayuda, que se queda con el teclado y el ratón" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("ayuda", 1400, 500, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("uno^ dos|")
+        e.render()
+        // En un teclado latinoamericano, `/` es `Shift+7`.
+        for (key, mods) in [(KEY_F1, 0u32), ('/', MOD_CTRL), ('7', MOD_CTRL | MOD_SHIFT)] {
+            for closer in [KEY_F1, KEY_ESCAPE] {
+                send(mut e, EV_KEY, key, mods, "")
+                assert e.view.help.open
+                send(mut e, EV_KEY, closer, 0, "")
+                assert !e.view.help.open
+            }
+            send(mut e, EV_KEY, key, mods, "")
+            send(mut e, EV_KEY, key, mods, "")
+            assert !e.view.help.open
+            // Mantenerla pulsada no la cierra.
+            send(mut e, EV_KEY, key, mods, "")
+            send(mut e, EV_KEY, key, mods | MOD_REPEAT, "")
+            assert e.view.help.open
+            send(mut e, EV_KEY, KEY_ESCAPE, 0, "")
+        }
+
+        // Nada llega al documento, tampoco Esc a la búsqueda.
+        send(mut e, EV_KEY, 'f', MOD_CTRL, "")
+        send(mut e, EV_KEY, KEY_F1, 0, "")
+        send(mut e, EV_KEY, KEY_ESCAPE, 0, "")
+        assert !e.view.help.open && e.view.is_searching()
+        send(mut e, EV_KEY, KEY_ESCAPE, 0, "")
+        send(mut e, EV_KEY, KEY_F1, 0, "")
+        for (key, mods) in [(KEY_BACKSPACE, 0u32), (KEY_ENTER, 0), (KEY_LEFT, 0), ('x', MOD_CTRL), ('f', MOD_CTRL), ('e', MOD_CTRL)] { send(mut e, EV_KEY, key, mods, "") }
+        send(mut e, EV_TEXT, 0, 0, "z")
+        send(mut e, EV_PREEDIT, 0, 0, "´")
+        assert show_marked(e) == "uno^ dos|" && e.view.mode() == .Live && !e.view.is_searching() && e.preedit.len() == 0
+
+        // La rueda la desplaza si no cabe; un clic dentro no hace nada y fuera la cierra.
+        let a = e.view.help.area
+        let before = label_center(e.view.help.paint, "Ctrl+B").1
+        mouse(mut e, EV_WHEEL, 0.0, 0.0 - 1.0, 0, 0)
+        assert label_center(e.view.help.paint, "Ctrl+B").1 != before
+        click(mut e, a.x + 40.0, a.y + 40.0, 1)
+        assert e.view.help.open
+        click(mut e, a.x - 10.0, a.y + 40.0, 1)
+        // El segundo clic del doble tampoco es para el documento.
+        click(mut e, a.x - 10.0, a.y + 40.0, 2)
+        assert !e.view.help.open && show_marked(e) == "uno^ dos|"
+
+        let hint = e.view.chrome.label(.Help).band
+        click(mut e, hint.x + hint.w / 2.0, hint.y + hint.h / 2.0, 1)
+        click(mut e, hint.x + hint.w / 2.0, hint.y + hint.h / 2.0, 2)
+        assert e.view.help.open && show_marked(e) == "uno^ dos|"
+
+        // Cerrar con cambios enseña su aviso, que el velo taparía.
+        send(mut e, EV_KEY, KEY_ESCAPE, 0, "")
+        send(mut e, EV_TEXT, 0, 0, "z")
+        send(mut e, EV_KEY, KEY_F1, 0, "")
+        send(mut e, EV_KEY, 'q', MOD_CTRL, "")
+        assert !e.quit && !e.view.help.open && e.hinting
+        Platform.close()
+    }
+}
+
+// ---- Panel de archivos ----
+
+/// Pulsa un texto de la cabecera o de la lista de archivos.
+priv fn click_side(mut s: Session, text: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    s.editor.render()
+    let (x, y) = label_center(s.editor.view.files.paint, text)
+    assert x > 0.0
+    s.handle(Event { kind: EV_MOUSE_DOWN, x, y, clicks: 1 })
+    s.handle(Event { kind: EV_MOUSE_UP, x, y, clicks: 1 })
+    s.editor.render()
+}
+
+test "Ctrl+Shift+P abre una carpeta en el panel lateral, y pulsar un archivo lo abre sin perder cambios" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("carpeta", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for sub in ["skill/ref", "vacia", "otra"] { std.sys.Fs.make_dir_all(dir.join(sub)?)? }
+        let skill = dir.join("skill")?
+        put(dir.join("skill/SKILL.md")?, "# Skill\n\ntexto")?
+        put(dir.join("skill/ref/guia.md")?, "guía")?
+        put(dir.join("otra/suelto.md")?, "suelto")?
+
+        // Al abrir un archivo, su carpeta ya está leída.
+        let s = Session.new(read_document(dir.join("skill/SKILL.md")?)?, .Some(dir.join("skill/SKILL.md")?), .None)
+        assert !s.editor.view.has_side() && s.editor.view.file_items.len() == 3
+        s.handle(Event { kind: EV_KEY, key: 'o', mods: MOD_CTRL | MOD_SHIFT })
+        click_side(mut s, "Archivos")
+        assert s.editor.view.side_tab() == .Files && s.editor.view.files_folder == "skill"
+        assert s.editor.view.file_items[2].active && !s.editor.view.file_items[1].active
+        click_side(mut s, "Títulos")
+        assert s.editor.view.side_tab() == .Outline
+
+        // La respuesta del diálogo: cancelar no cambia nada, y una carpeta sin Markdown se avisa.
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, "")
+        assert s.editor.view.side_tab() == .Outline && s.editor.view.files_folder == "skill"
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, dir.join("vacia")?)
+        assert s.editor.view.side_tab() == .Files && s.editor.view.file_items.len() == 0
+        assert s.editor.view.chrome.notice == "Sin archivos .md en esa carpeta"
+        // Con la lista vacía, la pestaña vuelve a la carpeta del archivo.
+        click_side(mut s, "Archivos")
+        assert s.editor.view.files_folder == "skill"
+
+        s.handle(Event { kind: EV_KEY, key: 'o', mods: MOD_CTRL | MOD_SHIFT })
+        assert !s.editor.view.has_side()
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
+        assert s.editor.view.has_side() && s.editor.view.side_tab() == .Files
+
+        // Una carpeta no se abre; un archivo sí, y el panel se queda como estaba.
+        click_side(mut s, "ref")
+        assert content(s) == "# Skill\n\ntexto"
+        click_side(mut s, "guia.md")
+        assert content(s) == "guía" && s.editor.view.has_side() && s.editor.view.side_tab() == .Files
+        assert s.editor.view.files_folder == "skill" && s.editor.view.file_items[1].active
+
+        // Con cambios sin guardar pregunta, y descartarlos abre lo pedido.
+        push(mut s, EV_TEXT, 0, 0, "x")
+        click_side(mut s, "guia.md")
+        assert content(s) == "xguía" && s.pending.is_none()
+        click_side(mut s, "SKILL.md")
+        assert content(s) == "xguía" && s.pending.is_some()
+        s.handle(Event { kind: EV_KEY, key: 'd', mods: MOD_ALT })
+        assert content(s).starts_with("# Skill") && holds(dir.join("skill/ref/guia.md")?, "guía")?
+
+        // Un archivo de fuera trae su propia carpeta, y otro nuevo no quita la que hay.
+        push(mut s, EV_DROP_FILE, 0, 0, dir.join("otra/suelto.md")?)
+        assert s.editor.view.files_folder == "otra" && s.editor.view.file_items.len() == 1
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        assert content(s) == "" && s.editor.view.files_folder == "otra" && !s.editor.view.file_items[0].active
+        // Guardar uno nuevo ahí lo añade a la lista.
+        push(mut s, EV_DIALOG_SAVE, 0, 0, dir.join("otra/nuevo.md")?)
+        assert s.editor.view.file_items.len() == 2 && s.editor.view.file_items[0].active
+
+        // La rueda sobre el panel desplaza la lista y no el documento.
+        let long: Vec<bemd_render.FileItem> = []
+        for i in 0..60u64 { long.push(bemd_render.FileItem { label: "f$i.md", depth: 0, is_dir: false, active: false }) }
+        s.editor.view.set_files("larga", long)
+        s.editor.render()
+        s.handle(Event { kind: EV_MOUSE_MOVE, x: 80.0, y: 400.0 })
+        s.handle(Event { kind: EV_WHEEL, y: 0.0 - 2.0 })
+        s.editor.render()
+        assert label_center(s.editor.view.files.paint, "f0.md").0 < 0.0 && !s.editor.view.scrolling
+        Platform.close()
+    }
+}
+
+// ---- Tablas ----
+
+/// Un documento con `¦` donde va el cursor y `‹` en el otro extremo de la selección: `|` y `^` son de las
+/// tablas y de las notas.
+priv fn load_table(marked: str) -> Editor needs { Platform, bemd_render.Shaper, bemd_render.Painter } {
+    let anchor = marked.find("‹") ?? std.u64.MAX
+    let text = marked.replace("‹", "")
+    let head = text.find("¦") ?? 0
+    if anchor == std.u64.MAX { anchor = head } else if anchor > head { anchor -= "¦".len() }
+    let e = Editor.new(text.replace("¦", ""), .None, window_size())
+    e.selection = bemd_core.Selection { anchor, head }
+    e.render()
+    e
+}
+
+priv fn show_table(e: Editor) -> str {
+    let text = text_of(e)
+    let s = e.selection
+    if s.is_empty() { return "${text[0..s.head]}¦${text[s.head..text.len()]}" }
+    let (a, b) = if s.anchor < s.head { ("‹", "¦") } else { ("¦", "‹") }
+    "${text[0..s.start()]}$a${text[s.start()..s.end()]}$b${text[s.end()..text.len()]}"
+}
+
+/// La tabla del cursor sigue dibujada, y su celda, resaltada.
+priv fn in_a_table(mut e: Editor) -> bool { e.view.table_at(e.doc, e.selection.head).is_some() }
+
+/// Pulsa una tecla en una tabla y devuelve cómo queda. Lo que cambie se deshace de una vez.
+priv fn table_key(marked: str, key: u32, mods: u32) -> str needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    let e = load_table(marked)
+    let before = text_of(e)
+    tap(mut e, key, mods)
+    let out = show_table(e)
+    if text_of(e) != before {
+        tap(mut e, 'z', MOD_CTRL)
+        assert text_of(e) == before
+    }
+    out
+}
+
+priv fn table_text_in(marked: str, text: str) -> str needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    let e = load_table(marked)
+    send(mut e, EV_TEXT, 0, 0, text)
+    assert in_a_table(mut e)
+    show_table(e)
+}
+
+test "teclear y borrar en una celda no toca las barras de la tabla" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("celdas", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let head = "| a | b |\n|---|---|\n"
+        for (from, text, want) in [
+            ("| c¦ | d |", "x", "| cx¦ | d |"),
+            ("| c¦ | d |", " ", "| c ¦ | d |"),
+            // Desde fuera de la celda, a la más cercana.
+            ("¦| c | d |", "x", "| x¦c | d |"),
+            ("| c | d |¦", "x", "| c | dx¦ |"),
+            ("|¦  | d |", "x", "| x¦ | d |"),
+            // Sin barra delante, lo tecleado podría abrir una lista o un bloque de código.
+            ("¦c | d", "- ", "| - ¦c | d"),
+            ("c¦ | d", "x", "| cx¦ | d"),
+            ("c | d¦", "x", "c | dx¦"),
+            // Ni una barra ni un salto de línea cambian las columnas.
+            ("| c¦ | d |", "|", "| c\\|¦ | d |"),
+            ("| c¦ | d |", "x|y\nz", "| cx\\|y z¦ | d |"),
+            ("|c¦|d|", "\\", "|c\\\\¦|d|"),
+            ("| c\\¦| | d |", "x", "| c\\x\\¦| | d |"),
+            // Se sustituye lo seleccionado; si cruza celdas, se vacían y se escribe en la primera.
+            ("| ‹c¦ | d |", "x", "| x¦ | d |"),
+            ("| u‹no | d¦os |", "x", "| ux¦ | os |"),
+            ("| u¦no | dos‹ |", "|", "| u\\|¦ |  |"),
+        ] {
+            let got = table_text_in("$head$from\n\nFin", text)
+            if got != "$head$want\n\nFin" { std.sys.Stdio.eprintln("«$from» + «$text»: $got") }
+            assert got == "$head$want\n\nFin"
+        }
+
+        for (from, key, want) in [
+            ("| cd¦ | d |", KEY_BACKSPACE, "| c¦ | d |"),
+            ("| ¦cd | d |", KEY_BACKSPACE, "| ¦cd | d |"),
+            ("| c | ¦d |", KEY_BACKSPACE, "| c | ¦d |"),
+            ("| c¦ | d |", KEY_DELETE, "| c¦ | d |"),
+            ("| c | d¦ |", KEY_DELETE, "| c | d¦ |"),
+            ("| ¦cd | d |", KEY_DELETE, "| ¦d | d |"),
+            // Los escapes se van enteros.
+            ("| c\\|¦ | d |", KEY_BACKSPACE, "| c¦ | d |"),
+            ("| c\\¦|x | d |", KEY_BACKSPACE, "| c¦x | d |"),
+            ("| c\\¦|x | d |", KEY_DELETE, "| c¦x | d |"),
+            ("| c¦\\| | d |", KEY_DELETE, "| c¦ | d |"),
+            ("|c\\\\¦|d|", KEY_BACKSPACE, "|c¦|d|"),
+            ("| c‹\\¦| | d |", KEY_DELETE, "| c¦ | d |"),
+            ("| ‹uno | do¦s |", KEY_DELETE, "| ¦ | s |"),
+            ("| ¦uno | dos‹ |", KEY_BACKSPACE, "| ¦ |  |"),
+            // Sin barras en los bordes, vaciar una celda la conserva.
+            ("c¦ | d", KEY_BACKSPACE, "| ¦ | d"),
+            ("c | d¦", KEY_BACKSPACE, "c | ¦|"),
+        ] {
+            let got = table_key("$head$from\n\nFin", key, 0)
+            if got != "$head$want\n\nFin" { std.sys.Stdio.eprintln("«$from» con $key: $got") }
+            assert got == "$head$want\n\nFin"
+        }
+
+        // Pegar y cortar siguen las mismas reglas.
+        let e = load_table("$head| ‹c | d¦ |")
+        assert set_clipboard("x|y\r\nz")
+        tap(mut e, 'v', MOD_CTRL)
+        assert show_table(e) == "$head| x\\|y z¦ |  |" && in_a_table(mut e)
+        tap(mut e, 'z', MOD_CTRL)
+        tap(mut e, 'x', MOD_CTRL)
+        assert show_table(e) == "$head| ¦ |  |" && (clipboard_text() ?? "") == "c | d"
+
+        // Entera y desde fuera, una tabla se borra como cualquier texto.
+        assert table_key("‹$head| c | d |¦", KEY_DELETE, 0) == "¦"
+        assert table_key("A‹\n\n$head| c | d |\n\n¦Fin", KEY_BACKSPACE, 0) == "A¦Fin"
+        // En las líneas vacías de debajo no se escribe en la última celda.
+        let below = load_table("$head| c | d |\n¦\n\nFin")
+        tap(mut below, KEY_ENTER, 0)
+        send(mut below, EV_TEXT, 0, 0, "x")
+        assert show_table(below) == "$head| c | d |\n\nx¦\n\nFin"
+        Platform.close()
+    }
+}
+
+test "Tab, Enter y las flechas van de celda en celda, y en la última crean una fila" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("celdas", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let head = "| a | b |\n|---|---|\n"
+        for (from, key, mods, want) in [
+            ("$head| c¦ | d |\n", KEY_TAB, 0u32, "$head| c | ¦d |\n"),
+            ("| a | b¦ |\n|---|---|\n| c | d |\n", KEY_TAB, 0, "$head| ¦c | d |\n"),
+            ("$head| c | d¦ |\n\nFin", KEY_TAB, 0, "$head| c | d |\n| ¦ |  |\n\nFin"),
+            // Sin salto de línea al final, y con los de Windows.
+            ("$head| c | d¦ |", KEY_TAB, 0, "$head| c | d |\n| ¦ |  |\n"),
+            ("| a |\r\n|---|\r\n| c¦ |\r\n\r\nFin", KEY_TAB, 0, "| a |\r\n|---|\r\n| c |\r\n| ¦ |\r\n\r\nFin"),
+            ("| a¦ |\n|---|", KEY_ENTER, 0, "| a |\n|---|\n| ¦ |\n"),
+            ("$head| c | ¦d |\n", KEY_TAB, MOD_SHIFT, "$head| ¦c | d |\n"),
+            ("$head| c¦ | d |\n", KEY_TAB, MOD_SHIFT, "| a | ¦b |\n|---|---|\n| c | d |\n"),
+            ("| a¦ | b |\n|---|---|\n", KEY_TAB, MOD_SHIFT, "| a¦ | b |\n|---|---|\n"),
+            ("| a | b¦ |\n|---|---|\n| c | d |\n", KEY_ENTER, 0, "$head| c | ¦d |\n"),
+            ("$head| c | d¦ |\n", KEY_ENTER, 0, "$head| c | d |\n| ¦ |  |\n"),
+            // Sin pararse en las barras ni en la línea de guiones.
+            ("$head| c¦ | d |\n", KEY_RIGHT, 0, "$head| c | ¦d |\n"),
+            ("$head| c | ¦d |\n", KEY_LEFT, 0, "$head| c¦ | d |\n"),
+            ("| a | b¦ |\n|---|---|\n| c | d |\n", KEY_RIGHT, 0, "$head| ¦c | d |\n"),
+            ("$head| ¦c | d |\n", KEY_LEFT, 0, "| a | b¦ |\n|---|---|\n| c | d |\n"),
+            ("$head| ‹c¦ | d |\n", KEY_RIGHT, MOD_SHIFT, "$head| ‹c | ¦d |\n"),
+            // Y se sale por los dos lados.
+            ("$head| c | d¦ |\n\nFin", KEY_RIGHT, 0, "$head| c | d |\n¦\nFin"),
+            ("Uno\n\n| ¦a | b |\n|---|---|\n", KEY_LEFT, 0, "Uno\n¦\n| a | b |\n|---|---|\n"),
+            // Arriba y abajo conservan la columna y también salen.
+            ("| a | ¦b |\n|---|---|\n| c | d |\n", KEY_DOWN, 0, "$head| c | ¦d |\n"),
+            ("$head| c | ¦d |\n", KEY_UP, 0, "| a | ¦b |\n|---|---|\n| c | d |\n"),
+            ("Uno\n\n| ¦a | b |\n|---|---|\n", KEY_UP, 0, "¦Uno\n\n| a | b |\n|---|---|\n"),
+            ("$head| ¦c | d |\n\nFin", KEY_DOWN, 0, "$head| c | d |\n\n¦Fin"),
+            ("$head| ¦c | d |\n", KEY_DOWN, 0, "$head| c | d |\n¦"),
+        ] {
+            let got = table_key(from, key, mods)
+            if got != want { std.sys.Stdio.eprintln("«$from» con $key: «$got»") }
+            assert got == want
+        }
+
+        // En Lectura no se crea nada, y en Doble la tabla es Markdown y se edita como tal.
+        let e = load_table("$head| c | d¦ |\n")
+        e.set_mode(.Read)
+        tap(mut e, KEY_TAB, 0)
+        assert text_of(e) == "$head| c | d |\n"
+        e.set_mode(.Split)
+        e.render()
+        send(mut e, EV_TEXT, 0, 0, "|")
+        assert text_of(e) == "$head| c | d| |\n"
+        Platform.close()
+    }
+}
+
+test "un clic en una celda pone ahí el cursor, y arrastrar entre celdas las selecciona" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("celdas", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let text = "Uno\n\n| alfa | beta |\n|---|---|\n| **gamma** | delta |\n\nFin"
+        let e = Editor.new(text, .None, window_size())
+        e.render()
+        for word in ["lfa", "eta", "amma", "elta"] {
+            let at = text.find(word) ?? 0
+            let p = point_of(mut e, at)
+            click(mut e, p.0, p.1, 1)
+            assert e.selection == bemd_core.Selection.at(at) && in_a_table(mut e)
+        }
+        let from = point_of(mut e, text.find("lfa") ?? 0)
+        let to = point_of(mut e, text.find("lta") ?? 0)
+        mouse(mut e, EV_MOUSE_DOWN, from.0, from.1, 1, 0)
+        mouse(mut e, EV_MOUSE_MOVE, to.0, to.1, 0, 0)
+        mouse(mut e, EV_MOUSE_UP, to.0, to.1, 0, 0)
+        assert e.selection == bemd_core.Selection { anchor: text.find("lfa") ?? 0, head: text.find("lta") ?? 0 }
+        tap(mut e, KEY_DELETE, 0)
+        assert text_of(e) == "Uno\n\n| a |  |\n|---|---|\n|  | lta |\n\nFin"
+        Platform.close()
+    }
+}
+
+test "teclas al azar en una tabla: conserva sus columnas y deja los píxeles de abrirla de nuevo" (seed: u64) {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("celdas", 700, 500, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let texts = ["a", "|", "\\", "**", "`", " ", "ñ|", "\n", "palabra larga ", "\\\\", "[x](y)", "^"]
+        let keys = [KEY_BACKSPACE, KEY_DELETE, KEY_LEFT, KEY_RIGHT, KEY_TAB, KEY_ENTER, KEY_BACKSPACE, KEY_DELETE]
+        let rng = seed * 7919 + 17
+        for table in ["| a | b\\|c | |\n|:-:|--:|---|\n| **d** | `e\\|f` | g |\n| h |\n", "a | b | c\n---|---|---\nd | e | f\n"] {
+            let e = Editor.new("$table\nFin", .None, window_size())
+            e.selection = bemd_core.Selection.at(3)
+            e.render()
+            for step in 0..60u64 {
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let pick = rng / 64 % 24
+                // `pkg/md` no separa columnas entre dos acentos graves: en la cabecera, uno suelto en cada celda
+                // hace que deje de ver una tabla.
+                let header = e.selection.start() < (text_of(e).find("\n") ?? 0)
+                if pick < 12 {
+                    send(mut e, EV_TEXT, 0, 0, if header && texts[pick] == "`" { "b" } else { texts[pick] })
+                } else {
+                    let mods = if rng / 7 % 4 == 0 { MOD_SHIFT } else { 0 }
+                    tap(mut e, if pick < 20 { keys[pick - 12] } else if pick < 22 { KEY_UP } else { KEY_DOWN }, mods)
+                }
+                e.render()
+                // Al salir de la tabla se vuelve a entrar; una selección hacia fuera sí la edita como texto.
+                let inside = in_a_table(mut e) && e.view.table_at(e.doc, e.selection.anchor).is_some()
+                if !inside { e.selection = bemd_core.Selection.at(bemd_core.floor_boundary(e.doc.buffer, 3 + step % 40)) }
+                e.render()
+                let .Some(t) = e.view.table_at(e.doc, 3) else {
+                    assert false
+                    return
+                }
+                assert t.start == 0 && e.view.table(t.group).columns() == 3
+                assert e.doc.blocks.len() == 2
+            }
+            // La marca de «sin guardar» es lo único que tiene que cambiar.
+            e.view.set_title("", false)
+            e.render()
+            let kept = snapshot(dir.join("a.png")?)?
+            let fresh = Editor.new(text_of(e), .None, window_size())
+            fresh.selection = e.selection
+            fresh.render()
+            fresh.view.scroll_by(e.view.scroll - fresh.view.scroll)
+            fresh.render()
+            assert fresh.view.scroll == e.view.scroll
+            assert std.slice.eq(kept.view_of(), snapshot(dir.join("b.png")?)?.view_of())
+        }
+        Platform.close()
+    }
+}

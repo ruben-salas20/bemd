@@ -252,9 +252,12 @@ test "código, tablas, notas, casillas e imágenes se ven como dice la sección 
         let rule = drawn.find(bemd_render.COAGULO)
         assert rule.x == LEFT && rule.h == 1 && rule.count == rule.w && rule.w > 300
         assert drawn.find(bemd_render.LINEA).count == rule.w && drawn.find(bemd_render.MARCADOR).count == 0
-        // Con el cursor dentro es Markdown.
-        let raw = picture_with("tabla-activa", table, .Some(bemd_core.Selection.at(4)), dir)?
-        assert raw.find(bemd_render.COAGULO).count == 0 && raw.find(bemd_render.MARCADOR).count > 0
+        // Con el cursor en `**fijo**` sigue dibujada: su celda lleva fondo y borde, y enseña sus marcadores.
+        let edited = picture_with("tabla-activa", table, .Some(bemd_core.Selection.at((table.find("fijo") ?? 0) + 2)), dir)?
+        let cell = edited.find(bemd_render.SUPERFICIE)
+        assert cell.count > 1000 && cell.y > rule.y && cell.w < rule.w
+        assert edited.find(bemd_render.COAGULO).count > rule.count + cell.w && edited.find(bemd_render.MARCADOR).count > 0
+        assert edited.find(bemd_render.LINEA).count > 0
         // Seleccionada desde fuera sigue dibujada, con la selección en sus celdas.
         let lit = picture_with("tabla-seleccion", table, .Some(bemd_core.Selection { anchor: 2, head: table.len() + 5 }), dir)?
         assert lit.find(bemd_render.SELECCION).count > 1000 && lit.find(bemd_render.COAGULO) == rule

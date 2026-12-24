@@ -141,13 +141,14 @@ La columna mide 720 px.
 |---|---|---|
 | Barra superior | 36 px | Ruta, gota si hay cambios sin guardar, modo |
 | Lienzo | 720 px, centrado | Margen de 64 px a la izquierda para marcadores |
-| Barra inferior | 28 px | Línea y columna, palabras, minutos de lectura |
-| Índice | 248 px, oculto al abrir | Títulos o archivos de la carpeta |
+| Barra inferior | 28 px | Línea y columna, palabras, minutos de lectura y la pista `F1 atajos`, que se puede pulsar |
+| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos» y «Archivos», y botón «Abrir carpeta…» |
+| Ayuda (`F1`) | 720 px, centrada | Todos los atajos, sobre un velo que oscurece la ventana |
 | Barra de scroll | 3 px | Visible solo al desplazarse |
 | Cursor | 2 px, `arterial` | Fijo, sin parpadeo |
 
-- **Modo zen (`F11`):** quita barras e índice, y mantiene la línea activa a media altura.
-- **Ventana estrecha:** por debajo de 860 px se oculta el índice; después se reduce la columna.
+- **Modo zen (`F11`):** quita barras y panel lateral, y mantiene la línea activa a media altura.
+- **Ventana estrecha:** por debajo de 860 px se oculta el panel lateral; después se reduce la columna.
 
 ## 3. Edición
 
@@ -166,7 +167,11 @@ La columna mide 720 px.
 - **Enlaces:** al entrar se ve `[texto](url)`. `Ctrl+clic` los abre.
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
 - **Frontmatter:** siempre visible y completo, porque en un `SKILL.md` es contenido.
-- **Tablas:** al entrar se muestra la tabla en Markdown monoespaciado. Editar celdas compuestas queda fuera de la v1.
+- **Tablas:** se ven siempre dibujadas, también con el cursor dentro. La celda del cursor lleva fondo y borde, y solo ella enseña los marcadores que toca.
+- **Editar una celda:** nada de lo que se teclea en ella mueve las columnas.
+  - `|` se guarda como `\|`, y un salto de línea pegado, como un espacio.
+  - `Retroceso` y `Supr` se detienen en los bordes de la celda. `\|` se borra entero.
+  - Borrar una selección que cruza celdas las vacía. Si abarca la tabla entera, la borra.
 - **Tablas enormes:** con más de 4000 celdas, o una fila de más de 1024 píxeles físicos de alto, se ven siempre en Markdown.
 - **Notas al pie:** la llamada y su definición enseñan `[^1]` solo si el cursor lo toca.
 - **Imágenes:** solo PNG locales, con la ruta contada desde la carpeta del documento. Se ven con el cursor fuera; dentro se ve el Markdown. Si falta el archivo, se ve el texto alternativo.
@@ -184,18 +189,24 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 - **Deshacer:** agrupa lo tecleado hasta una pausa de 600 ms, un salto de línea o un movimiento del cursor.
 - **Portapapeles:** copia Markdown. En modo Lectura copia el texto sin marcas.
 - **Listas:** `Enter` continúa la lista, y en un elemento vacío la cierra. `Tab` y `Shift+Tab` cambian el nivel.
+- **Tablas:** `Tab` y `Shift+Tab` van a la celda siguiente y a la anterior; `Enter`, a la de debajo. En la última celda, `Tab` añade una fila; en la última fila, también `Enter`. `←` y `→` saltan de celda en los bordes, y `↑` y `↓` conservan la columna. Las flechas salen de la tabla por sus cuatro lados.
 
 | Atajo | Acción |
 |---|---|
 | `Ctrl+S` / `Ctrl+Shift+S` | Guardar / guardar como |
 | `Ctrl+Q` | Cerrar |
 | `Ctrl+N` / `Ctrl+P` | Nuevo / abrir |
+| `Ctrl+Shift+P` | Abrir una carpeta en el panel lateral |
 | `Ctrl+O` | Ir a un título, con búsqueda aproximada |
-| `Ctrl+Shift+O` | Mostrar u ocultar el índice |
+| `Ctrl+Shift+O` | Mostrar u ocultar el panel lateral |
 | `Ctrl+F`, `Enter`, `Shift+Enter` | Buscar, siguiente, anterior |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Negrita / cursiva / enlace |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
 | `Ctrl` + rueda, `Ctrl+0` | Tamaño del texto |
+| `F1` o `Ctrl+/` | Ver todos los atajos |
+
+En los teclados español y latinoamericano `/` es `Shift+7`, así que `Ctrl+/` se pulsa como `Ctrl+Shift+7`.
+Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl+Q` sigue activo.
 
 ### 3.4 Archivos
 
@@ -207,6 +218,8 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 - **Cambio externo sin ediciones tuyas:** se recarga y conserva la posición.
 - **Cambio externo con ediciones tuyas:** una barra ofrece «Conservar lo mío» o «Cargar lo del disco». Nunca decide solo.
 - **Arrastrar un `.md`:** lo abre. Si hay cambios sin guardar, pregunta antes.
+- **Carpeta:** al abrir un archivo se leen los `.md` de su carpeta, y se ven en la pestaña «Archivos». Pulsar uno lo abre con la misma pregunta. Abrir un archivo de fuera cambia a su carpeta.
+- **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas. Se omiten las ocultas, `node_modules` y `target`. La lista no se actualiza sola si otro programa crea archivos.
 
 ## 4. Arquitectura
 
@@ -491,6 +504,8 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | No se detecta si otro programa cambió el archivo; guardar lo sobrescribe | Resuelto en la fase 2 |
 | Cerrar con cambios avisa en la barra y exige una segunda pulsación, sin diálogo | Resuelto en la fase 2 |
 | Las tablas se ven como texto monoespaciado | Resuelto en la fase 3 |
+| En la cabecera de una tabla, un `` ` `` sin cerrar con otro en una celda posterior deja de verse como tabla hasta cerrarlo. `pkg/md` no separa columnas entre dos `` ` `` | Sin plan: depende de `pkg/md` |
+| Teclear en una tabla mide todas sus celdas: unos 1.3 ms por tecla con 20 filas y 10 ms con 500. `--bench` no lo mide | Sin plan |
 | Cada tecla pide memoria una o dos veces en Blood: el historial guarda lo tecleado. Editar, componer y pintar ya no piden | Sin plan |
 
 ### 7.4 Decisión por confirmar

@@ -25,15 +25,28 @@ pub struct Editor {
     priv drag: Option<Drag>
     /// Dónde cayó el último clic simple, a los dos lados de los marcadores ocultos.
     priv clicked: (u64, u64)
-    /// El último clic simple fue de la paleta, que ya no está: el resto de un doble clic no es para
-    /// el documento.
-    priv on_palette: bool
+    /// El último clic simple fue de un panel, que puede haberse ido: el resto de un doble clic no es
+    /// para el documento.
+    priv on_panel: bool
+    /// Lo que pidió un clic en el panel lateral, hasta que `Session` lo atiende.
+    pub asked: SideRequest
     priv scanner: bemd_core.InlineScanner
     priv fragments: bemd_render.Fragments
     /// Dónde estaba el cursor al empezar a buscar: cada letra nueva busca desde aquí.
     priv origin: u64
     /// Dónde está el puntero: la rueda no lo dice.
     priv pointer: (f32, f32)
+}
+
+/// Lo que el panel lateral no puede hacer sin tocar el disco.
+@derive(Copy, Eq, Show)
+pub enum SideRequest {
+    None
+    /// Se abrió la pestaña «Archivos».
+    ShowFiles
+    PickFolder
+    /// Una fila de la lista de archivos.
+    Open { index: u64 }
 }
 
 /// Lo que abarca cada paso de un arrastre: depende de si empezó con uno, dos o tres clics.
@@ -76,7 +89,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         history: bemd_core.History.new()
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
-        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, clicked: (0, 0), on_palette: false
+        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, clicked: (0, 0), on_panel: false, asked: .None
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
         origin: 0, pointer: (-1.0, -1.0)
     }
@@ -168,6 +181,7 @@ priv fn moved(patches: Vec<Patch>, offset: u64) -> u64 {
 
 priv fn Editor.insert(mut e: Editor, text: [u8]) {
     let s = e.selection
+    if e.cells_of(s) is .Some(t) { return e.write_cells(t, text, false) }
     e.replace(s.start(), s.end() - s.start(), text)
 }
 
@@ -211,9 +225,13 @@ pub fn Editor.set_mode(mut e: Editor, mode: bemd_render.ViewMode) {
     e.view.set_mode(mode)
 }
 
-/// Conserva el tamaño del texto, el modo zen, el índice y el modo de vista de `from` al abrir otro
+/// Conserva el tamaño del texto, el modo zen, el panel lateral y el modo de vista de `from` al abrir otro
 /// archivo.
-pub fn Editor.preserve_view_prefs(mut e: Editor, from: Editor) { e.view.copy_prefs(from.view) }
+pub fn Editor.preserve_view_prefs(mut e: Editor, from: Editor) {
+    e.view.copy_prefs(from.view)
+    e.on_panel = from.on_panel
+    e.pointer = from.pointer
+}
 
 /// Teclas que cambian el documento. Deshacer y rehacer también.
 priv fn edits(key: u32, ctrl: bool) -> bool {
@@ -254,6 +272,7 @@ pub fn Editor.paste_text(mut e: Editor, bytes: [u8]) {
     e.release()
     e.preedit.clear()
     let s = e.selection
+    if e.cells_of(s) is .Some(t) { return e.write_cells(t, bytes, true) }
     e.edit_alone(s.start(), s.end() - s.start(), bytes, bemd_core.Selection.at(s.start() + bytes.len()))
 }
 
@@ -274,6 +293,7 @@ priv fn is_held_confirmation(ev: Event) -> bool {
 pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     if is_held_confirmation(ev) { return }
     if ev.kind == EV_TEXT || ev.kind == EV_MOUSE_DOWN || ev.kind == EV_PREEDIT && ev.text_len > 0 { e.disarm() }
+    if e.view.help.open && e.help_takes(ev) { return }
     match ev.kind {
         EV_TEXT if e.view.typing() != .Document => {
             e.take_text(ev)
@@ -320,6 +340,42 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
     }
 }
 
+/// Con la ayuda abierta, el teclado y el ratón son suyos. Falso si el evento no es de ninguno de los dos.
+priv fn Editor.help_takes(mut e: Editor, ev: Event) -> bool {
+    match ev.kind {
+        EV_KEY => {
+            if (ev.mods & MOD_CTRL) != 0 && ev.key == 'q' { return false }
+            e.disarm()
+            if is_help_key(ev) || ev.key == KEY_ESCAPE { e.view.help.close() }
+        }
+        EV_TEXT | EV_PREEDIT => {}
+        EV_MOUSE_DOWN => {
+            // El segundo clic de un doble clic en la pista no cierra lo que abrió el primero.
+            if ev.clicks < 2 && !e.view.help.hit_inside(ev.x, ev.y) {
+                e.view.help.close()
+                e.on_panel = true
+            }
+        }
+        EV_MOUSE_MOVE => { e.pointer = (ev.x, ev.y) }
+        EV_WHEEL => { e.view.help.scroll_by(0.0 - ev.y * 90.0 * e.view.ui_scale) }
+        _ => { return false }
+    }
+    true
+}
+
+/// `F1` o `Ctrl+/`. En los teclados español y latinoamericano `/` es `Shift+7`, y así llega. Mantener la
+/// tecla no abre y cierra sin parar.
+priv fn is_help_key(ev: Event) -> bool {
+    if ev.repeat != 0 { return false }
+    ev.key == KEY_F1 || (ev.mods & MOD_CTRL) != 0 && (ev.key == '/' || ev.key == '7' && (ev.mods & MOD_SHIFT) != 0)
+}
+
+priv fn Editor.open_help(mut e: Editor) {
+    e.release()
+    e.preedit.clear()
+    e.view.help.toggle()
+}
+
 priv fn Editor.take_text(mut e: Editor, ev: Event) needs { Platform } {
     e.incoming.clear()
     e.incoming.resize(ev.text_len.to_u64(), 0)
@@ -360,6 +416,8 @@ priv fn Editor.ask_quit(mut e: Editor) {
         return
     }
     e.quit_armed = true
+    // El velo taparía el aviso.
+    e.view.help.close()
     e.hint(if e.orphan {
         "El archivo ya no está en el disco. Ctrl+S lo vuelve a crear; Ctrl+Q otra vez cierra y pierde el texto."
     } else {
@@ -391,8 +449,10 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
     e.release()
     if ctrl && ev.key == 'q' { return e.ask_quit() }
     e.disarm()
+    if is_help_key(ev) { return e.open_help() }
     if e.view.typing() != .Document && e.panel_key(ev, ctrl, shift) { return }
     if e.is_reading() && edits(ev.key, ctrl) { return }
+    if !e.is_reading() && e.cell_key(ev, shift) { return }
     match ev.key {
         'e' if ctrl && !shift => { e.set_mode(if e.is_reading() { .Live } else { .Read }) }
         'e' | '\\' if ctrl => { e.set_mode(if e.view.mode() == .Split { .Live } else { .Split }) }
@@ -520,13 +580,28 @@ priv fn Editor.go_to_heading(mut e: Editor, at: u64) {
 priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
     e.preedit.clear()
     e.release()
-    if ev.clicks >= 2 && e.on_palette { return }
-    e.on_palette = e.view.typing() == .Palette
+    if ev.clicks >= 2 && e.on_panel { return }
+    e.on_panel = e.view.typing() == .Palette
+    if e.view.hit_help(ev.x, ev.y) && !e.on_panel { return e.open_help() }
     if e.view.palette_at(e.doc, ev.x, ev.y) is .Some(at) { return e.go_to_heading(at) }
-    match e.view.hit_panel(e.doc, ev.x, ev.y) {
+    let hit = e.view.hit_panel(e.doc, ev.x, ev.y)
+    if hit != .None { e.on_panel = true }
+    match hit {
         .None => {}
         .Panel => { return }
         .Heading { at } => { return e.go_to_heading(at) }
+        .FilesTab => {
+            e.asked = .ShowFiles
+            return
+        }
+        .OpenFolder => {
+            e.asked = .PickFolder
+            return
+        }
+        .File { index } => {
+            e.asked = .Open(index)
+            return
+        }
     }
     if !e.is_reading() && e.view.checkbox_at(e.doc, ev.x, ev.y) is .Some(box) {
         // El cursor no se mueve, y la vista tampoco va a buscarlo.
@@ -897,6 +972,195 @@ priv fn Editor.indent(mut e: Editor, out: bool) {
         if n > 0 { patches.push(Patch { at: from + start, removed: n, text: "", pushes: true }) }
     }
     e.apply_patches(patches, s)
+}
+
+// ---- Tablas ----
+//
+// En la vista viva una tabla se ve siempre dibujada, así que se edita celda a celda: nada de lo que se
+// teclee en una puede mover las barras.
+
+/// La tabla dibujada que contiene los dos extremos de `s`. `.None` si la abarca entera: entonces se edita
+/// como el resto del documento, que es la forma de borrarla.
+priv fn Editor.cells_of(mut e: Editor, s: bemd_core.Selection) -> Option<bemd_render.TableSpot> {
+    if e.is_reading() { return .None }
+    let .Some(t) = e.view.table_at(e.doc, s.end()) else { return .None }
+    if s.is_empty() { return .Some(t) }
+    if s.start() < t.start { return .None }
+    let b = e.doc.blocks.get(t.group)
+    if s.start() == t.start && s.end() >= t.start + b.body { .None } else { .Some(t) }
+}
+
+/// El texto del bloque de la tabla: donde `TableLayout` cuenta sus offsets.
+priv fn Editor.table_text(e: Editor, t: bemd_render.TableSpot) -> Vec<u8> { e.bytes(t.start, t.start + e.doc.blocks.get(t.group).len) }
+
+/// La celda de `at` y el sitio exacto dentro de ella, contando desde el principio de la tabla.
+priv fn Editor.cell_at(e: Editor, t: bemd_render.TableSpot, at: u64) -> (bemd_render.TableCell, u64) {
+    let .Some(p) = e.view.table(t.group).cell_at_offset(at) else { return (bemd_render.TableCell { from: at, to: at, start: at, end: at }, at) }
+    let c = e.view.table(t.group).cell(p.row, p.col)
+    (c, c.from + p.local_offset)
+}
+
+/// Un tramo de una celda que se quita.
+@derive(Copy)
+priv struct CellCut {
+    from: u64
+    to: u64
+    /// Es todo lo que tenía la celda.
+    whole: bool
+    /// Le falta la barra de antes o la de después: en GFM son opcionales en los extremos de la fila.
+    unopened: bool
+    unclosed: bool
+}
+
+priv fn CellCut.new(source: [u8], c: bemd_render.TableCell, from: u64, to: u64) -> CellCut {
+    CellCut {
+        from, to, whole: from < to && from <= c.from && to >= c.to
+        unopened: c.start == 0 || source[c.start - 1] != '|', unclosed: c.end >= source.len() || source[c.end] != '|'
+    }
+}
+
+/// El byte `at` lleva delante una `\` que lo escapa.
+priv fn is_escaped(source: [u8], at: u64) -> bool {
+    let n: u64 = 0
+    while n < at && source[at - n - 1] == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+priv fn is_bar_or_slash(source: [u8], at: u64) -> bool { at < source.len() && (source[at] == '|' || source[at] == '\\') }
+
+/// Lo que hay que quitar para borrar `[from, to)`: `\|` y `\\` se van enteros. Con la mitad, una barra
+/// empezaría a separar columnas o dejaría de hacerlo.
+priv fn cut_of(source: [u8], c: bemd_render.TableCell, from: u64, to: u64) -> CellCut {
+    let a = from
+    let b = to
+    if is_escaped(source, b) && is_bar_or_slash(source, b) { b += 1 }
+    if is_escaped(source, a) && (is_bar_or_slash(source, a) || is_bar_or_slash(source, b)) { a -= 1 }
+    CellCut.new(source, c, a, b)
+}
+
+/// Sustituye lo seleccionado por `text`, sin tocar las barras. Si la selección cruza celdas, las vacía y
+/// escribe en la primera. `alone` hace que se deshaga aparte de lo tecleado antes y después.
+priv fn Editor.write_cells(mut e: Editor, t: bemd_render.TableSpot, text: [u8], alone: bool) {
+    let source = e.table_text(t)
+    let a = e.selection.start() - t.start
+    let b = e.selection.end() - t.start
+    let cuts: Vec<CellCut> = []
+    if a < b {
+        for c in e.view.table(t.group).cells {
+            let from = std.num.max(a, c.from)
+            let to = std.num.min(b, c.to)
+            if !c.missing && from < to { cuts.push(cut_of(source, c, from, to)) }
+        }
+    }
+    if cuts.len() == 0 {
+        if text.len() == 0 { return }
+        let (c, at) = e.cell_at(t, a)
+        cuts.push(CellCut.new(source, c, at, at))
+    }
+    e.replace_cuts(t, source, cuts, text, alone)
+}
+
+priv fn Editor.replace_cuts(mut e: Editor, t: bemd_render.TableSpot, source: [u8], cuts: Vec<CellCut>, text: [u8], alone: bool) {
+    let from = cuts[0].from
+    let end = cuts[cuts.len() - 1].to
+    let kept = std.bytes.Bytes.new()
+    for i in 0..cuts.len() {
+        // Vacía y sin una de sus barras dejaría de contar como celda, y las demás cambiarían de columna.
+        let c = cuts[i]
+        if c.whole && (c.unclosed || c.unopened && i > 0) && (i > 0 || text.len() == 0) { kept.push_byte('|') }
+        if i + 1 < cuts.len() { kept.push_bytes(source[cuts[i].to..cuts[i + 1].from]) }
+    }
+    let out = std.bytes.Bytes.new()
+    if bemd_render.TableLayout.guard_pipe(text) || is_escaped(source, from) {
+        // Lo que rodea al texto nuevo ya no tiene lo que se quita.
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(source[0..from])
+        rest.push_bytes(kept)
+        rest.push_bytes(source[end..source.len()])
+        bemd_render.TableLayout.escape_into(rest, from, text, mut out)
+    } else {
+        out.push_bytes(text)
+    }
+    out.push_bytes(kept)
+    let caret = from + out.len() - kept.len()
+    if cuts[0].unopened {
+        // Un `- ` o cuatro espacios al principio de la fila la sacarían de la tabla: se le pone su barra.
+        let row = e.cell_at(t, from).0.start
+        let opened = std.bytes.Bytes.new()
+        opened.push_str("| ")
+        opened.push_bytes(source[row..from])
+        opened.push_bytes(out)
+        std.mem.swap(mut out, mut opened)
+        from = row
+        caret += 2
+    }
+    let after = bemd_core.Selection.at(t.start + caret)
+    if alone { e.edit_alone(t.start + from, end - from, out, after) } else { e.edit(t.start + from, end - from, out, after) }
+}
+
+/// `Backspace` o `Delete` sin selección: borra una letra sin salir de la celda.
+priv fn Editor.erase_in_cell(mut e: Editor, t: bemd_render.TableSpot, back: bool) {
+    let (c, at) = e.cell_at(t, e.selection.head - t.start)
+    let from = if back { std.num.max(bemd_core.prev_boundary(e.doc.buffer, t.start + at).saturating_sub(t.start), c.from) } else { at }
+    let to = if back { at } else { std.num.min(bemd_core.next_boundary(e.doc.buffer, t.start + at) - t.start, c.to) }
+    if from >= to { return }
+    let source = e.table_text(t)
+    e.replace_cuts(t, source, [cut_of(source, c, from, to)], "", false)
+}
+
+/// Añade una fila vacía al final de la tabla y pone el cursor en su primera celda.
+priv fn Editor.add_row(mut e: Editor, t: bemd_render.TableSpot) {
+    let row = bemd_render.TableLayout.empty_row_markdown(e.view.table(t.group).columns(), e.crlf)
+    let at = t.start + e.doc.blocks.get(t.group).body
+    let end = e.doc.buffer.len()
+    let text = ""
+    if at < end && e.doc.buffer.byte(at) == '\r' { at += 1 }
+    if at < end && e.doc.buffer.byte(at) == '\n' { at += 1 } else { text.push(e.newline()) }
+    // La primera celda empieza detrás de `| `.
+    let caret = at + text.len() + 2
+    text.push(row)
+    e.edit_alone(at, 0, text, bemd_core.Selection.at(caret))
+}
+
+/// Dónde deja el cursor `←` o `→` en una celda. Al final de una sigue la de al lado; tras la última, y antes
+/// de la primera, se sale de la tabla.
+priv fn Editor.step_in_cells(mut e: Editor, t: bemd_render.TableSpot, right: bool) -> u64 {
+    let (c, at) = e.cell_at(t, e.selection.head - t.start)
+    if right {
+        if at < c.to { return std.num.min(bemd_core.next_boundary(e.doc.buffer, t.start + at), t.start + c.to) }
+        if e.view.table(t.group).next_cell(at) is .Some(next) { return t.start + next }
+        let row_end = t.start + e.doc.blocks.get(t.group).body
+        return bemd_core.next_boundary(e.doc.buffer, row_end)
+    }
+    if at > c.from { return std.num.max(bemd_core.prev_boundary(e.doc.buffer, t.start + at), t.start + c.from) }
+    if e.view.table(t.group).prev_cell(at) is .Some(prev) { return t.start + e.cell_at(t, prev).0.to }
+    bemd_core.prev_boundary(e.doc.buffer, t.start)
+}
+
+/// Una tecla con el cursor en una tabla. Falso si ahí hace lo mismo que en el resto del documento.
+priv fn Editor.cell_key(mut e: Editor, ev: Event, shift: bool) -> bool {
+    match ev.key {
+        KEY_BACKSPACE | KEY_DELETE | KEY_ENTER | KEY_TAB | KEY_LEFT | KEY_RIGHT => {}
+        _ => { return false }
+    }
+    let s = e.selection
+    if ev.key == KEY_LEFT || ev.key == KEY_RIGHT {
+        if !shift && !s.is_empty() { return false }
+        let .Some(t) = e.view.table_at(e.doc, s.head) else { return false }
+        e.go(e.step_in_cells(t, ev.key == KEY_RIGHT), shift, false)
+        return true
+    }
+    let .Some(t) = e.cells_of(s) else { return false }
+    let head = s.head - t.start
+    match ev.key {
+        KEY_BACKSPACE | KEY_DELETE => { if s.is_empty() { e.erase_in_cell(t, ev.key == KEY_BACKSPACE) } else { e.write_cells(t, "", false) } }
+        KEY_TAB if shift => { if e.view.table(t.group).prev_cell(head) is .Some(at) { e.move_to(t.start + at, false) } }
+        _ => {
+            let next = if ev.key == KEY_TAB { e.view.table(t.group).next_cell(head) } else { e.view.table(t.group).vertical_cell(head, true) }
+            if next is .Some(at) { e.move_to(t.start + at, false) } else { e.add_row(t) }
+        }
+    }
+    true
 }
 
 /// Dibuja el estado actual, sin presentarlo.

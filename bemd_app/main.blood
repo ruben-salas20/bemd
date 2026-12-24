@@ -83,14 +83,21 @@ pub struct Session {
     pub tracker: FileTracker
     priv pending: Option<Next>
     priv home: Option<str>
+    /// La carpeta de la pestaña «Archivos».
+    priv tree: Option<FolderTree>
 }
 
 /// Necesita la ventana abierta. Empieza a vigilar `path`.
 pub fn Session.new(bytes: [u8], move path: Option<str>, move home: Option<str>) -> Session needs { Platform, std.sys.Fs } {
+    Session.start(bytes, move path, move home, .None)
+}
+
+priv fn Session.start(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>) -> Session needs { Platform, std.sys.Fs } {
     let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
-    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home }
+    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree }
     if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
     s.follow_file()
+    s.follow_folder()
     s
 }
 
@@ -152,8 +159,17 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
                 if ev.kind == EV_DIALOG_OPEN { s.request(.Open(path)) } else { s.save_as(path) }
             }
         }
+        EV_DIALOG_FOLDER => {
+            let path = event_string(ev)
+            if ev.key == 1 {
+                s.tell("No pude mostrar el diálogo: ${last_error()}")
+            } else if path.len() > 0 {
+                s.open_folder(path)
+            }
+        }
         _ => {
-            if ev.kind == EV_KEY && s.shortcut(ev) { return }
+            // Con la ayuda abierta, los atajos de archivo cambiarían lo que hay debajo sin que se viera.
+            if ev.kind == EV_KEY && !s.editor.view.help.open && s.shortcut(ev) { return }
             if (ev.kind == EV_TEXT || ev.kind == EV_KEY) && s.pending.is_some() { s.cancel() }
             // El aviso de que el archivo se borró pudo perderse: se mira antes de cerrar.
             if ev.kind == EV_QUIT || ev.kind == EV_KEY && ev.key == 'q' && (ev.mods & MOD_CTRL) != 0 { let _ = s.sync_disk() }
@@ -166,6 +182,7 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             if ev.kind == EV_TEXT || ev.kind == EV_KEY || ev.kind == EV_PREEDIT || s.editor.edits != edits {
                 s.tracker.typed(std.perf.now_ns(), s.editor.unsaved())
             }
+            s.answer(std.mem.replace(mut s.editor.asked, .None))
         }
     }
 }
@@ -179,6 +196,10 @@ priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, be
         's' if ctrl => {
             if s.editor.hinting { s.show_state() }
             if (ev.mods & MOD_SHIFT) != 0 { s.ask_save_as() } else { s.save() }
+        }
+        'p' if ctrl && (ev.mods & MOD_SHIFT) != 0 => {
+            if s.editor.hinting { s.show_state() }
+            s.ask_folder()
         }
         'p' if ctrl => {
             if s.editor.hinting { s.show_state() }
@@ -202,6 +223,77 @@ priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, be
 priv fn folder_of(path: str) -> str needs { std.sys.Fs } {
     let full = std.path.resolve(path) ?? path.clone()
     std.path.parent(full) ?? ""
+}
+
+// ---- Carpeta ----
+
+priv fn Session.ask_folder(s: Session) needs { Platform, std.sys.Fs } {
+    Platform.dialog_folder(if s.tree is .Some(t) { t.root } else if s.editor.path is .Some(p) { folder_of(p) } else { "" })
+}
+
+/// Lo que se pulsó en el panel lateral.
+priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, std.sys.Fs } {
+    match asked {
+        .None => {}
+        .ShowFiles => { if s.tree is .Some(t) && t.entries.len() > 0 {} else { s.read_own_folder() } }
+        .PickFolder => { s.ask_folder() }
+        .Open { index } => {
+            let .Some(t) = s.tree else { return }
+            let .Some(entry) = t.entries.get_view(index) else { return }
+            let path = entry.full_path.clone()
+            if !entry.is_dir && !s.own_path().is(path) { s.request(.Open(path)) }
+        }
+    }
+}
+
+/// Lee `path` y la enseña en el panel lateral.
+priv fn Session.open_folder(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
+    s.tree = .Some(FolderTree.scan(path))
+    s.list_files()
+    s.editor.view.set_side_tab(.Files)
+    s.editor.view.set_index(true)
+    if s.tree is .Some(t) && t.entries.len() == 0 {
+        s.tell("Sin archivos .md en esa carpeta")
+    } else if !s.editor.view.has_side() {
+        s.tell("Carpeta abierta. El panel lateral no se ve en el modo zen ni en una ventana estrecha.")
+    }
+}
+
+/// Tras cambiar de archivo: si no está en la carpeta que se ve, pasa a verse la suya.
+priv fn Session.follow_folder(mut s: Session) needs { std.sys.Fs } {
+    let known = s.editor.path.is_none()
+    let own = s.own_path()
+    if s.tree is .Some(t) { for e in t.entries { if own.is(e.full_path) { known = true } } }
+    if known { s.list_files() } else { s.read_own_folder() }
+}
+
+/// La carpeta del archivo abierto. Sin archivo, no cambia nada.
+priv fn Session.read_own_folder(mut s: Session) needs { std.sys.Fs } {
+    if s.editor.path.is_none() { return }
+    if parent_dir(s.own_path().real) is .Some(dir) { s.tree = .Some(FolderTree.scan(dir)) }
+    s.list_files()
+}
+
+/// La ruta del archivo abierto, tal como se pidió y sin enlaces. Vacías si no hay archivo.
+priv struct OwnPath {
+    asked: str
+    real: str
+}
+
+priv fn Session.own_path(s: Session) -> OwnPath needs { std.sys.Fs } {
+    let .Some(p) = s.editor.path else { return OwnPath { asked: "", real: "" } }
+    OwnPath { asked: p.clone(), real: std.path.resolve(p) ?? p.clone() }
+}
+
+priv fn OwnPath.is(o: OwnPath, path: str) -> bool { path == o.asked || path == o.real }
+
+/// Pasa a la vista los archivos de `tree`.
+priv fn Session.list_files(mut s: Session) needs { std.sys.Fs } {
+    let .Some(t) = s.tree else { return }
+    let own = s.own_path()
+    let items: Vec<bemd_render.FileItem> = []
+    for e in t.entries { items.push(bemd_render.FileItem { label: e.name.clone(), depth: e.depth, is_dir: e.is_dir, active: own.is(e.full_path) }) }
+    s.editor.view.set_files(std.path.file_name(t.root) ?? t.root.clone(), items)
 }
 
 priv fn Session.show_state(mut s: Session) {
@@ -291,6 +383,9 @@ priv fn Session.save_as(mut s: Session, path: str) needs { Platform, bemd_render
     s.tracker = tracker
     s.tracker.saved(s.editor.doc.buffer)
     s.follow_file()
+    // El archivo puede ser nuevo en la carpeta que se ve.
+    if s.tree is .Some(t) { s.tree = .Some(FolderTree.scan(t.root)) }
+    s.follow_folder()
     if std.mem.take(mut s.pending) is .Some(next) { s.go(next) }
 }
 
@@ -318,6 +413,8 @@ priv fn Session.write(mut s: Session, path: str) -> bool needs { Platform, bemd_
 /// Abre otro documento, o pregunta antes si se perdería texto.
 priv fn Session.request(mut s: Session, move next: Next) needs { Platform, std.sys.Fs } {
     s.editor.disarm()
+    // El velo taparía la pregunta.
+    s.editor.view.help.close()
     let _ = s.sync_disk()
     if !s.editor.at_risk() { return s.go(next) }
     let action = match next {
@@ -338,7 +435,7 @@ priv fn Session.go(mut s: Session, next: Next) needs { Platform, std.sys.Fs } {
 
 /// Pone otro documento en la ventana.
 priv fn Session.replace_with(mut s: Session, bytes: [u8], move path: Option<str>) needs { Platform, std.sys.Fs } {
-    let next = Session.new(bytes, move path, s.home.clone())
+    let next = Session.start(bytes, move path, s.home.clone(), std.mem.take(mut s.tree))
     next.tracker.copy_autosave(s.tracker)
     next.editor.preserve_view_prefs(s.editor)
     s = next

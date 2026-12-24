@@ -1,6 +1,6 @@
 /// Las tablas dibujadas dentro del documento. Cada fila es una hoja: se compone, se pinta y se pulsa
-/// con `TableLayout`, no como un texto seguido. Con el cursor dentro, la tabla entera vuelve a ser
-/// Markdown y sus filas son hojas como las demás.
+/// con `TableLayout`, no como un texto seguido. Con el cursor dentro se sigue viendo dibujada: solo su
+/// celda enseña los marcadores que toca.
 namespace bemd_render
 
 /// Una fila más alta, en píxeles físicos, no se dibuja: la tabla se queda en Markdown.
@@ -25,16 +25,103 @@ priv fn Grid.fit(mut g: Grid, width: f32, scale: f32) needs { Shaper } {
 }
 
 priv fn grid_hit(mut g: Grid, row: u64, x: f32, y: f32) -> (u64, u64) needs { Shaper } { g.layout.hit(g.source, row, x, y) }
-priv fn grid_caret(mut g: Grid, row: u64, offset: u64) -> Rect needs { Shaper } { g.layout.caret(g.source, row, offset) }
+priv fn grid_caret(mut g: Grid, row: u64, offset: u64, preedit: [u8]) -> Rect needs { Shaper } {
+    let r = g.layout.caret_rect(g.source, offset, preedit)
+    Rect { y: r.y - g.layout.row_top(row), ..r }
+}
 priv fn grid_rects(mut g: Grid, row: u64, from: u64, to: u64, mut out: Vec<Rect>) needs { Shaper } { g.layout.range_rects(g.source, row, from, to, mut out) }
 priv fn grid_plain(mut g: Grid, row: u64, from: u64, to: u64, mut out: Vec<u8>) { g.layout.push_plain(g.source, row, from, to, mut out) }
 priv fn Grid.sum(g: Grid, row: u64) -> u64 { g.layout.row_sum(g.source, row) }
 priv fn Grid.paint(mut g: Grid, row: u64, s: Strip) needs { Shaper, Painter } { g.layout.paint_row(g.source, row, s.page, s.y, s.w) }
 
 /// El bloque se dibuja como tabla.
-priv fn is_grid(v: View, group: u64) -> bool {
-    if !(v.groups[group].kind is .Table) || v.raw || v.groups[group].flat { return false }
-    !(v.focus is .Some(f) && f.group == group)
+priv fn is_grid(v: View, group: u64) -> bool { v.groups[group].kind is .Table && !v.raw && !v.groups[group].flat }
+
+/// Una tabla dibujada: su bloque y dónde empieza en el archivo.
+@derive(Copy, Eq, Show)
+pub struct TableSpot {
+    pub group: u64
+    pub start: u64
+}
+
+/// La tabla dibujada que tiene `offset` en una de sus filas. `.None` también en las líneas vacías que la
+/// siguen, aunque para `bemd_core` sean del mismo bloque.
+pub fn View.table_at(mut v: View, d: bemd_core.Document, offset: u64) -> Option<TableSpot> {
+    let pos = d.blocks.find(offset)
+    if v.raw || !(d.blocks.get(pos.index).kind is .Table) { return .None }
+    sync_leaves(mut v, d)
+    if !is_grid(v, pos.index) || !load_grid(mut v, d, pos.index) || lines_below(v, pos.index, offset - pos.start) > 0 { return .None }
+    .Some(TableSpot { group: pos.index, start: pos.start })
+}
+
+/// Sus celdas. `group` viene de `table_at`, sin editar entre medias. Los offsets cuentan desde `start`.
+pub fn View.table(v: View, group: u64) -> view TableLayout { grid_layout(v.groups[group].grid[0]) }
+priv fn grid_layout(g: Grid) -> view TableLayout { g.layout }
+
+/// Líneas que hay desde el final de la tabla ya leída hasta `offset`; 0 si está en una fila.
+priv fn lines_below(v: View, group: u64, offset: u64) -> u64 {
+    let last = v.groups[group].leaves[v.groups[group].leaves.len() - 1].part
+    let n: u64 = 0
+    for i in last.from + last.body..offset { if v.groups[group].grid[0].source.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn grid_line(v: View) -> f32 { std.f32.round(table_para(false).line * v.scale) }
+
+/// Dónde se dibuja el cursor, desde la esquina de la fila `row`. En las líneas vacías que siguen a la
+/// tabla va debajo de ella.
+priv fn caret_in_grid(mut v: View, group: u64, row: u64, offset: u64, preedit: [u8]) -> Rect needs { Shaper } {
+    let below = lines_below(v, group, offset)
+    if below == 0 { return grid_caret(mut v.groups[group].grid[0], row, offset, preedit) }
+    let line = grid_line(v)
+    Rect { x: 0.0, y: v.groups[group].leaves[row].height.to_f32() + (below - 1).to_f32() * line, w: 0.0, h: line }
+}
+
+/// El offset de la línea vacía que hay a la altura `y` de la última fila. `.None` si ahí no se ve ninguna.
+priv fn below_grid(v: View, group: u64, row: u64, y: f32) -> Option<u64> {
+    let leaf = v.groups[group].leaves[row]
+    let down = y - leaf.height.to_f32()
+    if leaf.extra == 0 || down < 0.0 { return .None }
+    let left = (std.num.min(down, leaf.extra.to_f32() - 1.0) / grid_line(v)).to_u64() + 1
+    let source: [u8] = v.groups[group].grid[0].source
+    let at = leaf.part.from + leaf.part.body
+    while left > 0 && at < source.len() {
+        if source[at] == '\n' { left -= 1 }
+        at += 1
+    }
+    .Some(at)
+}
+
+/// Pone el cursor en una tabla dibujada: resalta su celda o, si está en las líneas vacías de debajo, les
+/// hace sitio. `block` es donde empieza la tabla y `caret`, el cursor, los dos en offsets del archivo.
+priv fn focus_grid(mut v: View, d: bemd_core.Document, group: u64, block: u64, caret: u64, preedit: [u8]) needs { Shaper } {
+    if !is_grid(v, group) || !load_grid(mut v, d, group) { return }
+    let below = lines_below(v, group, caret - block)
+    let from = v.lit_from.saturating_sub(block)
+    let to = v.lit_to.saturating_sub(block)
+    if set_grid_focus(mut v.groups[group].grid[0], below == 0, caret - block, from, to, preedit) { v.groups[group].grid[0].fitted = false }
+    let _ = ready_grid(mut v, d, group)
+    if is_grid(v, group) { make_room_below(mut v, group, below) }
+}
+
+/// Verdadero si hay que repartir otra vez las columnas.
+priv fn set_grid_focus(mut g: Grid, on: bool, caret: u64, from: u64, to: u64, preedit: [u8]) -> bool {
+    if on { g.layout.set_focus(g.source, caret, from, to, preedit) } else { g.layout.clear_focus() }
+}
+
+/// El cursor sale de la tabla.
+priv fn unfocus_grid(mut v: View, group: u64) {
+    if !is_grid(v, group) { return }
+    if v.groups[group].grid.len() == 1 && v.groups[group].grid[0].layout.clear_focus() { v.groups[group].grid[0].fitted = false }
+    make_room_below(mut v, group, 0)
+}
+
+priv fn make_room_below(mut v: View, group: u64, lines: u64) {
+    let last = v.groups[group].leaves.len() - 1
+    let extra = (grid_line(v) * lines.to_f32()).to_u32()
+    if v.groups[group].leaves[last].extra == extra { return }
+    v.groups[group].leaves[last].extra = extra
+    measure(mut v, group)
 }
 
 /// Lee la tabla, sin medirla. Falso si no se puede dibujar: entonces pasa a verse en Markdown.
@@ -91,9 +178,8 @@ priv fn ready_grid(mut v: View, d: bemd_core.Document, group: u64) -> bool needs
     true
 }
 
-/// La tabla pasa de dibujada a Markdown, o al revés: lo pintado y medido no vale.
+/// El bloque pasa de tabla dibujada a texto, o al revés: lo pintado y medido no vale.
 priv fn redo_grid(mut v: View, group: u64) {
-    if !(v.groups[group].kind is .Table) { return }
     let grid = is_grid(v, group)
     for row in 0..v.groups[group].leaves.len() {
         release_strips(mut v.atlas, v.groups[group].leaves[row])

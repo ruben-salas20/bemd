@@ -287,6 +287,12 @@ pub struct View {
     /// El índice está pedido, aunque la ventana no le deje sitio.
     pub index: bool
     priv sidebar: Sidebar
+    /// La cabecera del panel lateral y su pestaña «Archivos».
+    priv files: FilesSidebar
+    priv files_folder: str
+    priv file_items: Vec<FileItem>
+    /// La ayuda de atajos.
+    pub help: HelpModal
     priv headings: Vec<bemd_core.Heading>
     priv outline_stale: bool
     priv panels: Panels
@@ -350,7 +356,8 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         folder: "", pictures: [], targets: [], image_fragments: Fragments.new()
         focused: .Document, search: bemd_core.SearchState.new(), search_bar: SearchBar.new(), unsearched: false, found_now: 1
         palette: Palette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
-        panels: Panels { search: [], palette: [], index: [] }, lit_caret: 0, centered: false
+        files: FilesSidebar.new(), files_folder: "", file_items: [], help: HelpModal.new()
+        panels: Panels { search: [], palette: [], index: [], files: [], help: [] }, lit_caret: 0, centered: false
     }
 }
 
@@ -476,8 +483,11 @@ pub fn View.set_mode(mut v: View, mode: ViewMode) {
     let _ = refit(mut v, false)
 }
 
-/// Adopta el tamaño del texto, el modo zen, el índice y el modo de vista de `from`.
+/// Adopta el tamaño del texto, el modo zen, el panel lateral y el modo de vista de `from`.
 pub fn View.copy_prefs(mut v: View, from: View) {
+    v.files.tab = from.files.tab
+    v.files.scroll = from.files.scroll
+    v.files.followed = from.files.followed
     v.set_text_size(from.zoom, from.body)
     v.set_zen(from.zen)
     v.set_index(from.index)
@@ -651,13 +661,13 @@ priv fn View.release_focus(mut v: View) {
     v.active = .None
     let .Some(f) = old else { return }
     v.groups[f.group].leaves[f.leaf].dirty = true
+    unfocus_grid(mut v, f.group)
     v.redo_block(f.group)
 }
 
 /// El cursor entró en un bloque o salió de él. Las vallas del código, que están en su primera y su
-/// última hoja, y las tablas se ven de otra forma.
+/// última hoja, se ven de otra forma.
 priv fn View.redo_block(mut v: View, group: u64) {
-    redo_grid(mut v, group)
     if v.groups[group].kind != .Code { return }
     let last = v.groups[group].leaves.len() - 1
     v.groups[group].leaves[0].dirty = true
@@ -903,12 +913,13 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     let leaf = v.groups[pos.index].leaf_at(caret - pos.start)
     let start = pos.start + v.groups[pos.index].leaves[leaf].part.from
     let pin = std.mem.take(mut v.pin)
-    let line = v.refocus(d, pos.index, leaf, start, caret - start)
+    let composing: [u8] = if v.view_mode == .Read { "" } else { preedit }
+    let line = v.refocus(d, pos.index, leaf, start, caret - start, composing)
     // Lo que se pidió expresamente manda sobre dejar quieta la línea del cursor.
     if pin.is_some() { line = pin }
     let anchor = v.anchor
     let steady = line.is_some() || anchor.is_some()
-    v.compose_active(d, pos.index, leaf, start, caret - start, if v.view_mode == .Read { "" } else { preedit })
+    v.compose_active(d, pos.index, leaf, start, caret - start, composing)
 
     let t0 = std.perf.now_ns()
     place(mut v, line)
@@ -933,12 +944,18 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
 
 priv fn is_focus(v: View, group: u64, leaf: u64) -> bool { v.focus is .Some(f) && f.group == group && f.leaf == leaf }
 
-/// Decide qué hoja se ve en Markdown y con qué marcadores. Si eso va a mover el texto, devuelve
-/// la altura en pantalla que tenía la línea del cursor, para dejarla donde estaba.
-priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, start: u64, offset: u64) -> Option<f32> needs { Shaper } {
+/// Decide qué hoja se ve en Markdown y con qué marcadores, o qué celda si es una tabla. Si eso va a mover
+/// el texto, devuelve la altura en pantalla que tenía la línea del cursor, para dejarla donde estaba.
+priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, start: u64, offset: u64, preedit: [u8]) -> Option<f32> needs { Shaper } {
     let edited = std.mem.replace(mut v.edited, false)
     if v.view_mode != .Live { return .None }
     if v.held && !edited && v.focus.is_some() { return .None }
+    let line = v.refocus_leaf(d, group, leaf, start, offset, edited)
+    focus_grid(mut v, d, group, start - v.groups[group].leaves[leaf].part.from, start + offset, preedit)
+    line
+}
+
+priv fn View.refocus_leaf(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, start: u64, offset: u64, edited: bool) -> Option<f32> needs { Shaper } {
     let part = v.groups[group].leaves[leaf].part
     let next = Focus {
         group, leaf
@@ -949,7 +966,7 @@ priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, 
     let old = v.focus
     if old == .Some(next) { return .None }
     let moved = !is_focus(v, group, leaf)
-    let same = old is .Some(f) && !moved && f.body == next.body && f.fences == next.fences && !v.reveals_more(next)
+    let same = old is .Some(f) && !moved && f.body == next.body && f.fences == next.fences && !is_grid(v, group) && !v.reveals_more(next)
     let line: Option<f32> = if same || edited || v.active.is_none() { .None } else { v.line_on_screen(d, group, leaf, start, offset) }
 
     v.focus = .Some(next)
@@ -959,6 +976,7 @@ priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, 
         return line
     }
     if f.group != group {
+        unfocus_grid(mut v, f.group)
         v.redo_block(f.group)
         v.redo_block(group)
         // Como abajo: el alto de la tabla que se deja decide dónde queda lo demás.
@@ -966,7 +984,7 @@ priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, 
     } else if f.fences != next.fences {
         v.redo_block(group)
     }
-    if moved {
+    if moved && !is_grid(v, f.group) {
         // Se compone ya, aunque no se vea: su altura decide dónde queda todo lo de debajo.
         v.groups[f.group].leaves[f.leaf].dirty = true
         let from = d.blocks.start_of(f.group) + v.groups[f.group].leaves[f.leaf].part.from
@@ -988,7 +1006,7 @@ priv fn View.line_on_screen(mut v: View, d: bemd_core.Document, group: u64, leaf
     if v.groups[group].leaves[leaf].dirty || offset > body { return .None }
     let inside = if is_grid(v, group) {
         if ready_grid(mut v, d, group) { return .None }
-        grid_caret(mut v.groups[group].grid[0], leaf, part.from + offset)
+        caret_in_grid(mut v, group, leaf, part.from + offset, "")
     } else if v.active is .Some(a) && a.group == group && a.leaf == leaf {
         Shaper.caret(SLOT_ACTIVE, v.active_map.to_visible(offset).to_u32())
     } else {
@@ -1005,7 +1023,7 @@ priv fn View.compose_active(mut v: View, d: bemd_core.Document, group: u64, leaf
     let part = v.groups[group].leaves[leaf].part
     let _ = ready_grid(mut v, d, group)
     if is_grid(v, group) {
-        v.active = .Some(Active { group, leaf, caret: grid_caret(mut v.groups[group].grid[0], leaf, part.from + offset) })
+        v.active = .Some(Active { group, leaf, caret: caret_in_grid(mut v, group, leaf, part.from + offset, preedit) })
         set_label(mut v.gutter, "")
         return
     }
@@ -1929,6 +1947,7 @@ priv fn View.hit_leaf(mut v: View, d: bemd_core.Document, group: u64, leaf: u64,
     let start = block + v.groups[group].leaves[leaf].part.from
     let _ = ready_grid(mut v, d, group)
     if is_grid(v, group) {
+        if below_grid(v, group, leaf, y) is .Some(at) { return (block + at, block + at) }
         let (a, b) = grid_hit(mut v.groups[group].grid[0], leaf, x, y)
         return (block + a, block + b)
     }
@@ -1971,14 +1990,14 @@ priv fn View.spot(mut v: View, d: bemd_core.Document, caret: u64) -> Spot needs 
     if v.edited && !ready {
         v.lit_from = caret
         v.lit_to = caret
-        let _ = v.refocus(d, group, leaf, start, offset)
+        let _ = v.refocus(d, group, leaf, start, offset, "")
         // Sigue siendo una edición sin dibujar: lo que decide `render` por eso no cambia.
         v.edited = true
         ready = false
     }
     let _ = ready_grid(mut v, d, group)
     if is_grid(v, group) {
-        let r = grid_caret(mut v.groups[group].grid[0], leaf, start - pos.start + offset)
+        let r = caret_in_grid(mut v, group, leaf, start - pos.start + offset, "")
         return Spot { group, leaf, block: pos.start, slot: SLOT_LEAF, caret: r }
     }
     if ready || v.edited {
@@ -2007,8 +2026,20 @@ pub fn View.vertical(mut v: View, d: bemd_core.Document, caret: u64, down: bool)
     v.goal_x = .Some(goal)
     let line = v.style(group).para.scaled(v.scale, 0.0).line
     let y = a.caret.y + a.caret.h / 2.0 + if down { line } else { 0.0 - line }
-    // En una tabla dibujada se pasa de fila en fila.
-    if is_grid(v, group) { y = if down { 1.0e6 } else { -1.0 } }
+    if is_grid(v, group) {
+        let below = lines_below(v, group, caret - block)
+        if below > 0 && !down {
+            let up = v.groups[group].leaves[leaf].height.to_f32() + (below.to_f32() - 1.5) * grid_line(v)
+            return bemd_core.floor_boundary(d.buffer, v.hit_leaf(d, group, leaf, block, goal, up).1)
+        }
+        // Dentro de una celda de varias líneas se pasa de una a otra; en su borde, a la fila de al lado.
+        if below == 0 {
+            let at = v.hit_leaf(d, group, leaf, block, goal, y).1
+            let r = caret_in_grid(mut v, group, leaf, at - block, "")
+            if if down { r.y > a.caret.y } else { r.y < a.caret.y } { return bemd_core.floor_boundary(d.buffer, at) }
+        }
+        y = if down { 1.0e6 } else { -1.0 }
+    }
     if y < 0.0 {
         if leaf > 0 {
             leaf -= 1

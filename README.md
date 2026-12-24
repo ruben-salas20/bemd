@@ -22,6 +22,8 @@ Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
 - **Respeta el archivo.** Abrir y guardar sin editar lo deja idéntico, byte a byte.
 - **Guarda sin riesgo.** Escribe una copia temporal y solo entonces sustituye el archivo.
 - **Vigila el disco.** Si otro programa cambia el archivo, lo recarga. Si además tienes cambios sin guardar, te pregunta.
+- **Edita las tablas ya dibujadas**, celda a celda, sin ver las barras del Markdown.
+- **Abre carpetas** y enseña sus archivos `.md` en un panel lateral.
 - **Entiende el Markdown de GitHub.** Tablas, casillas, notas al pie, código coloreado y avisos `> [!NOTE]`.
 - **Muestra el frontmatter**, la cabecera entre `---` de archivos como `SKILL.md`, y deja editarlo.
 - **Enseña imágenes PNG locales** dentro del texto.
@@ -67,7 +69,7 @@ bemd                # abre un documento de muestra
 bemd --help         # todas las opciones
 ```
 
-También puedes arrastrar un `.md` a la ventana.
+También puedes arrastrar un `.md` a la ventana, o abrir una carpeta con `Ctrl+Shift+P`.
 
 ## Modos
 
@@ -76,18 +78,22 @@ También puedes arrastrar un `.md` a la ventana.
 | **Viva** | por defecto | El documento compuesto, con la sintaxis solo donde está el cursor |
 | **Lectura** | `Ctrl+E` | Sin cursor ni sintaxis. No se puede editar |
 | **Doble** | `Ctrl+Shift+E` o `Ctrl+\` | Markdown a la izquierda y resultado a la derecha |
-| **Zen** | `F11` | Sin barras ni índice, con la línea activa a media altura |
+| **Zen** | `F11` | Sin barras ni panel lateral, con la línea activa a media altura |
 
 El mismo atajo activa y desactiva cada modo. Zen se combina con los otros tres.
 
 ## Atajos de teclado
+
+`F1` o `Ctrl+/` los enseña dentro de `bemd`; también sirve pulsar `F1 atajos`, abajo a la derecha.
+En un teclado español o latinoamericano, `Ctrl+/` es `Ctrl+Shift+7`. `Esc` cierra la ayuda.
 
 ### Archivo
 
 | Atajo | Acción |
 |---|---|
 | `Ctrl+N` | Documento nuevo |
-| `Ctrl+P` | Abrir |
+| `Ctrl+P` | Abrir un archivo |
+| `Ctrl+Shift+P` | Abrir una carpeta y ver sus archivos `.md` |
 | `Ctrl+S` | Guardar |
 | `Ctrl+Shift+S` | Guardar como |
 | `Ctrl+Q` | Cerrar. Con cambios sin guardar, la segunda pulsación los descarta |
@@ -108,7 +114,7 @@ Cuando `bemd` avisa de algo pendiente:
 | `Ctrl+F` | Buscar |
 | `Enter` / `Shift+Enter` | Coincidencia siguiente / anterior |
 | `Ctrl+O` | Ir a un título. Basta con escribir parte del nombre |
-| `Ctrl+Shift+O` | Mostrar u ocultar el índice |
+| `Ctrl+Shift+O` | Mostrar u ocultar el panel lateral, con los títulos y los archivos |
 | `Esc` | Cerrar la búsqueda o la lista de títulos |
 | `Inicio` / `Fin` | Principio / final de la línea |
 | `Ctrl+Inicio` / `Ctrl+Fin` | Principio / final del documento |
@@ -127,6 +133,17 @@ Cuando `bemd` avisa de algo pendiente:
 | `Enter` | En una lista, abre el elemento siguiente; en uno vacío, la cierra |
 | `Tab` / `Shift+Tab` | Aumentar / reducir la sangría |
 
+### Tablas
+
+| Atajo | Acción |
+|---|---|
+| `Tab` / `Shift+Tab` | Celda siguiente / anterior |
+| `Enter` | Celda de debajo |
+| `Tab` en la última celda, o `Enter` en la última fila | Añadir una fila |
+| `↑` / `↓` | Fila de arriba / de abajo; en los extremos, salir de la tabla |
+
+Para quitar filas o cambiar columnas, usa el modo Doble, donde la tabla es Markdown.
+
 ### Ver
 
 | Atajo | Acción |
@@ -139,6 +156,7 @@ Cuando `bemd` avisa de algo pendiente:
 - Un clic en una casilla la marca o la desmarca.
 - Doble clic selecciona la palabra. Triple clic selecciona el bloque.
 - `Shift` + clic amplía la selección.
+- Un clic en un archivo del panel lateral lo abre. Si tienes cambios sin guardar, pregunta antes.
 
 ## Configuración
 
@@ -168,7 +186,7 @@ zen = false
 | `autosave` | Guardar solo | `true` o `false` | `false` |
 | `autosave_ms` | Espera sin teclear antes de guardar solo, en milisegundos | De 200 a 60000 | `800` |
 | `mode` | Modo inicial | `"live"` (Viva), `"read"` (Lectura) o `"split"` (Doble) | `"live"` |
-| `sidebar` | Empezar con el índice abierto | `true` o `false` | `false` |
+| `sidebar` | Empezar con el panel lateral abierto | `true` o `false` | `false` |
 | `zen` | Empezar en modo Zen | `true` o `false` | `false` |
 
 - Las secciones `[editor]` y `[ui]` son opcionales y admiten cualquiera de estas claves.

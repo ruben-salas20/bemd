@@ -1,5 +1,6 @@
-/// La búsqueda, la paleta de títulos y el índice lateral dentro de `View`: cuándo están abiertos, qué
-/// contienen y cómo se dibujan sobre el documento. Sus medidas están en `overlay.blood`.
+/// La búsqueda, la paleta de títulos, el panel lateral y la ayuda dentro de `View`: cuándo están abiertos,
+/// qué contienen y cómo se dibujan sobre el documento. Sus medidas están en `overlay.blood`,
+/// `sidebar_files.blood` y `help.blood`.
 namespace bemd_render
 
 /// Quién recibe lo que se teclea.
@@ -15,6 +16,12 @@ pub enum PanelHit {
     Panel
     /// Una fila del índice. `at` es donde empieza el texto de su título.
     Heading { at: u64 }
+    /// La pestaña «Archivos», que ya es la que se ve.
+    FilesTab
+    /// El botón «Abrir carpeta…».
+    OpenFolder
+    /// Una fila de la lista que recibió `set_files`.
+    File { index: u64 }
 }
 
 /// Lo que ya está pintado de cada panel, un texto por posición.
@@ -22,6 +29,8 @@ priv struct Panels {
     search: Vec<Label>
     palette: Vec<Label>
     index: Vec<Label>
+    files: Vec<Label>
+    help: Vec<Label>
 }
 
 pub fn View.typing(v: View) -> Typing { v.focused }
@@ -150,12 +159,28 @@ pub fn View.set_index(mut v: View, on: bool) {
     let _ = refit(mut v, false)
 }
 
-/// Desplaza el índice si el puntero está encima. Falso si no lo está.
+/// Desplaza la lista del panel lateral si el puntero está encima. Falso si no lo está.
 pub fn View.scroll_index(mut v: View, x: f32, y: f32, dy: f32) -> bool {
-    if !contains(v.sidebar.area, x, y) { return false }
-    v.sidebar.scroll_by(dy)
+    if !contains(v.files.area, x, y) { return false }
+    if v.files.tab is .Files { v.files.scroll_by(dy) } else { v.sidebar.scroll_by(dy) }
     true
 }
+
+/// Lo que enseña la pestaña «Archivos». `folder` es el nombre de la carpeta, vacío si no hay ninguna.
+pub fn View.set_files(mut v: View, folder: str, move items: Vec<FileItem>) {
+    v.files_folder = folder.clone()
+    v.file_items = items
+}
+
+pub fn View.side_tab(v: View) -> SidebarTab { v.files.tab }
+
+pub fn View.set_side_tab(mut v: View, tab: SidebarTab) { v.files.tab = tab }
+
+/// El panel lateral se ve: está pedido y la ventana le deja sitio.
+pub fn View.has_side(v: View) -> bool { frame_of(v).side.w > 0.0 }
+
+/// El punto está sobre la pista `F1 atajos` de la barra inferior.
+pub fn View.hit_help(v: View, x: f32, y: f32) -> bool { v.chrome.hit_help(x, y) }
 
 /// Deja el cursor, que acaba de moverse a un título, en lo alto de la ventana.
 pub fn View.pin_to_top(mut v: View) { v.pin = .Some(std.f32.round(TOP * v.scale)) }
@@ -174,9 +199,22 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
         v.focused = .Search
         return .Panel
     }
-    if !contains(v.sidebar.area, x, y) {
+    if !contains(v.files.area, x, y) {
         v.focused = .Document
         return .None
+    }
+    match v.files.hit(x, y) {
+        .TabOutline => {
+            v.files.tab = .Outline
+            return .Panel
+        }
+        .TabFiles => {
+            v.files.tab = .Files
+            return .FilesTab
+        }
+        .OpenFolder => { return .OpenFolder }
+        .FileIndex { index } => { return .File(index) }
+        .None => {}
     }
     // La lista tiene que ser la que se ve: los títulos se leen al dibujar.
     if v.outline_stale { return .Panel }
@@ -185,16 +223,24 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
 
 // ---- Dibujo ----
 
-/// Dibuja los paneles abiertos encima de todo: índice, búsqueda y paleta. Falso si faltó sitio en el
-/// atlas.
+/// Dibuja los paneles abiertos encima de todo: el lateral, búsqueda, paleta y ayuda. Falso si faltó sitio
+/// en el atlas.
 priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Painter } {
     let k = v.ui_scale
-    v.sidebar.update(frame, v.headings, if frame.side.w > 0.0 { bemd_core.active_heading(v.headings, v.lit_caret) } else { .None })
+    v.files.update(frame, v.files_folder, v.file_items)
+    if !emit_paint(v.files.paint, mut v.panels.files, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
+    // El índice ocupa lo que queda bajo las pestañas, y nada si se ven los archivos.
+    let list = if v.files.tab is .Outline { v.files.body } else { Rect {} }
+    let active: Option<u64> = if list.w > 0.0 { bemd_core.active_heading(v.headings, v.lit_caret) } else { .None }
+    v.sidebar.update(ChromeLayout { side: list, ..frame }, v.headings, active)
     if !emit_paint(v.sidebar.paint, mut v.panels.index, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
     v.search_bar.update(frame, v.search)
     if !emit_paint(v.search_bar.paint, mut v.panels.search, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Search) { return false }
     v.palette.update(frame, v.headings)
-    emit_paint(v.palette.paint, mut v.panels.palette, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Palette)
+    if !emit_paint(v.palette.paint, mut v.panels.palette, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Palette) { return false }
+    // La última: su velo tapa todo lo demás.
+    v.help.update(frame)
+    emit_paint(v.help.paint, mut v.panels.help, mut v.atlas, mut v.cost, mut v.draws, k, false)
 }
 
 /// `typing` dibuja un cursor detrás del primer texto, que es donde se escribe.

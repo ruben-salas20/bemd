@@ -16,22 +16,122 @@ priv fn images(v: View) -> Vec<Draw> {
     out
 }
 
-test "una tabla se dibuja con el cursor fuera y vuelve a Markdown con el cursor dentro" {
+test "una tabla se dibuja también con el cursor dentro, y solo su celda se resalta y enseña marcadores" {
     let desk = Mutex.new(new_desk())
     provide { Book(desk), CountPaints(desk) } {
         let d = bemd_core.Document.from_bytes("Arriba\n\n| a | b |\n|---|---|\n| **c** | d |\n\nAbajo\n")
         let v = in_mode(d, 0, 920.0, 900.0, .Live)
-        assert is_grid(v, 1) && boxes(v, COAGULO).len() > 0
+        let lines = boxes(v, COAGULO).len()
+        assert is_grid(v, 1) && lines > 0 && boxes(v, SUPERFICIE).len() == 0
         let drawn = v.groups[1].height
+        let narrow = v.groups[1].grid[0].layout.width()
         v.render(d, place_of(d, "c**"), "")
-        assert !is_grid(v, 1) && boxes(v, COAGULO).len() == 0
-        assert v.groups[1].height != drawn
-        v.render(d, 0, "")
         assert is_grid(v, 1) && v.groups[1].height == drawn
-        // En Lectura se dibuja esté donde esté el cursor.
+        assert boxes(v, SUPERFICIE).len() == 1 && boxes(v, COAGULO).len() == lines + 4
+        assert v.groups[1].grid[0].layout.width() > narrow
+
+        // Otra celda, sin marcadores: la primera los vuelve a ocultar.
+        v.render(d, place_of(d, "d |\n"), "")
+        assert v.groups[1].grid[0].layout.width() == narrow && boxes(v, SUPERFICIE).len() == 1
+        // Lo que se está componiendo se ve en la celda, y el cursor va detrás.
+        let before = v.caret_rect().x
+        v.render(d, place_of(d, "d |\n"), "´")
+        assert v.groups[1].grid[0].layout.width() > narrow && v.caret_rect().x > before
+        v.render(d, 0, "")
+        assert boxes(v, SUPERFICIE).len() == 0 && boxes(v, COAGULO).len() == lines
+        assert v.groups[1].height == drawn && v.groups[1].grid[0].layout.width() == narrow
+
+        // En Lectura no hay celda activa.
         v.set_mode(.Read)
         v.render(d, place_of(d, "c**"), "")
-        assert is_grid(v, 1)
+        assert is_grid(v, 1) && boxes(v, SUPERFICIE).len() == 0
+    }
+    let _ = desk.into_inner()
+}
+
+test "en las líneas vacías que siguen a una tabla, el cursor va debajo de ella y no en una celda" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        for newline in ["\n", "\r\n"] {
+            let d = bemd_core.Document.from_bytes("| a |\n|---|\n| c |\n\n\nAbajo".replace("\n", newline))
+            let end = place_of(d, "c") + 3
+            let v = in_mode(d, end, 920.0, 900.0, .Live)
+            let row = v.caret_rect()
+            let height = v.groups[0].height
+            assert v.table_at(d, end) is .Some(t) && t.start == 0
+            for i in 1..3u64 {
+                let at = end + i * newline.len()
+                v.render(d, at, "")
+                let r = v.caret_rect()
+                assert v.table_at(d, at).is_none() && boxes(v, SUPERFICIE).len() == 0
+                assert r.x < row.x + 1.0 && r.y > row.y && v.groups[0].height > height
+                assert v.locate(d, 500.0, r.y + r.h / 2.0) == at
+                assert v.vertical(d, at, false) == (if i == 1 { place_of(d, "c") } else { at - newline.len() })
+                v.reveal_caret(false)
+            }
+            v.render(d, d.buffer.len(), "")
+            assert v.groups[0].height == height
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+test "arriba y abajo recorren las líneas de una celda antes de cambiar de fila, en la misma columna" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let long = repeated("palabra ", 40)
+        let d = bemd_core.Document.from_bytes("| a | b |\n|---|---|\n| ${long}| x |\n| c | y |\n\nFin")
+        let first = place_of(d, "palabra")
+        let v = in_mode(d, first, 920.0, 900.0, .Live)
+        let caret = first
+        let steps: u64 = 0
+        while caret < first + long.len() {
+            let next = v.vertical(d, caret, true)
+            assert next > caret
+            caret = next
+            steps += 1
+            v.reveal_caret(true)
+            v.render(d, caret, "")
+        }
+        assert steps > 2 && caret == place_of(d, "c | y")
+        // Desde la celda corta de al lado no hay más líneas: se pasa a la fila siguiente.
+        v.reveal_caret(false)
+        v.render(d, place_of(d, "x |"), "")
+        assert v.vertical(d, place_of(d, "x |"), true) == place_of(d, "y |")
+    }
+    let _ = desk.into_inner()
+}
+
+test "el panel lateral cambia de pestaña, y cada una responde a sus clics y a la rueda" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("# Uno\n\nA")
+        let v = in_mode(d, 2, 1200.0, 400.0, .Live)
+        let items: Vec<FileItem> = []
+        for i in 0..40u64 { items.push(FileItem { label: "a$i.md", depth: 0, is_dir: false, active: i == 0 }) }
+        v.set_files("notas", items)
+        assert !v.has_side()
+        v.set_index(true)
+        v.render(d, 2, "")
+        assert v.has_side() && v.side_tab() == .Outline && v.sidebar.area.h > 0.0
+        let list = v.files.body
+        assert v.hit_panel(d, 200.0, v.files.tabs.y + 4.0) == .FilesTab && v.side_tab() == .Files
+        v.render(d, 2, "")
+        assert v.sidebar.area.h == 0.0 && v.files.body.y > list.y
+        assert v.hit_panel(d, 60.0, v.files.button.y + 4.0) == .OpenFolder
+        assert v.hit_panel(d, 60.0, v.files.body.y + 4.0) == .File(0)
+        assert v.scroll_index(60.0, 200.0, v.files.row * 3.0) && !v.scroll_index(800.0, 200.0, 50.0)
+        v.render(d, 2, "")
+        assert v.hit_panel(d, 60.0, v.files.body.y + 4.0) == .File(3)
+        assert v.hit_panel(d, 20.0, v.files.tabs.y + 4.0) == .Panel && v.side_tab() == .Outline
+        v.render(d, 2, "")
+        assert v.hit_panel(d, 60.0, v.sidebar.area.y + 4.0) == .Heading { at: 2 }
+        // Tan baja que no cabe ni una fila.
+        for height in [60.0f32, 100.0, 140.0, 160.0] {
+            v.resize(1200.0, height, 1.0)
+            v.render(d, 2, "")
+            assert v.sidebar.area.h == 0.0 || v.sidebar.area.h >= v.sidebar.row
+        }
     }
     let _ = desk.into_inner()
 }
