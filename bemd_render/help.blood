@@ -43,7 +43,7 @@ const VIEW_SHORTCUTS: [Shortcut; 7] = [
     Shortcut { keys: "F1 / Ctrl+/", action: "Esta ayuda" }
 ]
 
-const EDIT_SHORTCUTS: [Shortcut; 11] = [
+const EDIT_SHORTCUTS: [Shortcut; 12] = [
     Shortcut { keys: "Ctrl+B", action: "Negrita" }
     Shortcut { keys: "Ctrl+I", action: "Cursiva" }
     Shortcut { keys: "Ctrl+K", action: "Enlace" }
@@ -53,8 +53,9 @@ const EDIT_SHORTCUTS: [Shortcut; 11] = [
     Shortcut { keys: "Shift+Tab", action: "Anterior celda o menos sangría" }
     Shortcut { keys: "Ctrl+Enter", action: "Añadir fila debajo" }
     Shortcut { keys: "Ctrl+Shift+→", action: "Añadir columna a la derecha" }
-    Shortcut { keys: "Ctrl+rueda", action: "Zoom" }
-    Shortcut { keys: "Ctrl+0", action: "Zoom al 100 %" }
+    Shortcut { keys: "Ctrl + / −", action: "Letra más grande o pequeña" }
+    Shortcut { keys: "Ctrl+rueda", action: "Tamaño de letra" }
+    Shortcut { keys: "Ctrl+0", action: "Tamaño normal" }
 ]
 
 pub struct HelpModal {

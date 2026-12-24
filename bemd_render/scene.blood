@@ -341,6 +341,9 @@ priv struct Focus {
 
 const ZOOM_MIN: f32 = 0.5
 const ZOOM_MAX: f32 = 3.0
+/// Hasta dónde llegan los pasos de 1 px, en píxeles lógicos.
+const FONT_MIN: f32 = 10.0
+const FONT_MAX: f32 = 44.0
 /// Tamaño del cuerpo en `block_style`, en píxeles lógicos.
 const BODY_SIZE: f32 = 18.0
 /// Líneas por petición a `Shaper.range_rects`, que devuelve como mucho 64 rectángulos.
@@ -549,9 +552,22 @@ pub fn View.set_zoom(mut v: View, zoom: f32) { v.set_text_size(zoom, v.body) }
 /// Tamaño del cuerpo con el zoom al 100 %, en píxeles lógicos. Lo demás crece en proporción.
 pub fn View.set_body_size(mut v: View, size: f32) { v.set_text_size(v.zoom, size / BODY_SIZE) }
 
+/// Lo que mide de verdad el cuerpo, con el zoom, en píxeles lógicos.
+pub fn View.font_size(v: View) -> f32 { std.f32.round(v.zoom * v.body * BODY_SIZE * 100.0) / 100.0 }
+
+/// Pone el zoom con el que el cuerpo mide `size` píxeles lógicos.
+pub fn View.set_font_size(mut v: View, size: f32) { v.set_zoom(size / (v.body * BODY_SIZE)) }
+
+/// Cambia el cuerpo `steps` píxeles enteros. Un tamaño configurado fuera de los límites no salta a ellos.
+pub fn View.step_font_size(mut v: View, steps: f32) {
+    let size = v.font_size()
+    v.set_font_size(std.num.clamp(std.f32.round(size) + steps, std.num.min(size, FONT_MIN), std.num.max(size, FONT_MAX)))
+}
+
 priv fn View.set_text_size(mut v: View, zoom: f32, body: f32) {
-    // Una letra grande no amplía el máximo: las franjas tienen que caber en una textura.
-    let next = std.f32.round(std.num.clamp(zoom, ZOOM_MIN, ZOOM_MAX / std.num.max(body, 1.0)) * 100.0) / 100.0
+    // El máximo cuenta los dos juntos: las franjas tienen que caber en una textura. El mínimo baja con una
+    // letra grande, para que también se pueda llegar a `FONT_MIN`.
+    let next = std.num.clamp(zoom, ZOOM_MIN / std.num.max(body, 1.0), ZOOM_MAX / body)
     if next == v.zoom && body == v.body { return }
     let ratio = next * body / (v.zoom * v.body)
     let caret = v.caret_rect()
@@ -1833,7 +1849,7 @@ priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
     if !v.emit_table_bar() { return false }
     // Encima del documento: primero los fondos de las barras y después sus textos.
     let frame = frame_of(v)
-    v.chrome.zoom = std.f32.round(v.zoom * 100.0).to_u32()
+    v.chrome.font_size = std.f32.round(v.font_size()).to_u32()
     v.chrome.update(frame, v.stats)
     v.draws.append_copy(v.chrome.draws)
     // Las cifras son los últimos textos de `labels`.

@@ -519,18 +519,27 @@ test "zen, zoom y Ctrl+A no pierden el sitio" {
         assert e.view.zen
         tap(mut e, KEY_F11, 0)
         assert !e.view.zen
-        let keys: [u32; 3] = ['+', '=', '-']
-        for key in keys {
-            tap(mut e, '0', MOD_CTRL)
-            assert e.view.zoom == 1.0
-            tap(mut e, key, MOD_CTRL)
-            assert (e.view.zoom > 1.0) == (key != keys[2]) && e.view.zoom != 1.0
+        // Pasan por SDL, como las de verdad. En latam `=` es `Shift+0`, y las tres últimas son las del
+        // teclado numérico: `SDLK_KP_PLUS`, `SDLK_KP_MINUS` y `SDLK_KP_0`.
+        for (key, mods, want) in [
+            (0x2bu32, MOD_CTRL, 21.0f32), ('=', MOD_CTRL, 21.0), ('=', MOD_CTRL | MOD_SHIFT, 21.0), ('0', MOD_CTRL | MOD_SHIFT, 21.0)
+            ('-', MOD_CTRL, 19.0), ('0', MOD_CTRL, 18.0), (0x40000057, MOD_CTRL, 21.0), (0x40000056, MOD_CTRL, 19.0), (0x40000062, MOD_CTRL, 18.0),
+        ] {
+            e.view.set_font_size(20.0)
+            send(mut e, EV_KEY, key, mods, "")
+            assert e.view.font_size() == want
         }
-        tap(mut e, '0', MOD_CTRL)
+        // Sin `Ctrl`, el teclado numérico solo escribe.
+        send(mut e, EV_KEY, 0x40000057, 0, "")
+        assert e.view.font_size() == 18.0
         mouse(mut e, EV_WHEEL, 0.0, 2.0, 0, MOD_CTRL)
-        assert e.view.zoom == 1.21
+        assert e.view.font_size() == 20.0
         mouse(mut e, EV_WHEEL, 0.0, 0.0 - 2.0, 0, MOD_CTRL)
-        assert e.view.zoom == 1.0
+        assert e.view.font_size() == 18.0
+        // Un panel táctil manda fracciones, que se suman.
+        for _ in 0..8u64 { mouse(mut e, EV_WHEEL, 0.0, 0.25, 0, MOD_CTRL) }
+        assert e.view.font_size() == 20.0
+        tap(mut e, '0', MOD_CTRL)
 
         // Ctrl+A selecciona todo sin saltar al final.
         let top = e.view.locate(e.doc, 200.0, 300.0)
@@ -961,9 +970,9 @@ test "pulsar un título en la paleta salta a él, y el resto de la paleta no hac
 
             // Fuera de la paleta, la cierra sin mover el cursor; el siguiente clic ya es del texto.
             tap(mut e, 'o', MOD_CTRL)
-            click(mut e, x, 690.0 * scale, 1)
+            click(mut e, x, 650.0 * scale, 1)
             assert e.selection == bemd_core.Selection.at(two) && e.view.typing() == .Document
-            click(mut e, x, 690.0 * scale, 1)
+            click(mut e, x, 650.0 * scale, 1)
             assert e.selection != bemd_core.Selection.at(two)
             Platform.close()
         }
@@ -1442,20 +1451,20 @@ test "sin argumento se retoman el último archivo y la última carpeta, si sigue
         std.sys.Fs.write(binary, [0xffu8, 0xfe])?
 
         // El archivo y su carpeta: solo se despliega el camino hasta él.
-        let s = Session.resume(AppState { last_file: .Some(deep.clone()), last_folder: .Some(notes.clone()) }, .None)
+        let s = Session.resume(AppState { last_file: .Some(deep.clone()), last_folder: .Some(notes.clone()), font_size: .None }, .None)
         assert content(s) == "hondo" && s.editor.view.files_folder == "notas" && !s.state_changed
         assert !s.editor.view.files.is_collapsed("hondo") && s.editor.view.files.is_collapsed("otra")
 
         // La carpeta retomada manda aunque el archivo sea de otra.
-        let far = Session.resume(AppState { last_file: .Some(loose.clone()), last_folder: .Some(notes.clone()) }, .None)
+        let far = Session.resume(AppState { last_file: .Some(loose.clone()), last_folder: .Some(notes.clone()), font_size: .None }, .None)
         assert content(far) == "suelto" && far.editor.view.files_folder == "notas" && far.editor.view.files.is_collapsed("hondo")
 
         // Lo que ya no está, o no es texto, deja la muestra; la carpeta se carga igual.
         for gone in [dir.join("borrado.md")?, binary, notes.clone()] {
-            let m = Session.resume(AppState { last_file: .Some(gone.clone()), last_folder: .Some(notes.clone()) }, .None)
+            let m = Session.resume(AppState { last_file: .Some(gone.clone()), last_folder: .Some(notes.clone()), font_size: .None }, .None)
             assert content(m) == SAMPLE && m.editor.path.is_none() && m.editor.view.files_folder == "notas"
         }
-        let bare = Session.resume(AppState { last_file: .Some(loose.clone()), last_folder: .Some(dir.join("borrada")?) }, .None)
+        let bare = Session.resume(AppState { last_file: .Some(loose.clone()), last_folder: .Some(dir.join("borrada")?), font_size: .None }, .None)
         assert content(bare) == "suelto" && bare.editor.view.files_folder == "aparte"
         let first = Session.resume(AppState.new(), .None)
         assert content(first) == SAMPLE && first.editor.view.file_items.len() == 0 && !first.state_changed
@@ -1469,6 +1478,75 @@ test "sin argumento se retoman el último archivo y la última carpeta, si sigue
         assert content(first) == "" && first.state.last_file == .Some(deep.clone()) && first.state.last_folder == .Some(notes.clone())
         push(mut first, EV_DIALOG_OPEN, 0, 0, loose)
         assert content(first) == "suelto" && first.state.last_file == .Some(loose.clone())
+        Platform.close()
+    }
+}
+
+// ---- Tamaño de letra ----
+
+/// Lleva el estado al disco y abre otra sesión con lo que haya allí y esa configuración.
+priv fn reopened(mut s: Session, home: str, config: str) -> Session needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs } fails { std.Malformed } {
+    let map = std.sys.EnvMap.from([("XDG_STATE_HOME", home.clone())])?
+    provide { std.sys.Env.Fixed(move map) } {
+        s.save_state()
+        let next = Session.resume(AppState.load(), .None)
+        next.configure(Config.parse(std.bytes.of_str(config)))
+        next.editor.render()
+        next
+    }
+}
+
+test "el tamaño de letra se cambia con los botones, las teclas y la rueda, y la próxima sesión lo recuerda" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("letra", 1536, 960, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let file = dir.join("bemd/state.toml")?
+        let s = Session.new("uno", .None, .None)
+        s.configure(Config.default())
+        let caret = s.editor.selection
+        let shown: Vec<f32> = [s.editor.view.font_size()]
+
+        // Pulsar deprisa cuenta cada vez.
+        for clicks in 1u32..=3 { click_bar(mut s, .ZoomIn, clicks) }
+        shown.push(s.editor.view.font_size())
+        click_bar(mut s, .ZoomOut, 1)
+        click_bar(mut s, .ZoomOut, 2)
+        shown.push(s.editor.view.font_size())
+        assert shown.view_of() == [18.0f32, 21.0, 19.0] && s.editor.view.chrome.font_size == 19
+        assert s.editor.selection == caret && s.editor.drag.is_none() && content(s) == "uno"
+        s = reopened(mut s, home, "")?
+        assert s.editor.view.font_size() == 19.0 && holds(file, "font_size = 19.0\n")? && !s.state_changed
+
+        push(mut s, EV_KEY, '+', MOD_CTRL, "")
+        s = reopened(mut s, home, "")?
+        assert s.editor.view.font_size() == 20.0
+        push(mut s, EV_KEY, '-', MOD_CTRL, "")
+        s.handle(Event { kind: EV_WHEEL, y: -4.0, mods: MOD_CTRL })
+        // Manda sobre `config.toml`, y abrir otro documento no lo cambia.
+        s = reopened(mut s, home, "font_size = 24\nzoom = 1.5")?
+        assert s.editor.view.font_size() == 15.0
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        assert s.editor.view.font_size() == 15.0 && s.state.font_size == .Some(15.0)
+        // El tamaño normal es el `font_size` de `config.toml`, sin su `zoom`.
+        click_bar(mut s, .ZoomReset, 1)
+        assert s.editor.view.font_size() == 24.0
+        s = reopened(mut s, home, "font_size = 24\nzoom = 1.5")?
+        assert s.editor.view.font_size() == 24.0
+
+        // De vuelta al tamaño configurado, vuelve a mandar `config.toml`.
+        s = reopened(mut s, home, "")?
+        push(mut s, EV_KEY, '0', MOD_CTRL, "")
+        assert s.editor.view.font_size() == 18.0
+        s = reopened(mut s, home, "font_size = 22")?
+        assert s.editor.view.font_size() == 22.0 && holds(file, "")?
+
+        // En zen no se ve el control, pero las teclas siguen valiendo.
+        push(mut s, EV_KEY, KEY_F11, 0, "")
+        push(mut s, EV_KEY, '+', MOD_CTRL, "")
+        s.editor.render()
+        assert s.editor.view.font_size() == 23.0 && s.editor.view.chrome.button(.ZoomIn).w == 0.0
         Platform.close()
     }
 }

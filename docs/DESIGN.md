@@ -141,7 +141,7 @@ La columna mide 720 px.
 |---|---|---|
 | Barra superior | 36 px | Botones `☰`, `Abrir`, `Carpeta` y `Guardar` (con gota si hay cambios sin guardar), ruta, y botones del modo, `Buscar` y `?` |
 | Lienzo | 720 px, centrado | Margen de 64 px a la izquierda para marcadores |
-| Barra inferior | 28 px | Línea y columna, palabras, minutos de lectura y la pista `F1 atajos`, que se puede pulsar |
+| Barra inferior | 28 px | Línea y columna, tamaño de letra (`−  18 px  +`), palabras, minutos de lectura y la pista `F1 atajos`. El tamaño y la pista se pueden pulsar, y se esconden si no caben |
 | Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos» y «Archivos», y fila con el nombre de la carpeta y «Cambiar». Las subcarpetas empiezan plegadas; un clic las despliega |
 | Botones de tabla | 22 px, 4 px por encima de la tabla | `+ Fila`, `− Fila`, `+ Col`, `− Col`. Solo en la tabla del cursor, en la vista viva |
 | Ayuda (`F1`) | 720 px, centrada | Todos los atajos, sobre un velo que oscurece la ventana |
@@ -228,7 +228,7 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Negrita / cursiva / enlace |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
 | `Ctrl+Enter` / `Ctrl+Shift+→` | En una tabla, añadir una fila debajo / una columna a la derecha |
-| `Ctrl` + rueda, `Ctrl+0` | Tamaño del texto |
+| `Ctrl++`, `Ctrl+-`, `Ctrl` + rueda, `Ctrl+0` | Tamaño del texto, de píxel en píxel |
 | `F1` o `Ctrl+/` | Ver todos los atajos |
 
 En los teclados español y latinoamericano `/` es `Shift+7`, así que `Ctrl+/` se pulsa como `Ctrl+Shift+7`.

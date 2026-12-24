@@ -895,7 +895,7 @@ test "las barras siguen a la edición y no al zoom" {
         v.render(d, 15, "")
         let bars = boxes(v, VACIO)
         assert bars.len() == 2 && bars[0].h == 36.0 && bars[1].h == 28.0 && bars[1].y == 872.0
-        assert (v.chrome.label(.Stats).text.to_str() ?? "").starts_with("200 % · ")
+        assert (v.chrome.label(.FontSize).text.to_str() ?? "") == "36 px"
 
         // Mover el cursor cambia las cifras sin pintar nada.
         let paints = desk.with { k => k.paints }
@@ -1066,6 +1066,50 @@ test "copiar en Lectura un párrafo partido en hojas da el texto seguido" {
             assert v.groups[0].leaves.len() > 1
             assert (std.text.from_utf8_slice(v.plain_text(d, 0, text.len())) ?? "?") == want
         }
+    }
+}
+
+test "la letra cambia de píxel en píxel, de 10 a 44, sea cual sea el tamaño configurado" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("Uno.\n\nDos.")
+        for body in [10.0f32, 18.0, 20.5, 36.0] {
+            let v = View.new(920.0, 900.0, 1.0)
+            v.set_body_size(body)
+            assert v.font_size() == body
+            v.render(d, 0, "")
+            assert v.chrome.font_size == std.f32.round(body).to_u32()
+            let want = std.f32.round(body)
+            while want < 44.0 {
+                want += 1.0
+                v.step_font_size(1.0)
+                assert v.font_size() == want
+            }
+            v.step_font_size(1.0)
+            assert v.font_size() == 44.0
+            while want > 10.0 {
+                want -= 1.0
+                v.step_font_size(-1.0)
+                assert v.font_size() == want
+            }
+            v.step_font_size(-1.0)
+            assert v.font_size() == 10.0
+            v.render(d, 0, "")
+            assert v.chrome.font_size == 10
+            v.step_font_size(99.0)
+            assert v.font_size() == 44.0
+            v.set_zoom(1.0)
+            assert v.font_size() == body && v.zoom == 1.0
+        }
+        // Un tamaño configurado fuera de los límites se queda, o vuelve hacia ellos.
+        let big = View.new(920.0, 900.0, 1.0)
+        big.set_font_size(50.0)
+        big.step_font_size(1.0)
+        assert big.font_size() == 50.0
+        big.step_font_size(-1.0)
+        assert big.font_size() == 49.0
+        big.set_font_size(9.0)
+        big.step_font_size(-1.0)
+        assert big.font_size() == 9.0
     }
 }
 

@@ -55,8 +55,8 @@ test "por debajo de 860 px lógicos hay una columna" {
         assert (edit.y == files.y) == (columns == 2)
     }
     let h = help_at(768.0, 960.0, 1.0)
-    assert h.area == Rect { x: 174.0, y: 47.0, w: 420.0, h: 866.0 }
-    assert h.paint.labels().len() == 1 + 3 + 2 * 24
+    assert h.area == Rect { x: 174.0, y: 34.0, w: 420.0, h: 892.0 }
+    assert h.paint.labels().len() == 1 + 3 + 2 * 25
 }
 
 test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
@@ -67,7 +67,8 @@ test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
         ("F1 / Ctrl+/", "Esta ayuda"), ("Ctrl+B", "Negrita"), ("Ctrl+I", "Cursiva"), ("Ctrl+K", "Enlace")
         ("Ctrl+Z", "Deshacer"), ("Ctrl+Shift+Z", "Rehacer"), ("Tab", "Siguiente celda o más sangría")
         ("Shift+Tab", "Anterior celda o menos sangría"), ("Ctrl+Enter", "Añadir fila debajo")
-        ("Ctrl+Shift+→", "Añadir columna a la derecha"), ("Ctrl+rueda", "Zoom"), ("Ctrl+0", "Zoom al 100 %"),
+        ("Ctrl+Shift+→", "Añadir columna a la derecha"), ("Ctrl + / −", "Letra más grande o pequeña")
+        ("Ctrl+rueda", "Tamaño de letra"), ("Ctrl+0", "Tamaño normal"),
     ]
     for width in [1536.0f32, 768.0] {
         let h = help_at(width, 960.0, 1.0)
@@ -119,13 +120,13 @@ test "en una ventana baja la ayuda no se sale y se desplaza hasta el final" {
     let h = help_at(768.0, 460.0, 1.0)
     let l = help_frame(768.0, 460.0, 1.0)
     assert h.area.y == 12.0 && h.area.h == 436.0
-    assert help_texts(h).contains("Abrir archivo") && !help_texts(h).contains("Zoom al 100 %")
+    assert help_texts(h).contains("Abrir archivo") && !help_texts(h).contains("Tamaño normal")
     h.scroll_by(99_999.0)
     h.update(l)
     // El título se queda, y la última fila se ve entera.
     let texts = help_texts(h)
     assert texts[0] == "Atajos de bemd" && !texts.contains("Abrir archivo")
-    let last = help_band(h, "Zoom al 100 %")
+    let last = help_band(h, "Tamaño normal")
     assert last.h == 26.0 && inside_of(last, h.area)
     // Si la ventana crece, vuelve a su sitio.
     h.update(help_frame(768.0, 960.0, 1.0))

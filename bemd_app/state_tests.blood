@@ -1,12 +1,12 @@
 namespace bemd_app
 
 priv fn state_of(move file: Option<str>, move folder: Option<str>) -> AppState {
-    AppState { last_file: file, last_folder: folder }
+    AppState { last_file: file, last_folder: folder, font_size: .None }
 }
 
-priv fn same(a: AppState, b: AppState) -> bool { a.last_file == b.last_file && a.last_folder == b.last_folder }
+priv fn same(a: AppState, b: AppState) -> bool { a.last_file == b.last_file && a.last_folder == b.last_folder && a.font_size == b.font_size }
 
-priv fn is_blank(s: AppState) -> bool { s.last_file.is_none() && s.last_folder.is_none() }
+priv fn is_blank(s: AppState) -> bool { s.last_file.is_none() && s.last_folder.is_none() && s.font_size.is_none() }
 
 test "el estado se escribe en TOML, una línea por ruta" {
     assert AppState.format(state_of(.None, .None)) == ""
@@ -26,6 +26,21 @@ test "cualquier ruta sobrevive a la ida y vuelta" {
         for s in [state_of(.Some(path.clone()), .None), state_of(.None, .Some(path.clone())), state_of(.Some(path.clone()), .Some(path.clone()))] {
             assert same(AppState.parse(std.bytes.of_str(AppState.format(s))), s)
         }
+    }
+}
+
+test "el tamaño de letra sobrevive a la ida y vuelta, y uno imposible no" {
+    assert AppState.format(AppState { font_size: .Some(20.0), ..AppState.new() }) == "font_size = 20.0\n"
+    for size in [10.0f32, 15.0, 18.0, 20.5, 44.0] {
+        let s = AppState { font_size: .Some(size), ..state_of(.Some("/a.md"), .Some("/a")) }
+        assert same(AppState.parse(std.bytes.of_str(AppState.format(s))), s)
+    }
+    for (text, want) in [("20.0", 20.0f32), ("20 # px", 20.0), ("0", 9.0), ("-3", 9.0), ("1e9", 54.0)] {
+        assert AppState.parse(std.bytes.of_str("font_size = $text\n")).font_size == .Some(want)
+    }
+    for text in ["", "\"20\"", "nan", "inf", "true", "20 px", "[20]"] {
+        let s = AppState.parse(std.bytes.of_str("font_size = $text\nlast_file = \"/a\"\n"))
+        assert s.font_size.is_none() && s.last_file == .Some("/a")
     }
 }
 
@@ -79,7 +94,7 @@ priv fn load_state(home: str) -> AppState needs { std.sys.Fs } fails { std.Malfo
     provide { std.sys.Env.Fixed(move map) } { AppState.load() }
 }
 
-priv fn save_state(home: str, s: AppState) -> bool needs { std.sys.Fs } fails { std.Malformed } {
+priv fn save_to(home: str, s: AppState) -> bool needs { std.sys.Fs } fails { std.Malformed } {
     let map = std.sys.EnvMap.from([("XDG_STATE_HOME", home.clone())])?
     provide { std.sys.Env.Fixed(move map) } { AppState.save(s) }
 }
@@ -91,10 +106,10 @@ test "guardar crea la carpeta, y cargar devuelve lo guardado" {
         let home = dir.join("sin crear/estado")?
         assert is_blank(load_state(home)?)
         let first = state_of(.Some("/mis notas/año \"1\".md"), .Some("/mis notas"))
-        assert save_state(home, first)?
+        assert save_to(home, first)?
         assert same(load_state(home)?, first)
-        let second = state_of(.None, .Some("/otra"))
-        assert save_state(home, second)?
+        let second = AppState { font_size: .Some(23.0), ..state_of(.None, .Some("/otra")) }
+        assert save_to(home, second)?
         assert same(load_state(home)?, second)
         // No quedan temporales.
         assert std.sys.Fs.list(dir.join("sin crear/estado/bemd")?)?.len() == 1
@@ -113,20 +128,20 @@ test "un estado dañado, enorme o que no es un archivo se lee vacío, y guardar 
         for bytes in [std.bytes.of_str("\0\u{1}basura = = ["), huge] {
             std.sys.Fs.write(dir.join("bemd/state.toml")?, bytes)?
             assert is_blank(load_state(home)?)
-            assert save_state(home, good)?
+            assert save_to(home, good)?
             assert same(load_state(home)?, good)
         }
 
         // Una carpeta con ese nombre: leer da vacío y guardar no se puede.
         std.sys.Fs.make_dir_all(dir.join("otra/bemd/state.toml")?)?
-        assert !save_state(dir.join("otra")?, good)?
+        assert !save_to(dir.join("otra")?, good)?
         assert is_blank(load_state(dir.join("otra")?)?)
         // Un archivo donde debería ir la carpeta.
         std.sys.Fs.write(dir.join("tapon")?, [])?
-        assert !save_state(dir.join("tapon")?, good)?
+        assert !save_to(dir.join("tapon")?, good)?
         assert is_blank(load_state(dir.join("tapon")?)?)
         // Sin permiso de escritura, y sin variables.
-        assert !save_state("/proc/bemd", good)?
+        assert !save_to("/proc/bemd", good)?
         assert is_blank(load_state("/proc/bemd")?)
         provide { std.sys.Env.Empty } {
             assert !AppState.save(good)

@@ -88,6 +88,8 @@ pub struct Session {
     /// Lo que retomará la próxima sesión. Aquí solo se apunta: al disco lo lleva `save_state`.
     priv state: AppState
     priv state_changed: bool
+    /// El tamaño de letra que sale de `config.toml`.
+    priv configured_size: f32
 }
 
 /// Necesita la ventana abierta. Empieza a vigilar `path`.
@@ -136,16 +138,20 @@ priv fn Session.start(bytes: [u8], move path: Option<str>, move home: Option<str
 /// Sin vigilar el archivo ni mirar su carpeta.
 priv fn Session.bare(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>, move state: AppState) -> Session needs { Platform } {
     let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
-    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, state, state_changed: false }
+    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, state, state_changed: false, configured_size: 0.0 }
+    s.configured_size = s.editor.view.font_size()
     if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
     s
 }
 
-/// Aplica lo elegido en `config.toml`. Va antes del primer fotograma.
+/// Aplica lo elegido en `config.toml` y, encima, el tamaño de letra de la última sesión. Va antes del primer
+/// fotograma.
 pub fn Session.configure(mut s: Session, c: Config) needs { Platform } {
     Platform.set_body_font(c.font_body)
     s.editor.view.set_body_size(c.font_size)
     s.editor.view.set_zoom(c.zoom)
+    s.configured_size = s.editor.view.font_size()
+    if s.state.font_size is .Some(size) { s.editor.view.set_font_size(size) }
     s.editor.view.set_index(c.sidebar)
     s.editor.view.set_zen(c.zen)
     s.editor.view.blood_fx = c.blood_fx
@@ -220,7 +226,9 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             if ev.kind == EV_QUIT || ev.kind == EV_KEY && ev.key == 'q' && (ev.mods & MOD_CTRL) != 0 { let _ = s.sync_disk() }
             let hinted = s.editor.hinting
             let edits = s.editor.edits
+            let size = s.editor.view.font_size()
             s.editor.handle(ev)
+            if s.editor.view.font_size() != size { s.note_font_size() }
             // Al irse un aviso del editor vuelve el del archivo, si lo hay.
             if hinted && !s.editor.hinting { s.show_state() }
             // El ratón también edita: marca casillas.
@@ -230,6 +238,14 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             s.answer(std.mem.replace(mut s.editor.asked, .None))
         }
     }
+}
+
+/// Apunta el tamaño de letra recién elegido. Si es el de `config.toml`, no hace falta: así, un cambio
+/// posterior en ese archivo sigue contando.
+priv fn Session.note_font_size(mut s: Session) {
+    let size = s.editor.view.font_size()
+    s.state.font_size = if size == s.configured_size { .None } else { .Some(size) }
+    s.state_changed = true
 }
 
 /// Atajos de archivo. Falso si la tecla no es suya.
@@ -502,6 +518,7 @@ priv fn Session.replace_with(mut s: Session, bytes: [u8], move path: Option<str>
     let root = if s.tree is .Some(t) { t.root.clone() } else { "" }
     let next = Session.start(bytes, move path, s.home.clone(), std.mem.take(mut s.tree), std.mem.replace(mut s.state, AppState.new()))
     if s.state_changed { next.state_changed = true }
+    next.configured_size = s.configured_size
     next.tracker.copy_autosave(s.tracker)
     next.editor.preserve_view_prefs(s.editor)
     if !(next.tree is .Some(t) && t.root == root) { next.editor.view.fold_files() }
@@ -530,7 +547,7 @@ priv fn Session.open(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
 }
 
 /// Lleva al disco lo que retomará la próxima sesión, si cambió.
-priv fn Session.save_state(mut s: Session) needs { std.sys.Env, std.sys.Fs } {
+pub fn Session.save_state(mut s: Session) needs { std.sys.Env, std.sys.Fs } {
     if !s.state_changed { return }
     s.state_changed = false
     let _ = AppState.save(s.state)

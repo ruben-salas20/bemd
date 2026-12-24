@@ -41,6 +41,8 @@ pub struct Editor {
     priv origin: u64
     /// Dónde está el puntero: la rueda no lo dice.
     priv pointer: (f32, f32)
+    /// Lo girado con `Ctrl` que aún no llega a un paso: un panel táctil manda fracciones.
+    priv wheel_rest: f32
 }
 
 /// Lo que un clic no puede hacer sin tocar el disco.
@@ -74,7 +76,6 @@ priv struct Drag {
 
 /// Píxeles lógicos que puede temblar el puntero durante un clic sin que cuente como arrastre.
 const DRAG_SLACK: f32 = 3.0
-const ZOOM_STEP: f32 = 1.1
 /// Lo que sigue a la vista la barra de scroll al dejar de desplazarse.
 const SCROLLBAR_NS: u64 = 800_000_000
 
@@ -101,7 +102,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
         quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, clicked: (0, 0), on_panel: false, asked: .None
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
-        origin: 0, pointer: (-1.0, -1.0)
+        origin: 0, pointer: (-1.0, -1.0), wheel_rest: 0.0
     }
     // El cursor empieza en el texto, no antes del `# ` oculto.
     e.selection = bemd_core.Selection.at(e.doc.blocks.get(0).prefix)
@@ -362,7 +363,10 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         EV_MOUSE_UP => { e.release() }
         EV_WHEEL => {
             if (ev.mods & MOD_CTRL) != 0 {
-                e.view.set_zoom(e.view.zoom * std.f32.pow(ZOOM_STEP, ev.y))
+                e.wheel_rest += ev.y
+                let steps = std.f32.trunc(e.wheel_rest)
+                e.wheel_rest -= steps
+                if steps != 0.0 { e.view.step_font_size(steps) }
             } else if !e.view.scroll_index(e.pointer.0, e.pointer.1, 0.0 - ev.y * 90.0 * e.view.ui_scale) {
                 e.view.scroll_by(0.0 - ev.y * 90.0 * e.view.scale)
                 e.show_scrollbar()
@@ -520,9 +524,10 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
         'b' if ctrl => { e.toggle("**", bemd_core.STRONG) }
         'i' if ctrl => { e.toggle("*", bemd_core.EMPHASIS) }
         'k' if ctrl => { e.link() }
-        '0' if ctrl => { e.view.set_zoom(1.0) }
-        '+' | '=' if ctrl => { e.view.set_zoom(e.view.zoom * ZOOM_STEP) }
-        '-' if ctrl => { e.view.set_zoom(e.view.zoom / ZOOM_STEP) }
+        // En los teclados español y latinoamericano `=` es `Shift+0`, y así llega.
+        '0' if ctrl && !shift => { e.view.set_zoom(1.0) }
+        '+' | '=' | '0' if ctrl => { e.view.step_font_size(1.0) }
+        '-' if ctrl => { e.view.step_font_size(-1.0) }
         KEY_F11 => { e.view.set_zen(!e.view.zen) }
         KEY_BACKSPACE => {
             if s.is_empty() && e.view.task_start(e.doc, head) is .Some(from) {
@@ -555,7 +560,7 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
     }
 }
 
-// ---- Barra superior ----
+// ---- Botones de las barras ----
 
 priv fn Editor.start_search(mut e: Editor) {
     e.preedit.clear()
@@ -563,13 +568,13 @@ priv fn Editor.start_search(mut e: Editor) {
     e.view.open_search()
 }
 
-/// Un clic en un botón de la barra superior. Falso si ahí no hay ninguno.
+/// Un clic en un botón de las barras. Falso si ahí no hay ninguno.
 priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
     let action = e.view.toolbar_at(ev.x, ev.y)
     if action is .None { return false }
     e.on_panel = true
-    // Pulsar deprisa cambia de modo o de panel cada vez; en los demás, un doble clic cuenta una vez.
-    if ev.clicks >= 2 && !(action is .CycleMode | .ToggleSidebar) { return true }
+    // Pulsar deprisa cambia de modo, de panel o de tamaño cada vez; en los demás, un doble clic cuenta una vez.
+    if ev.clicks >= 2 && !(action is .CycleMode | .ToggleSidebar | .ZoomOut | .ZoomIn) { return true }
     match action {
         .None => {}
         .ToggleSidebar => { e.toggle_side() }
@@ -586,6 +591,9 @@ priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
         }
         .Search => { e.start_search() }
         .Help => { e.open_help() }
+        .ZoomOut => { e.view.step_font_size(-1.0) }
+        .ZoomReset => { e.view.set_zoom(1.0) }
+        .ZoomIn => { e.view.step_font_size(1.0) }
     }
     true
 }

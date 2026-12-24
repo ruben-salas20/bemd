@@ -277,6 +277,13 @@ static const struct {
 };
 
 static uint32_t key_from_sdl(SDL_Keycode k) {
+    /* Las del teclado numérico tienen código propio, también con Bloq Num apagado. */
+    switch (k) {
+    case SDLK_KP_PLUS: return '+';
+    case SDLK_KP_MINUS: return '-';
+    case SDLK_KP_0: return '0';
+    default: break;
+    }
     for (size_t i = 0; i < SDL_arraysize(KEYS); i++)
         if (KEYS[i].sdl == k) return KEYS[i].key;
     return k >= 0x20 && k < 0x7f ? k : 0;

@@ -4,14 +4,19 @@ namespace bemd_app
 
 /// Un archivo mayor no es nuestro.
 const STATE_LIMIT: u64 = 64 * 1024
+/// Los tamaños de letra que admite `View`, en píxeles lógicos.
+const SIZE_LEAST: f64 = 9.0
+const SIZE_MOST: f64 = 54.0
 
 /// Las rutas se guardan tal cual: una relativa solo sirve si la próxima sesión empieza en la misma carpeta.
 pub struct AppState {
     pub last_file: Option<str>
     pub last_folder: Option<str>
+    /// Lo que mide el cuerpo, en píxeles lógicos. `.None` si manda `config.toml`.
+    pub font_size: Option<f32>
 }
 
-pub fn AppState.new() -> AppState { AppState { last_file: .None, last_folder: .None } }
+pub fn AppState.new() -> AppState { AppState { last_file: .None, last_folder: .None, font_size: .None } }
 
 /// `$XDG_STATE_HOME/bemd/state.toml`, o `~/.local/state/bemd/state.toml`. Como en `Config.path`, una ruta
 /// relativa en esas variables no cuenta.
@@ -25,7 +30,7 @@ pub fn AppState.path() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-/// Lee lo que escribe `format`. Nunca falla: una línea dañada se salta, y su ruta queda en `.None`.
+/// Lee lo que escribe `format`. Nunca falla: una línea dañada se salta, y su dato queda en `.None`.
 pub fn AppState.parse(bytes: [u8]) -> AppState {
     let s = AppState.new()
     let at: u64 = 0
@@ -33,10 +38,14 @@ pub fn AppState.parse(bytes: [u8]) -> AppState {
         skip_spaces(bytes, mut at)
         // Las claves de una sección no son nuestras.
         if at < bytes.len() && bytes[at] == '[' { break }
-        if entry(bytes, mut at) is .Some(e) && e.value is .Text { text } && is_path(text) {
-            match e.key {
-                "last_file" => { s.last_file = .Some(text.clone()) }
-                "last_folder" => { s.last_folder = .Some(text.clone()) }
+        if entry(bytes, mut at) is .Some(e) {
+            match e.value {
+                .Text { text } if is_path(text) => match e.key {
+                    "last_file" => { s.last_file = .Some(text.clone()) }
+                    "last_folder" => { s.last_folder = .Some(text.clone()) }
+                    _ => {}
+                }
+                .Bare { text } if e.key == "font_size" => { s.font_size = decimal(text, SIZE_LEAST, SIZE_MOST) }
                 _ => {}
             }
         }
@@ -48,11 +57,12 @@ pub fn AppState.parse(bytes: [u8]) -> AppState {
 /// Linux no admite rutas vacías ni con un byte nulo.
 priv fn is_path(text: str) -> bool { !text.is_empty() && !text.contains("\0") }
 
-/// TOML, con una línea por ruta. Lo que está en `.None` no sale.
+/// TOML, con una línea por dato. Lo que está en `.None` no sale.
 pub fn AppState.format(s: AppState) -> str {
     let out = std.bytes.Bytes.new()
     if s.last_file is .Some(path) { push_entry(mut out, "last_file", path) }
     if s.last_folder is .Some(path) { push_entry(mut out, "last_folder", path) }
+    if s.font_size is .Some(size) { out.push_str("font_size = $size\n") }
     std.text.from_utf8_lossy(out)
 }
 

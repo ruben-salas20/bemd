@@ -243,12 +243,12 @@ test "las barras dicen ruta, modo, posición y cifras" {
 
     c.set_file("/tmp/notas.md", true)
     c.mode = .Read
-    c.zoom = 125
+    c.font_size = 21
     c.update(l, stats_of("uno", 0))
     assert shown_text(c, .Drop) == "\u{f043}" && c.label(.Drop).para.color == ARTERIAL
     assert c.label(.Drop).band.x + c.label(.Drop).band.w < c.label(.Path).band.x
     assert shown_text(c, .Mode) == "Lectura"
-    assert shown_text(c, .Stats) == "125 % · 1 palabra · 1 min"
+    assert shown_text(c, .FontSize) == "21 px" && shown_text(c, .Stats) == "1 palabra · 1 min"
 
     c.set_file("", false)
     c.mode = .Split
@@ -289,6 +289,73 @@ test "los textos de una barra no se pisan, tampoco en una ventana estrecha" {
     }
 }
 
+const SIZE_ACTIONS: [ChromeAction; 3] = [.ZoomOut, .ZoomReset, .ZoomIn]
+
+test "el tamaño de letra se ve en el centro de la barra inferior, y cada parte responde" {
+    let c = Chrome.new()
+    for scale in [1.0f32, 1.25] {
+        for parts in [ChromeParts { toolbar: true }, ChromeParts { toolbar: true, index: true }, ChromeParts {}] {
+            let l = ChromeLayout.new(1536.0 * scale, 960.0 * scale, scale, parts)
+            c.update(l, stats_of("uno", 0))
+            assert shown_text(c, .Smaller) == "−" && shown_text(c, .FontSize) == "18 px" && shown_text(c, .Larger) == "+"
+            let out = c.button(.ZoomOut)
+            let back = c.button(.ZoomIn)
+            let off = out.x - l.page.x - (l.page.x + l.page.w - back.x - back.w)
+            assert off >= -1.0 && off <= 1.0
+            let at = out.x
+            for a in SIZE_ACTIONS {
+                let r = c.button(a)
+                assert r.x == at && r.w >= 28.0 * scale && r.y == l.bottom.y && r.h == l.bottom.h
+                assert c.hit_action(r.x, r.y) == a && c.hit_action(r.x + r.w - 1.0, r.y + r.h - 1.0) == a
+                assert c.hit_action(r.x + r.w / 2.0, r.y - 1.0) == .None
+                assert !c.hit_help(r.x + r.w / 2.0, r.y + 5.0)
+                at += r.w
+            }
+            assert c.hit_action(out.x - 1.0, out.y) == .None && c.hit_action(at, out.y) == .None
+        }
+    }
+    // Los de antes no pueden quedarse al pasar a zen, tampoco con un aviso.
+    for notice in ["", "Guardado."] {
+        c.set_notice(notice, false)
+        c.update(zen(1536.0, 960.0, 1.0), DocStats.new())
+        assert shown_text(c, .FontSize) == "" && c.hit_action(768.0, 940.0) == .None
+        for a in SIZE_ACTIONS { assert c.button(a).w == 0.0 }
+    }
+}
+
+test "el tamaño de letra no pisa las cifras ni la pista, y se esconde si no cabe" {
+    let c = Chrome.new()
+    let few = stats_of("uno", 0)
+    let many = DocStats { line: 123_456, column: 1234, words: 987_654, ..DocStats.new() }
+    for scale in [1.0f32, 1.25] {
+        for index in [false, true] {
+            for long in [false, true] {
+                for step in 0..210u64 {
+                    let width = (1600.0 - step.to_f32() * 7.0) * scale
+                    let l = ChromeLayout.new(width, 600.0, scale, ChromeParts { index, toolbar: true })
+                    c.update(l, if long { many } else { few })
+                    let position = c.label(.Position).band
+                    let stats = c.label(.Stats).band
+                    assert position.x == l.page.x && stats.x + stats.w == l.page.x + l.page.w
+                    let out = c.button(.ZoomOut)
+                    if out.w == 0.0 {
+                        assert shown_text(c, .Smaller) == "" && shown_text(c, .FontSize) == "" && shown_text(c, .Larger) == ""
+                        assert l.page.w < if long { 560.0 * scale } else { 420.0 * scale }
+                        continue
+                    }
+                    let end = c.button(.ZoomIn).x + c.button(.ZoomIn).w
+                    assert position.x + position.w + 16.0 * scale <= out.x && end + 16.0 * scale <= stats.x
+                    // Las cifras siguen cabiendo enteras.
+                    assert position.w >= count_letters(shown_text(c, .Position)).to_f32() * 7.5 * scale
+                    assert stats.w >= count_letters(shown_text(c, .Stats)).to_f32() * 7.5 * scale
+                    if shown_text(c, .Help) != "" { assert end < c.label(.Help).band.x }
+                }
+                assert c.button(.ZoomOut).w == 0.0
+            }
+        }
+    }
+}
+
 test "una ruta larga pierde el principio, nunca el nombre del archivo" {
     let c = Chrome.new()
     c.set_file("/home/alguien/${std.text.repeat("carpeta-añeja/", 20)}skill.md", false)
@@ -319,7 +386,7 @@ test "cada texto se coloca centrado en su barra y se recorta si no cabe" {
     assert position.sx == 0.0 && position.x + position.w - 6.0 <= c.label(.Stats).band.x
 }
 
-/// Los botones visibles van de izquierda a derecha sin pisarse, ni entre ellos ni con la ruta o el
+/// Los botones visibles de la barra superior van de izquierda a derecha sin pisarse, ni entre ellos ni con la ruta o el
 /// aviso, y cada punto de la barra es de uno o de ninguno.
 priv fn check_buttons(c: Chrome, l: ChromeLayout) {
     let path = if c.label(.Notice).text.len() > 0 { c.label(.Notice).band } else { c.label(.Path).band }
@@ -428,7 +495,7 @@ test "solo Guardar lleva acento, y solo con cambios sin guardar" {
     c.update(l, DocStats.new())
     let saved = c.label(.Save).band
     assert shown_text(c, .Drop) == ""
-    for x in c.labels { assert x.para.color == if x.slot is .Mode { HUESO } else if x.slot is .Drop { ARTERIAL } else { CENIZA } }
+    for x in c.labels { assert x.para.color == if x.slot is .Mode | .FontSize { HUESO } else if x.slot is .Drop { ARTERIAL } else { CENIZA } }
 
     c.set_file("/tmp/notas.md", true)
     c.update(l, DocStats.new())

@@ -20,6 +20,7 @@ Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
 - **Rápido.** El objetivo es tardar menos de 0.25 ms por tecla. Una tecla recompone un bloque, nunca el documento.
 - **Quieto en reposo.** El cursor no parpadea. Las gotas y el pulso de sangre duran menos de un segundo, y después no se dibuja nada.
 - **Sigue donde lo dejaste.** Sin argumentos, abre el último archivo y la última carpeta.
+- **Letra a tu medida.** Se cambia de píxel en píxel desde la barra inferior, y `bemd` recuerda el tamaño.
 - **Respeta el archivo.** Abrir y guardar sin editar lo deja idéntico, byte a byte.
 - **Guarda sin riesgo.** Escribe una copia temporal y solo entonces sustituye el archivo.
 - **Vigila el disco.** Si otro programa cambia el archivo, lo recarga. Si además tienes cambios sin guardar, te pregunta.
@@ -72,9 +73,9 @@ bemd --help         # todas las opciones
 
 También puedes arrastrar un `.md` a la ventana, o abrir una carpeta con `Ctrl+Shift+P`.
 
-`bemd` apunta la ruta del último archivo y de la última carpeta en `~/.local/state/bemd/state.toml`.
+`bemd` apunta la ruta del último archivo, la de la última carpeta y el tamaño de letra en `~/.local/state/bemd/state.toml`.
 Si defines `XDG_STATE_HOME`, lo guarda en `$XDG_STATE_HOME/bemd/state.toml`.
-Ahí solo hay rutas, nunca texto de tus documentos. Si borras el archivo, `bemd` empieza con la muestra.
+Ahí nunca hay texto de tus documentos. Si borras el archivo, `bemd` empieza con la muestra.
 
 ### Avisos y tareas
 
@@ -162,8 +163,11 @@ No se pueden quitar la cabecera, la única fila de datos ni la única columna: e
 
 | Atajo | Acción |
 |---|---|
-| `Ctrl++` / `Ctrl+-`, o `Ctrl` + rueda | Aumentar / reducir el texto |
-| `Ctrl+0` | Tamaño normal |
+| `Ctrl++` o `Ctrl+=` / `Ctrl+-` | Letra 1 px más grande / más pequeña, de 10 a 44 px |
+| `Ctrl` + rueda | Lo mismo, 1 px por paso |
+| `Ctrl+0` | Tamaño normal: 18 px, o el `font_size` de tu configuración |
+
+También valen `+`, `-` y `0` del teclado numérico.
 
 ### Ratón
 
@@ -188,6 +192,18 @@ No se pueden quitar la cabecera, la única fila de datos ni la única columna: e
 
 En una ventana estrecha se esconden algunos botones; sus atajos siguen funcionando.
 El panel lateral necesita una ventana de 860 px o más. Si no cabe, `bemd` te avisa.
+
+### Tamaño de letra
+
+En el centro de la barra inferior está el control `−  18 px  +`, con el tamaño actual del cuerpo.
+
+- `−` y `+` cambian la letra 1 px.
+- El número vuelve al tamaño normal.
+
+`bemd` recuerda el tamaño elegido y lo usa la próxima vez, por encima de `font_size` y `zoom`.
+Al volver al tamaño de tu configuración, `bemd` deja de recordarlo y manda otra vez `config.toml`.
+
+El control no se ve en modo Zen ni en una ventana muy estrecha; los atajos siguen funcionando.
 
 ## Configuración
 
