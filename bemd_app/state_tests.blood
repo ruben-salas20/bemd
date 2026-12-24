@@ -1,0 +1,136 @@
+namespace bemd_app
+
+priv fn state_of(move file: Option<str>, move folder: Option<str>) -> AppState {
+    AppState { last_file: file, last_folder: folder }
+}
+
+priv fn same(a: AppState, b: AppState) -> bool { a.last_file == b.last_file && a.last_folder == b.last_folder }
+
+priv fn is_blank(s: AppState) -> bool { s.last_file.is_none() && s.last_folder.is_none() }
+
+test "el estado se escribe en TOML, una línea por ruta" {
+    assert AppState.format(state_of(.None, .None)) == ""
+    assert AppState.format(state_of(.Some("/a/b.md"), .Some("/a"))) == "last_file = \"/a/b.md\"\nlast_folder = \"/a\"\n"
+    assert AppState.format(state_of(.None, .Some("/a"))) == "last_folder = \"/a\"\n"
+    assert AppState.format(state_of(.Some("/a\"b\\c\n\u{7f}é"), .None)) == "last_file = \"/a\\\"b\\\\c\\u000a\\u007fé\"\n"
+}
+
+test "cualquier ruta sobrevive a la ida y vuelta" {
+    let all = std.bytes.Bytes.new()
+    for b in 1u8..=0x7f { all.push_byte(b) }
+    let ascii = all.to_str()?
+    for path in [
+        "/notas.md", "/mis notas/lista de  la compra .md", " ", "/ñandú/año güeño.md", "/日本語/メモ.md", "/🩸/e\u{301}.md"
+        "/a\"b\".md", "/a\\b.md", "/a\\", "/a\\\"", "/a\\u0041.md", "/a'b'.md", "/a#b = [c].md", "/a\nlast_folder = \"x\"", "/a\r\t.md", ascii,
+    ] {
+        for s in [state_of(.Some(path.clone()), .None), state_of(.None, .Some(path.clone())), state_of(.Some(path.clone()), .Some(path.clone()))] {
+            assert same(AppState.parse(std.bytes.of_str(AppState.format(s))), s)
+        }
+    }
+}
+
+test "lo que no se entiende se salta sin perder el resto" {
+    for text in [
+        "", "\n\n", "# nada", "last_file", "last_file =", "last_file = 3", "last_file = true", "last_file = \"\"", "last_file = \"/a"
+        "last_file = [\"/a\"]", "last_file = \"/a\" b", "last_file = \"/a\\u0000b\"", "otra = \"/a\"", "[x]\nlast_file = \"/a\"", "\0", "{", "\"",
+    ] {
+        assert is_blank(AppState.parse(std.bytes.of_str(text)))
+        if !text.starts_with("[") {
+            assert same(AppState.parse(std.bytes.of_str("$text\nlast_folder = \"/b\"")), state_of(.None, .Some("/b")))
+        }
+    }
+    assert same(AppState.parse(std.bytes.of_str("last_file='/a'\r\n  last_folder = \"/b\" # b\r\n")), state_of(.Some("/a"), .Some("/b")))
+}
+
+test "ningún archivo de estado cortado o dañado rompe la lectura" {
+    let good = std.bytes.of_str(AppState.format(state_of(.Some("/año/\"x\"\\.md"), .Some("/año"))))
+    for cut in 0..good.len() { let _ = AppState.parse(good.view_of()[0..cut]) }
+    for i in 0..good.len() {
+        for b in [0u8, '\n', '"', '\\', '[', '=', 0xff] {
+            let bytes = good.clone()
+            bytes[i] = b
+            let _ = AppState.parse(bytes)
+        }
+    }
+    // Un byte que no es UTF-8 solo estropea su línea.
+    let mixed = std.bytes.Bytes.new()
+    mixed.push_str("last_file = \"/")
+    mixed.push_byte(0xff)
+    mixed.push_str("\"\nlast_folder = \"/b\"\n")
+    assert same(AppState.parse(mixed), state_of(.None, .Some("/b")))
+}
+
+priv fn state_path_with(vars: [(str, str)]) -> Option<str> fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move map) } { AppState.path() }
+}
+
+test "la ruta del estado sigue la norma XDG" {
+    assert state_path_with([("XDG_STATE_HOME", "/x"), ("HOME", "/h")])? == .Some("/x/bemd/state.toml")
+    for vars in [[("HOME", "/h"), ("OTRA", "")], [("XDG_STATE_HOME", ""), ("HOME", "/h")], [("XDG_STATE_HOME", "relativa"), ("HOME", "/h")]] {
+        assert state_path_with(vars)? == .Some("/h/.local/state/bemd/state.toml")
+    }
+    assert state_path_with([("HOME", "")])? == .None
+    assert state_path_with([])? == .None
+}
+
+priv fn load_state(home: str) -> AppState needs { std.sys.Fs } fails { std.Malformed } {
+    let map = std.sys.EnvMap.from([("XDG_STATE_HOME", home.clone())])?
+    provide { std.sys.Env.Fixed(move map) } { AppState.load() }
+}
+
+priv fn save_state(home: str, s: AppState) needs { std.sys.Fs } fails { std.Malformed } {
+    let map = std.sys.EnvMap.from([("XDG_STATE_HOME", home.clone())])?
+    provide { std.sys.Env.Fixed(move map) } { AppState.save(s) }
+}
+
+test "guardar crea la carpeta, y cargar devuelve lo guardado" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("sin crear/estado")?
+        assert is_blank(load_state(home)?)
+        let first = state_of(.Some("/mis notas/año \"1\".md"), .Some("/mis notas"))
+        save_state(home, first)?
+        assert same(load_state(home)?, first)
+        let second = state_of(.None, .Some("/otra"))
+        save_state(home, second)?
+        assert same(load_state(home)?, second)
+        // No quedan temporales.
+        assert std.sys.Fs.list(dir.join("sin crear/estado/bemd")?)?.len() == 1
+    }
+}
+
+test "un estado dañado, enorme o que no es un archivo se lee vacío, y guardar lo arregla si puede" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let good = state_of(.Some("/a.md"), .None)
+        std.sys.Fs.make_dir_all(dir.join("bemd")?)?
+        let huge = std.bytes.of_str("last_file = \"/a.md\"\n")
+        while huge.len() <= STATE_LIMIT { huge.push('#') }
+        for bytes in [std.bytes.of_str("\0\u{1}basura = = ["), huge] {
+            std.sys.Fs.write(dir.join("bemd/state.toml")?, bytes)?
+            assert is_blank(load_state(home)?)
+            save_state(home, good)?
+            assert same(load_state(home)?, good)
+        }
+
+        // Una carpeta con ese nombre: ni leer ni guardar fallan.
+        std.sys.Fs.make_dir_all(dir.join("otra/bemd/state.toml")?)?
+        save_state(dir.join("otra")?, good)?
+        assert is_blank(load_state(dir.join("otra")?)?)
+        // Un archivo donde debería ir la carpeta.
+        std.sys.Fs.write(dir.join("tapon")?, [])?
+        save_state(dir.join("tapon")?, good)?
+        assert is_blank(load_state(dir.join("tapon")?)?)
+        // Sin permiso de escritura, y sin variables.
+        save_state("/proc/bemd", good)?
+        assert is_blank(load_state("/proc/bemd")?)
+        provide { std.sys.Env.Empty } {
+            AppState.save(good)
+            assert is_blank(AppState.load())
+        }
+    }
+}

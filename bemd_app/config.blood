@@ -13,13 +13,15 @@ pub struct Config {
     pub mode: str
     pub sidebar: bool
     pub zen: bool
+    /// Los efectos visuales de sangre.
+    pub blood_fx: bool
 }
 
 pub fn Config.default() -> Config {
     Config {
         font_body: "Noto Serif", font_size: 18.0, zoom: 1.0
         autosave: false, autosave_ms: 800
-        mode: "live", sidebar: false, zen: false
+        mode: "live", sidebar: false, zen: false, blood_fx: true
     }
 }
 
@@ -86,6 +88,7 @@ priv fn Config.set(mut c: Config, key: str, value: Value) {
             "autosave" => { c.autosave = boolean(text) ?? c.autosave }
             "sidebar" => { c.sidebar = boolean(text) ?? c.sidebar }
             "zen" => { c.zen = boolean(text) ?? c.zen }
+            "blood_fx" => { c.blood_fx = boolean(text) ?? c.blood_fx }
             _ => {}
         }
         .Other => {}
