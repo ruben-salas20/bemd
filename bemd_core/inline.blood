@@ -63,6 +63,31 @@ priv struct Range {
     end: u32
 }
 
+/// Qué guarda `[from, to)` en un `InlineLink`.
+@derive(Copy, Eq)
+priv enum LinkSource {
+    /// El destino de `[texto](destino)`, con sus `< >` si los lleva.
+    Destination
+    /// La etiqueta de `[texto][etiqueta]`, sin corchetes.
+    Label
+    /// Lo que hay entre `<` y `>`.
+    Angle
+    /// Un autoenlace de GFM entero.
+    Url
+    Www
+    Address
+}
+
+/// Un enlace de `[start, end)`, marcadores incluidos. Las imágenes y las notas no lo son.
+@derive(Copy)
+priv struct InlineLink {
+    start: u32
+    end: u32
+    from: u32
+    to: u32
+    source: LinkSource
+}
+
 /// Memoria reutilizable del analizador.
 pub struct InlineScanner {
     priv tokens: Vec<Token>
@@ -73,10 +98,12 @@ pub struct InlineScanner {
     /// Marcas de cita (`> `) al principio de cada línea: ningún tramo las cubre.
     priv gaps: Vec<Range>
     priv gap: u64
+    /// Los enlaces del último texto analizado.
+    priv links: Vec<InlineLink>
 }
 
 pub fn InlineScanner.new() -> InlineScanner {
-    InlineScanner { tokens: [], runs: [], openers: [], brackets: [], gaps: [], gap: 0 }
+    InlineScanner { tokens: [], runs: [], openers: [], brackets: [], gaps: [], gap: 0, links: [] }
 }
 
 /// Deja en `out` los tramos con estilo de `text`, ordenados y sin solaparse. Lo que no
@@ -91,6 +118,7 @@ pub fn InlineScanner.scan(mut s: InlineScanner, text: [u8], mut out: Vec<InlineS
     out.clear()
     s.gaps.clear()
     s.gap = 0
+    s.links.clear()
     let first = skip_blanks(text, 0, text.len())
     let quoted = first < text.len() && text[first] == '>'
     if quoted || item_end(text, first, text.len(), true) > first { s.containers(text, quoted, mut out) }
@@ -102,6 +130,7 @@ pub fn InlineScanner.scan_leaf(mut s: InlineScanner, text: [u8], mut out: Vec<In
     out.clear()
     s.gaps.clear()
     s.gap = 0
+    s.links.clear()
     s.leaf(text, 0, text.len(), mut out)
 }
 
@@ -191,7 +220,13 @@ priv fn InlineScanner.leaf(mut s: InlineScanner, text: [u8], from: u64, to: u64,
     s.tokens.clear()
     s.runs.clear()
     s.brackets.clear()
+    let known = s.links.len()
     s.tokenize(text[from..end])
+    let base = from.to_u32()
+    for i in known..s.links.len() {
+        let l = s.links[i]
+        s.links[i] = InlineLink { start: base + l.start, end: base + l.end, from: base + l.from, to: base + l.to, source: l.source }
+    }
     s.pair_runs(0)
     s.emit(from, mut out)
 }
@@ -204,6 +239,21 @@ priv fn InlineScanner.push(mut s: InlineScanner, at: u64, len: u64, style: u32, 
 priv fn InlineScanner.push_pair(mut s: InlineScanner, open: Range, close: Range, style: u32) {
     s.tokens.push(Token { at: open.start, len: open.end - open.start, style, role: .Open })
     s.tokens.push(Token { at: close.start, len: close.end - close.start, style, role: .Close })
+}
+
+priv fn InlineScanner.push_link(mut s: InlineScanner, whole: Range, value: Range, source: LinkSource) {
+    s.links.push(InlineLink { start: whole.start, end: whole.end, from: value.start, to: value.end, source })
+}
+
+/// El enlace más interior que contiene el byte `at` del último texto analizado.
+priv fn link_over(s: InlineScanner, at: u64) -> Option<InlineLink> {
+    let found: Option<InlineLink> = .None
+    for l in s.links {
+        if l.start.to_u64() > at || at >= l.end.to_u64() { continue }
+        if found is .Some(f) && f.start > l.start { continue }
+        found = .Some(l)
+    }
+    found
 }
 
 /// Una sola pasada. Código, HTML y autoenlaces consumen su tramo entero antes de que un
@@ -224,6 +274,11 @@ priv fn InlineScanner.tokenize(mut s: InlineScanner, text: [u8]) {
                 let end = bare_end(text, bare)
                 s.push(i, 0, LINK, .Open)
                 s.push(end, 0, LINK, .Close)
+                s.push_link(range(i, end), range(i, end), match bare.kind {
+                    .Url => .Url
+                    .Www => .Www
+                    .Address => .Address
+                })
                 i = end
                 continue
             }
@@ -379,12 +434,21 @@ priv fn InlineScanner.close_bracket(mut s: InlineScanner, text: [u8], at: u64, m
         s.push(at, 1, LINK, .Close)
         return at + 1
     }
-    if end == 0 { end = reference_end(text, open, at) }
+    let inline = end > 0
+    if !inline { end = reference_end(text, open, at) }
     if end == 0 { return at + 1 }
     s.pair_runs(b.runs.to_u64())
     s.tokens[b.token.to_u64()].role = .Open
     s.push(at, end - at, LINK, .Close)
-    if !b.image { last_link = at }
+    if b.image { return end }
+    last_link = at
+    if inline {
+        let dest = skip_spaces(text, at + 2)
+        s.push_link(range(open, end), range(dest, destination_end(text, dest)), .Destination)
+    } else {
+        // `[texto][]` usa su propio texto como etiqueta.
+        s.push_link(range(open, end), if end == at + 3 { range(open + 1, at) } else { range(at + 2, end - 1) }, .Label)
+    }
     end
 }
 
@@ -393,6 +457,7 @@ priv fn InlineScanner.angle(mut s: InlineScanner, text: [u8], at: u64, mut html:
     let end = std.bytes.find_byte2(text, at + 1, text.len(), '<', '>')
     if end < text.len() && text[end] == '>' && md.is_angle_autolink(text[at + 1..end]) {
         s.push_pair(range(at, at + 1), range(end, end + 1), LINK)
+        s.push_link(range(at, end + 1), range(at + 1, end), .Angle)
         return end + 1
     }
     html_end(text, at, mut html)

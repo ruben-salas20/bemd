@@ -1,0 +1,135 @@
+namespace bemd_core
+
+/// La dirección del byte que sigue a `¦`, que no es parte del texto. `-` si ahí no hay enlace que abrir.
+priv fn url_in(marked: str) -> str {
+    let at = marked.find("¦") ?? 0
+    link_url_at(Document.from_bytes(marked.replace("¦", "")), at) ?? "-"
+}
+
+/// Lo que abarca el enlace de `¦`.
+priv fn extent_in(marked: str) -> str {
+    let at = marked.find("¦") ?? 0
+    let text = marked.replace("¦", "")
+    if link_at(Document.from_bytes(text), at) is .Some(l) { text[l.from..l.to].clone() } else { "-" }
+}
+
+test "un enlace en línea da su dirección, se pulse donde se pulse" {
+    let src = "Ver [el *texto*](https://e.org/a \"t\") y más."
+    let doc = Document.from_bytes(src)
+    let from = src.find("[") ?? 0
+    let to = (src.find(")") ?? 0) + 1
+    for i in 0..src.len() + 3 {
+        let expected: Option<str> = if i >= from && i < to { .Some("https://e.org/a") } else { .None }
+        assert link_url_at(doc, i) == expected
+    }
+    assert extent_in("Ver [el ¦texto](https://e.org) y más.") == "[el texto](https://e.org)"
+    for (marked, url) in [
+        ("[¦a](https://e.org)", "https://e.org"), ("[¦a](http://e.org/x?y=1&z=2#w)", "http://e.org/x?y=1&z=2#w")
+        ("[¦a](https://e.org 'título')", "https://e.org"), ("[¦a](https://e.org (título))", "https://e.org")
+        ("[¦a]( https://e.org\n \"dos\nlíneas\" )", "https://e.org"), ("[¦a](<https://e.org>)", "https://e.org")
+        ("[¦a](<https://e.org/a b> \"t\")", "https://e.org/a%20b"), ("[¦a](mailto:a@e.org)", "mailto:a@e.org")
+        ("[¦a](HTTPS://E.org/Ruta)", "HTTPS://E.org/Ruta"), ("**[¦a](https://e.org)**", "https://e.org")
+        ("# [¦a](https://e.org)", "https://e.org"), ("[¦a](https://e.org/ñ)", "https://e.org/ñ")
+        // Escapes y entidades.
+        ("[¦a](https://e.org/\\(b)", "https://e.org/(b"), ("[¦a](https://e.org/?a=1&amp;b=2)", "https://e.org/?a=1&b=2")
+        ("[¦a](https&#58;//e.org)", "https://e.org"), ("[¦a](https://e.org/a\"b|c)", "https://e.org/a%22b%7Cc")
+    ] {
+        if url_in(marked) != url { dbg("$marked: ${url_in(marked)}") }
+        assert url_in(marked) == url
+    }
+}
+
+test "los paréntesis equilibrados son de la dirección" {
+    assert url_in("[¦a](https://e.org/a_(b))") == "https://e.org/a_(b)"
+    assert url_in("[¦a](https://e.org/a_(b_(c))_d) y (x)") == "https://e.org/a_(b_(c))_d"
+    assert extent_in("([¦a](https://e.org/a_(b)))") == "[a](https://e.org/a_(b))"
+    assert url_in("(https://¦e.org/a_(b))") == "https://e.org/a_(b)"
+    assert url_in("(https://¦e.org/a)") == "https://e.org/a"
+    assert url_in("[a](https://¦e.org/a_(b") == "https://e.org/a_(b"
+}
+
+test "una referencia se resuelve con su definición" {
+    let defs = "\n\n[ref]: https://e.org/ref \"título\"\n[Dos  Palabras]: <https://e.org/dos>\n[ref]: https://e.org/tarde\n\nFin.\n\n[ÑU]:\n  https://e.org/nu\n  'un\n  [falsa]: https://e.org/falsa'\n[última]: http://e.org/ultima"
+    for (marked, url) in [
+        ("[¦a][ref]", "https://e.org/ref"), ("[¦a][REF]", "https://e.org/ref"), ("[a][¦ref]", "https://e.org/ref"), ("[¦Ref][]", "https://e.org/ref")
+        ("[¦a][ dos\npalabras ]", "https://e.org/dos"), ("[¦a][ñu]", "https://e.org/nu"), ("[¦a][ÚLTIMA]", "http://e.org/ultima")
+        ("[¦a][falsa]", "-"), ("[¦a][nada]", "-"), ("[¦ref]", "-"), ("> - [¦a][ref]", "https://e.org/ref")
+    ] {
+        if url_in("$marked$defs") != url { dbg("$marked: ${url_in("$marked$defs")}") }
+        assert url_in("$marked$defs") == url
+    }
+    // También si la definición va antes, y nunca una que esté en un bloque de código.
+    assert url_in("[r]: https://e.org\n\n[¦a][r]") == "https://e.org"
+    assert url_in("```\n[r]: https://e.org\n```\n\n[¦a][r]") == "-"
+    assert url_in("[¦a][r]\n\n[r]: javascript:alert(1)") == "-"
+}
+
+test "los autoenlaces entre ángulos y los sueltos llevan su esquema" {
+    for (marked, url) in [
+        ("<¦https://e.org/a?b=c>", "https://e.org/a?b=c"), ("¦<http://e.org>", "http://e.org"), ("<mailto:¦a@e.org>", "mailto:a@e.org")
+        ("<¦user@domain.com>", "mailto:user@domain.com"), ("Ver https://¦e.org/a.", "https://e.org/a"), ("Ver http://¦e.org, y", "http://e.org")
+        ("Ver www.¦e.org/a?b=c.", "https://www.e.org/a?b=c"), ("Escribe a user¦@domain.com.", "mailto:user@domain.com")
+        ("Escribe a mailto:¦user@domain.com", "mailto:user@domain.com"), ("**https://¦e.org**", "https://e.org")
+        ("Ver https://e.org/a¦.", "-"), ("Ver¦ https://e.org", "-"), ("`https://¦e.org`", "-"), ("```\nhttps://¦e.org\n```", "-")
+        ("e.org¦/a", "-"), ("\\<¦nada>", "-"), ("---\nweb: https://¦e.org\n---\n", "-")
+    ] {
+        if url_in(marked) != url { dbg("$marked: ${url_in(marked)}") }
+        assert url_in(marked) == url
+    }
+    assert extent_in("Ver www.¦e.org.") == "www.e.org" && extent_in("a <¦a@e.org> b") == "<a@e.org>"
+}
+
+test "solo se abren https, http y mailto, y sin caracteres de control" {
+    for bad in [
+        "javascript:alert(1)", "JavaScript:alert(1)", "file:///etc/passwd", "data:text/html,x", "vbscript:x", "ftp://e.org", "ssh://e.org", "tel:123"
+        "//e.org", "/a", "a.md", "#ancla", "", "https:", "https://", "http:///a", "https://?a", "mailto:", "https:e.org", "-h", "x https://e.org"
+        "&#106;avascript:alert(1)", "javascript&colon;alert(1)", "https://e.org/&#10;a", "https://e.org/&#x1b;a", "https://e.org/&#x85;a", "https://e.org/\u{85}a"
+        "https://e.org/\0a", "https://e.org/\x07a", "https://e.org/\x7fa"
+    ] {
+        for marked in ["[¦a]($bad)", "[¦a](<$bad>)", "[¦a][r]\n\n[r]: $bad", "[¦a][r]\n\n[r]: <$bad>"] {
+            if url_in(marked) != "-" { dbg("$marked: ${url_in(marked)}") }
+            assert url_in(marked) == "-"
+        }
+    }
+    for marked in ["<¦javascript:alert(1)>", "<¦file:///etc/passwd>", "ftp://¦e.org/a", "xmpp:¦a@e.org", "https://¦e.org/\0a", "https://e.org/¦\x07a", "<https://¦e.org/\x7fa>"] {
+        if url_in(marked) != "-" { dbg("$marked: ${url_in(marked)}") }
+        assert url_in(marked) == "-"
+    }
+}
+
+test "una imagen o una nota no son enlaces, pero el enlace que las rodea sí" {
+    assert url_in("![¦a](https://e.org/a.png)") == "-"
+    assert url_in("[![¦a](https://e.org/a.png)](https://e.org)") == "https://e.org"
+    assert url_in("a[¦^1]\n\n[^1]: nota") == "-"
+    assert url_in("a[^1]\n\n[^1]: https://¦e.org") == "https://e.org"
+    assert url_in("a[^1]\n\n[^1]: ver [¦esto](https://e.org)") == "https://e.org"
+    // Un enlace no contiene otro: gana el de dentro.
+    assert url_in("[a [¦b](https://e.org/b) c](https://e.org/c)") == "https://e.org/b"
+    assert url_in("[¦a [b](https://e.org/b) c](https://e.org/c)") == "-"
+}
+
+test "los enlaces de listas, citas, avisos y tablas" {
+    assert url_in("> uno\n> dos [¦a](https://e.org/q)") == "https://e.org/q"
+    assert url_in("> [!NOTE]\n> [¦a](https://e.org/n)") == "https://e.org/n"
+    assert url_in("- a\n  - [ ] [¦b](https://e.org/l)\n") == "https://e.org/l"
+    let table = "| a | b |\n|---|:-:|\n| [x](https://e.org/x) | [y](https://e.org/y\\|z) |\n| `\\|` www.e.org | user@e.org"
+    for (needle, url) in [
+        ("x](", "https://e.org/x"), ("y](", "https://e.org/y%7Cz"), ("\\|z", "https://e.org/y%7Cz"), ("|z)", "https://e.org/y%7Cz")
+        ("www.", "https://www.e.org"), ("@e", "mailto:user@e.org"), ("a |", "-"), ("| [y]", "-"), ("| `", "-"), (":-:", "-")
+    ] {
+        let at = table.find(needle) ?? 0
+        assert (link_url_at(Document.from_bytes("Uno\n\n$table"), at + 5) ?? "-") == url
+    }
+    let second = table.replace("|z)", "|¦z)")
+    assert extent_in(second) == "[y](https://e.org/y\\|z)"
+}
+
+test "un offset cualquiera de un texto hostil no rompe nada" {
+    for piece in ["[a](", "[a][", "[a]: ", "<", "www.", "a@", "| ", "\\", "> [", "- [a](https://é)\n", "[a]: <\n", "\r\n", "[^1]: ", "https://"] {
+        let doc = Document.from_bytes(std.text.repeat(piece, 40))
+        for i in 0..doc.buffer.len() + 2 {
+            if link_at(doc, i) is .Some(l) { assert l.from <= i && i < l.to && l.to <= doc.buffer.len() }
+        }
+    }
+    assert link_url_at(Document.from_bytes(""), 0) == .None
+}

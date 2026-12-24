@@ -28,6 +28,8 @@ pub struct Editor {
     /// Cuántas veces cambió el texto, deshacer incluido.
     priv edits: u64
     priv drag: Option<Drag>
+    /// Un clic simple a medias sobre un enlace de la vista de lectura: al soltar se abre.
+    priv link_press: Option<LinkPress>
     /// Dónde cayó el último clic simple, a los dos lados de los marcadores ocultos.
     priv clicked: (u64, u64)
     /// El último clic simple fue de un panel, que puede haberse ido: el resto de un doble clic no es
@@ -74,6 +76,12 @@ priv struct Drag {
     moving: bool
 }
 
+priv struct LinkPress {
+    url: str
+    /// La pulsación: si el puntero se aparta, empieza ahí una selección.
+    ev: Event
+}
+
 /// Píxeles lógicos que puede temblar el puntero durante un clic sin que cuente como arrastre.
 const DRAG_SLACK: f32 = 3.0
 /// Lo que sigue a la vista la barra de scroll al dejar de desplazarse.
@@ -100,7 +108,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         history: bemd_core.History.new(), saved_len: bytes.len(), saved_hash, as_saved: true
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
-        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, clicked: (0, 0), on_panel: false, asked: .None
+        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, link_press: .None, clicked: (0, 0), on_panel: false, asked: .None
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
         origin: 0, pointer: (-1.0, -1.0), wheel_rest: 0.0
     }
@@ -360,7 +368,11 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
             e.pointer = (ev.x, ev.y)
             e.drag_to(ev)
         }
-        EV_MOUSE_UP => { e.release() }
+        EV_MOUSE_UP => {
+            let pressed = std.mem.take(mut e.link_press)
+            e.release()
+            if pressed is .Some(p) { open_link(mut e, p.url) }
+        }
         EV_WHEEL => {
             if (ev.mods & MOD_CTRL) != 0 {
                 e.wheel_rest += ev.y
@@ -668,7 +680,7 @@ priv fn Editor.go_to_heading(mut e: Editor, at: u64) {
 
 // ---- Ratón ----
 
-priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
+priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper } {
     e.preedit.clear()
     e.release()
     if e.press_toolbar(ev) || e.press_table(ev) { return }
@@ -703,6 +715,31 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
         if box.1 == 'x' { e.splash(ev.x, ev.y) }
         return
     }
+    if !e.press_link(ev) { e.press_text(ev) }
+}
+
+/// Un clic sobre un enlace: con `Ctrl` lo abre en cualquier vista, y sin nada, en la de lectura. Falso si ahí
+/// el clic es para el texto.
+priv fn Editor.press_link(mut e: Editor, ev: Event) -> bool needs { Platform, bemd_render.Shaper } {
+    let ctrl = (ev.mods & MOD_CTRL) != 0
+    if !ctrl && (ev.clicks >= 2 || ev.mods != 0 || !e.view.reads_at(ev.x)) { return false }
+    let .Some(url) = e.view.link_at(e.doc, ev.x, ev.y) else { return false }
+    if !ctrl {
+        // Un doble clic selecciona la palabra de aquí.
+        e.clicked = e.view.locate_edges(e.doc, ev.x, ev.y)
+        e.link_press = .Some(LinkPress { url, ev })
+    } else if ev.clicks < 2 {
+        open_link(mut e, url)
+    }
+    true
+}
+
+priv fn open_link(mut e: Editor, url: str) needs { Platform } {
+    if !open_url(url) { e.hint("No pude abrir el enlace: ${last_error()}") }
+}
+
+/// Pone el cursor o empieza una selección.
+priv fn Editor.press_text(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
     let unit: Unit = if ev.clicks >= 3 { .Block } else if ev.clicks == 2 { .Word } else { .Letter }
     // El primer clic de un doble clic enseña los marcadores y mueve el texto: vale su sitio, no
     // lo que haya ahora debajo del puntero.
@@ -719,18 +756,30 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
 }
 
 priv fn Editor.drag_to(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
+    if e.link_press is .Some(p) {
+        if e.is_near(ev, p.ev.x, p.ev.y) { return }
+        let from = p.ev
+        e.link_press = .None
+        e.press_text(from)
+    }
     let .Some(d) = e.drag else { return }
     if !d.moving {
-        let slack = DRAG_SLACK * e.view.ui_scale
-        if std.f32.abs(ev.x - d.x) < slack && std.f32.abs(ev.y - d.y) < slack { return }
+        if e.is_near(ev, d.x, d.y) { return }
         e.drag = .Some(Drag { moving: true, ..d })
     }
     let s = reach(d.from, e.unit_at(d.unit, e.view.locate_edges(e.doc, ev.x, ev.y)))
     if s != e.selection { e.select(s, false) }
 }
 
+/// El puntero no se ha apartado de `(x, y)` lo bastante para que sea un arrastre.
+priv fn Editor.is_near(e: Editor, ev: Event, x: f32, y: f32) -> bool {
+    let slack = DRAG_SLACK * e.view.ui_scale
+    std.f32.abs(ev.x - x) < slack && std.f32.abs(ev.y - y) < slack
+}
+
 /// Se soltó el botón, o el teclado interrumpe el arrastre.
 pub fn Editor.release(mut e: Editor) {
+    e.link_press = .None
     if e.drag.is_none() { return }
     e.drag = .None
     e.view.hold(false)

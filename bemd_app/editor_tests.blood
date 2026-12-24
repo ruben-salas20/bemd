@@ -2164,3 +2164,196 @@ test "los botones de la tabla y sus atajos añaden y quitan filas y columnas, y 
         Platform.close()
     }
 }
+
+// ---- Enlaces ----
+
+/// La última dirección que se mandó abrir; vacía si ninguna.
+priv fn last_opened() -> str needs { Platform } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let n = Platform.last_opened_url(mut buf.slice_mut(0, 1024)).to_u64()
+    std.text.from_utf8_lossy(buf.view_range(0, n))
+}
+
+/// Olvida lo abierto: lo que se mira después lo abrió otro clic.
+priv fn forget_opened() needs { Platform, std.test.Asserts } { assert open_url("nada") }
+
+/// Un punto sobre la letra que empieza en `at`, en `[left, right)` de la ventana y a media altura de su renglón:
+/// el margen que lo rodea también lleva el cursor a esa letra, pero no es el texto.
+priv fn letter_between(mut e: Editor, at: u64, left: f32, right: f32) -> (f32, f32) needs { Platform, bemd_render.Shaper } {
+    for y in 10..e.view.height.to_u64() / 6 {
+        for x in 0..((right - left) / 2.0).to_u64() {
+            let px = left + (x * 2).to_f32()
+            let top = (y * 6).to_f32()
+            if e.view.locate(e.doc, px, top) != at { continue }
+            let bottom = top
+            while e.view.locate(e.doc, px, bottom + 2.0) == at { bottom += 2.0 }
+            return (px + 1.0, std.f32.floor((top + bottom) / 2.0))
+        }
+    }
+    (0.0 - 1.0, 0.0 - 1.0)
+}
+
+priv fn letter_of(mut e: Editor, at: u64) -> (f32, f32) needs { Platform, bemd_render.Shaper } { letter_between(mut e, at, 0.0, e.view.width) }
+
+const LINKED: str = "# T\n\nver [enlace](https://e.org/a) y www.b.org\n\n[malo](javascript:x) y [ref][r]\n\n| a |\n|---|\n| uno [celda](https://e.org/t) |\n\n[r]: http://e.org/r\n"
+
+test "Ctrl+clic abre un enlace en Viva sin mover el cursor, y un clic normal lo edita" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("enlaces", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        assert last_opened() == ""
+        let e = Editor.new(std.bytes.of_str(LINKED), .None, window_size())
+        e.render()
+        let start = e.selection
+        for (needle, url) in [("nlace](", "https://e.org/a"), ("b.org", "https://www.b.org"), ("ef][", "http://e.org/r"), ("elda]", "https://e.org/t")] {
+            forget_opened()
+            let p = letter_of(mut e, LINKED.find(needle) ?? 0)
+            assert p.0 > 0.0
+            mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, MOD_CTRL)
+            if last_opened() != url { dbg("$needle: ${last_opened()}") }
+            assert last_opened() == url && e.selection == start && e.drag.is_none()
+            // Mover el ratón antes de soltar no selecciona, y el segundo clic no lo abre otra vez.
+            forget_opened()
+            mouse(mut e, EV_MOUSE_MOVE, p.0 + 60.0, p.1 + 30.0, 0, MOD_CTRL)
+            mouse(mut e, EV_MOUSE_UP, p.0, p.1, 1, MOD_CTRL)
+            mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 2, MOD_CTRL)
+            mouse(mut e, EV_MOUSE_UP, p.0, p.1, 2, MOD_CTRL)
+            assert last_opened() == "nada" && e.selection == start && !e.hinting
+        }
+
+        // Fuera de un enlace, o en uno que no es seguro, `Ctrl` no cambia lo que hace un clic.
+        for needle in ["er [", "alo]", "no ["] {
+            let at = LINKED.find(needle) ?? 0
+            let p = letter_of(mut e, at)
+            mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, MOD_CTRL)
+            mouse(mut e, EV_MOUSE_UP, p.0, p.1, 1, MOD_CTRL)
+            assert last_opened() == "nada" && e.selection == bemd_core.Selection.at(at)
+        }
+
+        // Un clic normal pone el cursor en el enlace, que enseña su dirección y se edita.
+        let at = LINKED.find("nlace](") ?? 0
+        let p = letter_of(mut e, at)
+        click(mut e, p.0, p.1, 1)
+        assert last_opened() == "nada" && e.selection == bemd_core.Selection.at(at)
+        send(mut e, EV_TEXT, 0, 0, "X")
+        assert text_of(e).contains("ver [eXnlace](https://e.org/a)")
+        // Con el Markdown del enlace a la vista, también se abre pulsando en su dirección.
+        let q = letter_of(mut e, (text_of(e).find("e.org/a") ?? 0) + 3)
+        let here = e.selection
+        mouse(mut e, EV_MOUSE_DOWN, q.0, q.1, 1, MOD_CTRL)
+        assert last_opened() == "https://e.org/a" && e.selection == here
+        assert !e.quit && e.unsaved()
+        Platform.close()
+    }
+}
+
+test "en Lectura un clic abre el enlace al soltar, y arrastrar o el doble clic seleccionan" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("enlaces", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = Editor.new(std.bytes.of_str(LINKED), .None, window_size())
+        e.set_mode(.Read)
+        e.render()
+        let start = e.selection
+        for (needle, url) in [("nlace](", "https://e.org/a"), ("b.org", "https://www.b.org"), ("ef][", "http://e.org/r"), ("elda]", "https://e.org/t")] {
+            let p = letter_of(mut e, LINKED.find(needle) ?? 0)
+            forget_opened()
+            mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, 0)
+            assert last_opened() == "nada"
+            mouse(mut e, EV_MOUSE_MOVE, p.0 + 1.0, p.1, 0, 0)
+            mouse(mut e, EV_MOUSE_UP, p.0 + 1.0, p.1, 1, 0)
+            assert last_opened() == url && e.selection == start
+            forget_opened()
+            mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, MOD_CTRL)
+            assert last_opened() == url && e.selection == start
+            mouse(mut e, EV_MOUSE_UP, p.0, p.1, 1, MOD_CTRL)
+        }
+
+        // El aire que sigue al último enlace de la línea no es el enlace.
+        forget_opened()
+        let last = letter_of(mut e, LINKED.find("b.org") ?? 0)
+        click(mut e, last.0 + 200.0, last.1, 1)
+        assert last_opened() == "nada" && e.selection == bemd_core.Selection.at((LINKED.find("b.org") ?? 0) + 5)
+
+        // El margen de encima tampoco.
+        let above = point_of(mut e, LINKED.find("nlace](") ?? 0)
+        click(mut e, above.0, above.1, 1)
+        assert last_opened() == "nada" && e.selection.head == (LINKED.find("nlace](") ?? 0)
+
+        // Arrastrar desde un enlace selecciona, y `Shift` amplía la selección.
+        let p = letter_of(mut e, LINKED.find("nlace](") ?? 0)
+        mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, 0)
+        mouse(mut e, EV_MOUSE_MOVE, last.0, last.1, 0, 0)
+        mouse(mut e, EV_MOUSE_UP, last.0, last.1, 1, 0)
+        assert last_opened() == "nada" && copied(mut e) == "nlace y www."
+        mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, MOD_SHIFT)
+        mouse(mut e, EV_MOUSE_UP, p.0, p.1, 1, MOD_SHIFT)
+        assert last_opened() == "nada" && e.selection.is_empty()
+        // Una tecla entre pulsar y soltar cancela el clic.
+        mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, 0)
+        tap(mut e, KEY_ESCAPE, 0)
+        mouse(mut e, EV_MOUSE_UP, p.0, p.1, 1, 0)
+        assert last_opened() == "nada"
+
+        click(mut e, p.0, p.1, 1)
+        forget_opened()
+        click(mut e, p.0, p.1, 2)
+        assert last_opened() == "nada" && copied(mut e) == "enlace"
+        // Uno que no es seguro es texto.
+        let bad = letter_of(mut e, LINKED.find("alo]") ?? 0)
+        click(mut e, bad.0, bad.1, 1)
+        assert last_opened() == "nada" && e.selection.head == (LINKED.find("alo]") ?? 0)
+        assert text_of(e) == LINKED
+        Platform.close()
+    }
+}
+
+test "en Doble, un clic abre el enlace a la derecha, y a la izquierda hace falta Ctrl" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("enlaces", 1200, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = Editor.new(std.bytes.of_str(LINKED), .None, window_size())
+        e.set_mode(.Split)
+        e.render()
+        let start = e.selection
+        for (needle, url) in [("nlace](", "https://e.org/a"), ("b.org", "https://www.b.org"), ("ef][", "http://e.org/r"), ("elda]", "https://e.org/t")] {
+            let at = LINKED.find(needle) ?? 0
+            let right = letter_between(mut e, at, 610.0, 1200.0)
+            assert right.0 > 600.0
+            forget_opened()
+            click(mut e, right.0, right.1, 1)
+            assert last_opened() == url && e.selection == start
+            forget_opened()
+            mouse(mut e, EV_MOUSE_DOWN, right.0, right.1, 1, MOD_CTRL)
+            mouse(mut e, EV_MOUSE_UP, right.0, right.1, 1, MOD_CTRL)
+            assert last_opened() == url && e.selection == start
+
+            let left = letter_between(mut e, at, 0.0, 590.0)
+            assert left.0 > 0.0
+            forget_opened()
+            mouse(mut e, EV_MOUSE_DOWN, left.0, left.1, 1, MOD_CTRL)
+            mouse(mut e, EV_MOUSE_UP, left.0, left.1, 1, MOD_CTRL)
+            assert last_opened() == url && e.selection == start
+            forget_opened()
+            click(mut e, left.0, left.1, 1)
+            assert last_opened() == "nada" && e.selection == bemd_core.Selection.at(at)
+            e.selection = start
+            e.render()
+        }
+        Platform.close()
+    }
+}
+
+test "abrir un enlace que el sistema no acepta avisa en la barra" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("enlaces", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        for bad in [std.bytes.of_str(""), std.bytes.of_str("https://e.org/\0a"), [0x68u8, 0xff, 0x61]] {
+            assert Platform.open_url(bad) != 0
+            assert last_error().starts_with("enlace: ") && last_opened() == ""
+        }
+        let e = Editor.new("a", .None, window_size())
+        open_link(mut e, "https://e.org/\0a")
+        assert e.hinting && e.view.chrome.notice == "No pude abrir el enlace: enlace: la dirección contiene un byte nulo" && last_opened() == ""
+        // Se va con la próxima tecla, como los demás avisos.
+        tap(mut e, KEY_RIGHT, 0)
+        assert !e.hinting && e.view.chrome.notice == ""
+        Platform.close()
+    }
+}

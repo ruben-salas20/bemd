@@ -2043,6 +2043,58 @@ priv fn View.locate_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> 
     v.hit_leaf(d, group, leaf, d.blocks.start_of(group), x - v.left() - v.indent(group, leaf), y - leaf_y(v, group, leaf))
 }
 
+/// En ese lado de la ventana se lee y no se edita: el modo Lectura, o el panel derecho del Doble.
+pub fn View.reads_at(v: View, x: f32) -> bool { v.view_mode == .Read || has_twin(v) && x >= v.twin.x }
+
+/// La dirección del enlace cuyo texto hay bajo un punto. En el aire de al lado no hay ninguno, aunque un clic
+/// ahí ponga el cursor junto al enlace.
+pub fn View.link_at(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<str> needs { Shaper } {
+    if !contains(frame_of(v).body, x, y) { return .None }
+    if !has_twin(v) || x < v.twin.x { return v.link_here(d, x, y) }
+    flip(mut v)
+    let found = v.link_here(d, x, y)
+    flip(mut v)
+    found
+}
+
+priv fn View.link_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<str> needs { Shaper } {
+    sync_leaves(mut v, d)
+    let (group, leaf) = leaf_above(v, y)
+    let _ = ready_grid(mut v, d, group)
+    let block = d.blocks.start_of(group)
+    let px = x - v.left() - v.indent(group, leaf)
+    let py = y - leaf_y(v, group, leaf)
+    // Deja compuesta la hoja en la ranura que usa `is_over`.
+    let (before, after) = v.hit_leaf(d, group, leaf, block, px, py)
+    // Lo que hay bajo el puntero acaba en `before` o empieza en uno de los dos.
+    for at in [before.saturating_sub(1), before, after] {
+        let .Some(l) = bemd_core.link_at(d, at) else { continue }
+        if v.is_over(group, leaf, block, l.from, l.to, px, py) { return .Some(l.url) }
+    }
+    .None
+}
+
+/// Si un punto de una hoja recién pulsada con `hit_leaf` cae sobre el texto de `[from, to)`.
+priv fn View.is_over(mut v: View, group: u64, leaf: u64, block: u64, from: u64, to: u64, x: f32, y: f32) -> bool needs { Shaper } {
+    v.rects.clear()
+    if is_grid(v, group) {
+        grid_rects(mut v.groups[group].grid[0], leaf, from - block, to - block, mut v.rects)
+    } else {
+        let start = block + v.groups[group].leaves[leaf].part.from
+        let a = from.saturating_sub(start)
+        let b = to.saturating_sub(start)
+        let active = v.active is .Some(s) && s.group == group && s.leaf == leaf
+        let (slot, first, last) = if active {
+            (SLOT_ACTIVE, v.active_map.to_visible(a), v.active_map.to_visible(b))
+        } else {
+            (SLOT_LEAF, v.leaf_map.to_visible(a), v.leaf_map.to_visible(b))
+        }
+        if first < last { Shaper.range_rects(slot, first.to_u32(), last.to_u32(), mut v.rects) }
+    }
+    for r in v.rects { if contains(r, x, y) { return true } }
+    false
+}
+
 /// La casilla de una tarea que hay bajo un punto: el byte del archivo que la alterna y su valor nuevo.
 pub fn View.checkbox_at(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<(u64, u8)> {
     let body = frame_of(v).body

@@ -139,6 +139,13 @@ uint32_t bp_clipboard_get(uint8_t *out, size_t cap);
 /* 0 si se copió. Falla con un byte nulo, porque SDL cortaría ahí el texto. */
 int32_t bp_clipboard_set(const uint8_t *text, size_t len);
 
+/* Abre una dirección con el programa predeterminado del sistema. Falla si está vacía, no es UTF-8 válido o lleva
+ * un byte nulo. 0 solo dice que se pidió: no espera a que se abra. Quien llama decide qué esquemas admite.
+ * Con BP_OFFSCREEN no abre nada: apunta la dirección para bp_last_opened_url. */
+int32_t bp_open_url(const uint8_t *url, size_t len);
+/* Copia hasta cap bytes de la última dirección pedida con BP_OFFSCREEN y devuelve su tamaño total: 0 si ninguna. */
+uint32_t bp_last_opened_url(uint8_t *out, size_t cap);
+
 /* Vuelven enseguida; la respuesta llega como BP_EV_DIALOG_OPEN, BP_EV_DIALOG_SAVE o BP_EV_DIALOG_FOLDER.
  * Con BP_OFFSCREEN no abren nada y responden «cancelado». */
 void bp_dialog_open(const uint8_t *default_dir, size_t len);

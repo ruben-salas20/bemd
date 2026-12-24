@@ -28,6 +28,7 @@ Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
 - **Abre carpetas** y enseña sus archivos `.md` en un panel lateral.
 - **Entiende el Markdown de GitHub.** Tablas, casillas, notas al pie, código coloreado y avisos `> [!NOTE]`, que se ven como tarjetas.
 - **Muestra el frontmatter**, la cabecera entre `---` de archivos como `SKILL.md`, y deja editarlo.
+- **Abre los enlaces** en tu navegador predeterminado.
 - **Enseña imágenes PNG locales** dentro del texto.
 
 **Límites:** solo abre texto UTF-8. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
@@ -174,10 +175,14 @@ También valen `+`, `-` y `0` del teclado numérico.
 - Un clic en una casilla la marca o la desmarca.
 - Doble clic selecciona la palabra. Triple clic selecciona el bloque.
 - `Shift` + clic amplía la selección.
+- `Ctrl` + clic en un enlace lo abre en tu navegador predeterminado y no mueve el cursor. En Lectura, y a la derecha en Doble, basta un clic.
 - La rueda desplaza la página aunque el cursor quede fuera de la vista. La página vuelve a él cuando tecleas o lo mueves.
 - Con el puntero sobre el panel lateral, la rueda desplaza su lista y no la página.
 - Un clic en un archivo del panel lateral lo abre. Si tienes cambios sin guardar, pregunta antes.
 - Un clic en una carpeta del panel lateral la despliega o la pliega. Al abrir otra carpeta, sus subcarpetas empiezan plegadas, salvo las que llevan al archivo abierto.
+
+`bemd` solo abre direcciones `https://`, `http://` y `mailto:`; una que empieza por `www.` se abre con `https://`.
+Un enlace a otro archivo, como `[notas](notas.md)`, no se abre.
 
 ### Barra superior
 

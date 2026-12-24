@@ -90,6 +90,7 @@ static struct {
     GString *event_text;
     BpEvent wheel; /* sale justo después del BP_EV_MOUSE_MOVE que da su posición */
     bool wheel_waiting;
+    char *opened_url; /* la última pedida con BP_OFFSCREEN; NULL si ninguna */
     char error[256];
 } g;
 
@@ -232,6 +233,7 @@ void bp_close(void) {
     if (g.renderer) SDL_DestroyRenderer(g.renderer); /* libera también las texturas */
     if (g.window) SDL_DestroyWindow(g.window);
     if (g.event_text) g_string_free(g.event_text, TRUE);
+    g_free(g.opened_url);
     if (g.window) SDL_Quit();
     char error[sizeof g.error];
     memcpy(error, g.error, sizeof error);
@@ -481,7 +483,7 @@ void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, 
     SDL_PushEvent(&e);
 }
 
-/* ---- portapapeles y diálogos ---- */
+/* ---- portapapeles, enlaces y diálogos ---- */
 
 uint32_t bp_clipboard_get(uint8_t *out, size_t cap) {
     char *text = SDL_GetClipboardText();
@@ -499,6 +501,29 @@ int32_t bp_clipboard_set(const uint8_t *text, size_t len) {
     bool ok = SDL_SetClipboardText(t);
     g_free(t);
     return ok ? 0 : fail("SDL_SetClipboardText", SDL_GetError());
+}
+
+int32_t bp_open_url(const uint8_t *url, size_t len) {
+    const char *what = "enlace";
+    if (!len) return fail(what, "la dirección está vacía");
+    if (memchr(url, 0, len)) return fail(what, "la dirección contiene un byte nulo");
+    if (!g_utf8_validate((const char *)url, (gssize)len, NULL)) return fail(what, "la dirección no es UTF-8 válido");
+    char *u = g_strndup((const char *)url, len);
+    if (g.flags & BP_OFFSCREEN) {
+        g_free(g.opened_url);
+        g.opened_url = u;
+        return 0;
+    }
+    bool ok = SDL_OpenURL(u);
+    g_free(u);
+    return ok ? 0 : fail("SDL_OpenURL", SDL_GetError());
+}
+
+uint32_t bp_last_opened_url(uint8_t *out, size_t cap) {
+    if (!g.opened_url) return 0;
+    size_t n = strlen(g.opened_url);
+    copy_out(g.opened_url, n, out, cap);
+    return (uint32_t)n;
 }
 
 /* Deben seguir vivos hasta que responda el diálogo. */

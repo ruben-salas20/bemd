@@ -182,7 +182,7 @@ Tampoco cambian los márgenes de la página.
 
 - **Marcadores de bloque** (`#`, `>`, `-`): aparecen en el margen y el texto no se mueve.
 - **Marcadores en línea** (`**`, `*`, `` ` ``, `~~`): aparecen solo en el fragmento que toca el cursor.
-- **Enlaces:** al entrar se ve `[texto](url)`. `Ctrl+clic` los abre.
+- **Enlaces:** al entrar se ve `[texto](url)`. `Ctrl+clic` los abre en el navegador predeterminado; al leer basta un clic. Solo `https`, `http` y `mailto`.
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
 - **Frontmatter:** siempre visible y completo, porque en un `SKILL.md` es contenido.
 - **Tablas:** se ven siempre dibujadas, también con el cursor dentro. La celda del cursor lleva fondo y borde, y solo ella enseña los marcadores que toca.

@@ -1,0 +1,198 @@
+/// A dónde lleva cada enlace del documento. Solo se buscan al pulsar: nada de esto corre al teclear.
+namespace bemd_core
+
+/// Un enlace que se puede abrir. `[from, to)` son bytes del archivo, marcadores incluidos.
+pub struct Link {
+    pub from: u64
+    pub to: u64
+    pub url: str
+}
+
+/// La dirección del enlace que contiene el byte `offset`, lista para el navegador.
+pub fn link_url_at(doc: Document, offset: u64) -> Option<str> { link_at(doc, offset).map { move l => l.url } }
+
+/// El enlace que contiene el byte `offset`. `.None` también si su dirección no es segura, si es relativa o
+/// si falta la definición de su referencia.
+pub fn link_at(doc: Document, offset: u64) -> Option<Link> {
+    if offset >= doc.buffer.len() { return .None }
+    let pos = doc.blocks.find(offset)
+    let block = doc.blocks.get(pos.index)
+    let at = offset - pos.start
+    if at >= block.body { return .None }
+    let text = std.bytes.Bytes.new()
+    doc.buffer.copy_into(pos.start, pos.start + block.body, mut text)
+    let scan = InlineScanner.new()
+    let spans: Vec<InlineSpan> = []
+    match block.kind {
+        .Paragraph | .Heading(_) => { scan.scan_leaf(text, mut spans) }
+        .Quote | .Callout { .. } | .List => { scan.scan(text, mut spans) }
+        // `md` toma por referencia una nota al pie cuyo texto es una sola palabra.
+        .Reference => { if is_note_definition(text) { scan.scan_leaf(text, mut spans) } }
+        .Table => { return link_in_table(doc, pos.start, text, at) }
+        _ => { return .None }
+    }
+    let .Some(l) = link_over(scan, at) else { return .None }
+    let .Some(url) = resolve(doc, text, l) else { return .None }
+    .Some(Link { from: pos.start + l.start.to_u64(), to: pos.start + l.end.to_u64(), url })
+}
+
+priv fn is_note_definition(text: [u8]) -> bool {
+    let i = skip_blanks(text, 0, text.len())
+    i + 1 < text.len() && text[i] == '[' && text[i + 1] == '^'
+}
+
+/// Busca en la celda que contiene `at`. Cada una se analiza sola, y sin las `\` que escapan sus barras.
+priv fn link_in_table(doc: Document, start: u64, text: [u8], at: u64) -> Option<Link> {
+    let line = at
+    while line > 0 && text[line - 1] != '\n' { line -= 1 }
+    let end = std.bytes.find_byte(text, line, text.len(), '\n')
+    let from = line
+    let i = line
+    while i < end && (text[i] != '|' || i < at) {
+        if text[i] == '|' { from = i + 1 }
+        i += if text[i] == '\\' && i + 1 < end { 2 } else { 1 }
+    }
+    let cell = std.bytes.Bytes.new()
+    // De qué byte de `text` sale cada byte de la celda.
+    let origin: Vec<u64> = []
+    let here = NONE
+    for k in from..i {
+        if k == at { here = cell.len() }
+        if text[k] == '\\' && k + 1 < i && text[k + 1] == '|' { continue }
+        origin.push(k)
+        cell.push_byte(text[k])
+    }
+    let scan = InlineScanner.new()
+    let spans: Vec<InlineSpan> = []
+    scan.scan_leaf(cell, mut spans)
+    let .Some(l) = link_over(scan, here) else { return .None }
+    let .Some(url) = resolve(doc, cell, l) else { return .None }
+    .Some(Link { from: start + origin[l.start.to_u64()], to: start + origin[l.end.to_u64() - 1] + 1, url })
+}
+
+/// La dirección de un enlace de `text`.
+priv fn resolve(doc: Document, text: [u8], l: InlineLink) -> Option<str> {
+    let value = text[l.from.to_u64()..l.to.to_u64()]
+    let url = std.bytes.Bytes.new()
+    match l.source {
+        .Destination => { return destination_url(value) }
+        .Label => { return reference_url(doc, value) }
+        .Www => { url.push_str("https://") }
+        // Un correo no lleva dos puntos: si los hay, son de su esquema.
+        .Angle | .Address => { if std.bytes.find_byte(value, 0, value.len(), ':') == value.len() { url.push_str("mailto:") } }
+        .Url => {}
+    }
+    url.push_bytes(value)
+    safe_url(url.to_str() ?? "")
+}
+
+/// La dirección de `[label]: url`. Si hay varias, vale la primera.
+priv fn reference_url(doc: Document, label: [u8]) -> Option<str> {
+    let name = label_name(label)
+    let start: u64 = 0
+    let text = std.bytes.Bytes.new()
+    for i in 0..doc.blocks.len() {
+        let b = doc.blocks.get(i)
+        if b.kind is .Reference {
+            text.clear()
+            doc.buffer.copy_into(start, start + b.body, mut text)
+            if definition_of(text, name) is .Some(d) { return destination_url(text.view_range(d.0, d.1)) }
+        }
+        start += b.len
+    }
+    .None
+}
+
+/// Dónde está el destino que `text`, un bloque de definiciones, da a la etiqueta `name`.
+priv fn definition_of(text: [u8], name: str) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let open = skip_blanks(text, start, end)
+        if open == end || text[open] != '[' { continue }
+        let close = label_end(text, open)
+        if close == NONE || close + 1 >= text.len() || text[close + 1] != ':' { continue }
+        let dest = skip_spaces(text, close + 2)
+        let stop = destination_end(text, dest)
+        if stop == NONE || stop == dest { continue }
+        if std.text.eq_fold(label_name(text[open + 1..close]), name) { return .Some((dest, stop)) }
+        // El título puede ocupar varias líneas, y ninguna empieza otra definición.
+        let title = skip_spaces(text, stop)
+        if title > stop && title < text.len() && title_end(text, title) != NONE { stop = title_end(text, title) }
+        at = std.num.max(at, std.num.min(std.bytes.find_byte(text, stop, text.len(), '\n') + 1, text.len()))
+    }
+    .None
+}
+
+/// Una etiqueta sin blancos en los extremos, y con uno solo entre palabras.
+priv fn label_name(label: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for c in label {
+        if is_space(c) {
+            gap = out.len() > 0
+            continue
+        }
+        if gap { out.push_byte(' ') }
+        gap = false
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
+
+/// El destino de un enlace, con sus escapes (`\(`) y entidades (`&amp;`) ya resueltos por `md`.
+priv fn destination_url(source: [u8]) -> Option<str> {
+    if has_control(source) { return .None }
+    let link = std.bytes.Bytes.new()
+    link.push_str("[a](")
+    link.push_bytes(source)
+    link.push_str(")")
+    let url = std.bytes.Bytes.new()
+    md.parse_events(link.to_str() ?? "", .Gfm) { batch, inlines =>
+        for i in 0..batch.events.len() {
+            if batch.events[i] is .Para { text, .. } {
+                inlines.parse(text.slice(batch.text)) { part => if part is .Link { dest, .. } { url.push_bytes(dest) } }
+            }
+        }
+    }
+    safe_url(url.to_str() ?? "")
+}
+
+/// Un byte de control de ASCII, o uno de U+0080 a U+009F.
+priv fn has_control(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        let c = text[i]
+        if c < ' ' || c == 127 || c == 0xc2 && i + 1 < text.len() && text[i + 1] < 0xa0 { return true }
+    }
+    false
+}
+
+/// La dirección tal como se le pasa al sistema. `.None` si no es `https://`, `http://` ni `mailto:`, si no
+/// dice a dónde va o si lleva caracteres de control.
+priv fn safe_url(url: str) -> Option<str> {
+    if has_control(url) { return .None }
+    let rest = url.len()
+    for scheme in ["https://", "http://", "mailto:"] {
+        if starts_at(std.text.ascii_lower_str(url), 0, scheme) { rest = scheme.len() }
+    }
+    if rest == url.len() || url.byte(rest) == '/' || url.byte(rest) == '?' || url.byte(rest) == '#' { return .None }
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(url) {
+        // Estos no pueden ir tal cual en una dirección, y un espacio la partiría en dos.
+        match c {
+            ' ' => { out.push_str("%20") }
+            '"' => { out.push_str("%22") }
+            '<' => { out.push_str("%3C") }
+            '>' => { out.push_str("%3E") }
+            '\\' => { out.push_str("%5C") }
+            '^' => { out.push_str("%5E") }
+            '`' => { out.push_str("%60") }
+            '{' => { out.push_str("%7B") }
+            '|' => { out.push_str("%7C") }
+            '}' => { out.push_str("%7D") }
+            _ => { out.push_byte(c) }
+        }
+    }
+    .Some(out.to_str() ?? "")
+}

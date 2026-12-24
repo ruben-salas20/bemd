@@ -33,13 +33,14 @@ const FILE_SHORTCUTS: [Shortcut; 6] = [
     Shortcut { keys: "Ctrl+Q", action: "Cerrar" }
 ]
 
-const VIEW_SHORTCUTS: [Shortcut; 7] = [
+const VIEW_SHORTCUTS: [Shortcut; 8] = [
     Shortcut { keys: "Ctrl+E", action: "Lectura" }
     Shortcut { keys: "Ctrl+Shift+E", action: "Doble" }
     Shortcut { keys: "F11", action: "Modo zen" }
     Shortcut { keys: "Ctrl+F", action: "Buscar" }
     Shortcut { keys: "Ctrl+O", action: "Ir a título" }
     Shortcut { keys: "Ctrl+Shift+O", action: "Índice / Archivos" }
+    Shortcut { keys: "Ctrl+clic", action: "Abrir enlace (clic en Lectura)" }
     Shortcut { keys: "F1 / Ctrl+/", action: "Esta ayuda" }
 ]
 

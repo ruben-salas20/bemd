@@ -80,6 +80,8 @@ pub extern service Platform {
     fn inject(kind: u32, key: u32, mods: u32, text: [u8]) = "bp_inject"
     fn clipboard_get(mut out: [u8]) -> u32 = "bp_clipboard_get"
     fn clipboard_set(text: [u8]) -> i32 = "bp_clipboard_set"
+    fn open_url(url: [u8]) -> i32 = "bp_open_url"
+    fn last_opened_url(mut out: [u8]) -> u32 = "bp_last_opened_url"
     fn dialog_open(default_dir: [u8]) = "bp_dialog_open"
     fn dialog_save(default_path: [u8]) = "bp_dialog_save"
     fn dialog_folder(default_dir: [u8]) = "bp_dialog_folder"
@@ -179,6 +181,10 @@ pub fn clipboard_text() -> Option<str> needs { Platform } {
 
 /// Falso si no se pudo copiar; `last_error` dice por qué.
 pub fn set_clipboard(text: [u8]) -> bool needs { Platform } { Platform.clipboard_set(text) == 0 }
+
+/// Pide al sistema que abra `url` en el navegador predeterminado. Falso si no pudo; `last_error` dice por qué.
+/// Con `OFFSCREEN` no abre nada.
+pub fn open_url(url: str) -> bool needs { Platform } { Platform.open_url(url) == 0 }
 
 /// Una imagen de la caché de la plataforma. `width` y `height` son sus píxeles.
 @derive(Copy, Eq, Show)
