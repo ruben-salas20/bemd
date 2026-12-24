@@ -53,6 +53,9 @@ priv fn Picture.find(p: Picture, color: u32) -> Box {
     if count == 0 { Box {} } else { Box { x: x0, y: y0, w: x1 - x0, h: y1 - y0, count } }
 }
 
+/// La página, sin la barra superior ni su filo de sangre, que lleva el mismo carmesí que otros adornos.
+priv fn Picture.page(p: Picture) -> Picture { p.below(62) }
+
 /// Lo que hay por debajo de la fila `y`.
 priv fn Picture.below(p: Picture, y: u64) -> Picture {
     Picture { width: p.width, height: p.height - y, rgb: p.rgb.slice(y * p.width * 3, p.rgb.len()) }
@@ -159,15 +162,15 @@ test "cada elemento se ve como dice la sección 2 del diseño" {
         let dir = std.r#test.TempDir.with_prefix("bemd-referencia")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
-        // H1: regla carmesí de 56×3 al ras de la columna.
+        // H1: regla carmesí de 56×3 al ras de la columna y, detrás, su gota.
         let h1 = picture_of("h1", "# El corte limpio", dir)?
-        let rule = h1.find(bemd_render.CARMESI)
-        assert rule.x == LEFT && rule.w == 70 && rule.h == 4 && rule.count == 280
+        let rule = h1.page().find(bemd_render.CARMESI)
+        assert rule.x == LEFT && rule.w > 80 && rule.w < 92 && rule.h == 14 && rule.count > 280 + 50
         assert h1.find(bemd_render.HUESO_VIVO).count > 0
 
         // H2 a H6: hueso, y ceniza el último. Sin adornos.
         let titles = picture_of("titulos", "## Nivel dos\n\n### Nivel tres\n\n#### Nivel cuatro\n\n##### Nivel cinco\n\n###### Nivel seis", dir)?
-        assert titles.find(bemd_render.CARMESI).count == 0
+        assert titles.page().find(bemd_render.CARMESI).count == 0
         assert titles.find(bemd_render.HUESO).count > 0 && titles.find(bemd_render.CENIZA).count > 0
 
         // Texto: código en línea sobre `superficie_alta` y enlaces con su color, sin marcadores.
@@ -189,20 +192,26 @@ test "cada elemento se ve como dice la sección 2 del diseño" {
 
         // Cita: barra carmesí de 2 px y texto con sangría de 26.
         let quote = picture_of("cita", "> La sangre no espera.\n> Y la mano tampoco.\n>\n> > Cita dentro de otra.", dir)?
-        let bar = quote.find(bemd_render.CARMESI)
+        let bar = quote.page().find(bemd_render.CARMESI)
         assert bar.x == LEFT && bar.w == 3 && bar.count == bar.w * bar.h && bar.h > 140
         assert quote.find(bemd_render.HUESO_MEDIO).x >= LEFT + 32
 
-        // Callouts: la barra y la etiqueta llevan el color de su tipo.
-        for (name, color) in [
-            ("NOTE", 0x7d98b8ffu32), ("TIP", 0x8fb573ff), ("IMPORTANT", 0xc46b88ff), ("WARNING", 0xd1bc8cff), ("CAUTION", 0xff4258ff),
+        // Callouts: la barra, el icono y el nombre llevan el color de su tipo, sobre una tarjeta.
+        for (name, color, background) in [
+            ("NOTE", 0x7d98b8ffu32, bemd_render.CALLOUT_BG_NOTE), ("TIP", 0x8fb573ff, bemd_render.CALLOUT_BG_TIP)
+            ("IMPORTANT", 0xc46b88ff, bemd_render.CALLOUT_BG_IMPORTANT), ("WARNING", 0xd1bc8cff, bemd_render.CALLOUT_BG_WARNING)
+            ("CAUTION", 0xff4258ff, bemd_render.CALLOUT_BG_CAUTION),
         ] {
             let callout = picture_of("callout-$name", "> [!$name]\n> Texto del aviso.", dir)?
             let mark = callout.find(color)
             assert mark.x == LEFT && mark.w > 90
-            // La barra sola: 3 px de ancho y las dos líneas menos 1 px lógico por lado.
-            assert mark.count > 3 * 73
-            assert callout.find(bemd_render.CARMESI).count == 0
+            // La barra sola: 4 px de ancho y las dos líneas con 14 px lógicos de aire por lado.
+            assert mark.count > 4 * 110
+            // El fondo llega 20 px lógicos más allá de la columna, como la caja del código.
+            let card = callout.find(background)
+            assert card.x == LEFT + 4 && card.x + card.w == LEFT + 925 && card.h == 111
+            assert callout.find(bemd_render.MARCADOR).count == 0
+            assert callout.page().find(bemd_render.CARMESI).count == 0
         }
 
         // Código y frontmatter: caja con relleno 16/20 y borde izquierdo `coagulo` de 2 px.
@@ -223,11 +232,11 @@ test "cada elemento se ve como dice la sección 2 del diseño" {
 
         // Viñeta: un cuadrado carmesí de 5 px, a la izquierda de una sangría de 32.
         let bullet = picture_of("vineta", "- uno", dir)?
-        let square = bullet.find(bemd_render.CARMESI)
+        let square = bullet.page().find(bemd_render.CARMESI)
         assert square.w == 6 && square.h == 6 && square.count == 36
         assert square.x > LEFT && square.x + square.w < LEFT + 40
         let list = picture_of("listas", "- uno\n- dos que sigue\n  en otra línea\n  - anidado\n    1. primero\n    2. segundo\n- [ ] pendiente\n- [x] hecha\n\n9) nueve\n10) diez", dir)?
-        assert list.find(bemd_render.CARMESI).count > 5 * 36
+        assert list.page().find(bemd_render.CARMESI).count > 5 * 36
 
         // Regla: 120×1 px centrada.
         let line = picture_of("regla", "Antes.\n\n---", dir)?.find(bemd_render.COAGULO)
@@ -278,11 +287,11 @@ test "código, tablas, notas, casillas e imágenes se ven como dice la sección 
 
         // Una imagen sola ocupa el sitio del párrafo; con texto, va debajo. Nunca pasa de la columna.
         let image = picture_of("imagen", "Antes.\n\n![captura]($H1_PNG)\n\nDespués.", dir)?
-        let title = image.find(bemd_render.CARMESI)
+        let title = image.page().find(bemd_render.CARMESI)
         assert title.count > 100 && title.x >= LEFT && title.x + title.w <= LEFT + 900
         // Con el cursor en el párrafo se ve el Markdown y no la imagen.
         let markdown = picture_with("imagen-activa", "Antes.\n\n![captura]($H1_PNG)\n\nDespués.", .Some(bemd_core.Selection.at(12)), dir)?
-        assert markdown.find(bemd_render.CARMESI).count == 0
+        assert markdown.page().find(bemd_render.CARMESI).count == 0
 
         Platform.close()
     }

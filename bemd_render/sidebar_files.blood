@@ -137,11 +137,12 @@ pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, it
     s.area = l.side
     s.body = Rect {}
     s.button = Rect {}
-    s.find_rows(items)
     if s.area.w <= 0.0 || s.area.h <= 0.0 {
         s.followed = .None
         return
     }
+    // Con carpetas plegadas pide memoria: solo si el panel se ve.
+    s.find_rows(items)
     let k = l.scale
     let a = s.area
     let b = hairline(k)

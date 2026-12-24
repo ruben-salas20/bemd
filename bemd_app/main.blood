@@ -13,7 +13,7 @@ const MISSING_NOTICE: str = "El archivo ya no está en el disco. Ctrl+S lo vuelv
 const HELP: str = """
     bemd: editor de Markdown
 
-    bemd [archivo.md]                      abre un archivo, o un documento de muestra
+    bemd [archivo.md]                      abre un archivo; sin él, el último que abriste o una muestra
     bemd --bench [archivo.md]              mide la latencia por tecla; falla si no cumple los límites
     bemd --render-smoke img.png [arch.md]  guarda un fotograma en PNG, sin abrir ventana
     bemd --version
@@ -85,19 +85,59 @@ pub struct Session {
     priv home: Option<str>
     /// La carpeta de la pestaña «Archivos».
     priv tree: Option<FolderTree>
+    /// Lo que retomará la próxima sesión. Aquí solo se apunta: al disco lo lleva `save_state`.
+    priv state: AppState
+    priv state_changed: bool
 }
 
 /// Necesita la ventana abierta. Empieza a vigilar `path`.
 pub fn Session.new(bytes: [u8], move path: Option<str>, move home: Option<str>) -> Session needs { Platform, std.sys.Fs } {
-    Session.start(bytes, move path, move home, .None)
+    Session.start(bytes, move path, move home, .None, AppState.new())
 }
 
-priv fn Session.start(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>) -> Session needs { Platform, std.sys.Fs } {
-    let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
-    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree }
-    if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
+/// Retoma la sesión anterior: su archivo, o la muestra si ya no se puede abrir, y su carpeta si sigue ahí.
+pub fn Session.resume(move state: AppState, move home: Option<str>) -> Session needs { Platform, std.sys.Fs } {
+    let last: Option<Vec<u8>> = if state.last_file is .Some(p) { reopen(p) } else { .None }
+    let path: Option<str> = if last.is_some() { state.last_file.clone() } else { .None }
+    let bytes = move last ?? std.bytes.of_str(SAMPLE)
+    let tree: Option<FolderTree> = if state.last_folder is .Some(dir) && kind_of(dir) == .Some(.Dir) { .Some(FolderTree.scan(dir)) } else { .None }
+    // La carpeta retomada manda aunque el archivo sea de otra.
+    if tree is .None { return Session.start(bytes, move path, move home, .None, move state) }
+    let s = Session.bare(bytes, move path, move home, move tree, move state)
+    s.follow_file()
+    s.list_files()
+    s.editor.view.fold_files()
+    s
+}
+
+/// El texto de `path`, o `.None` si ya no está o no se puede abrir.
+priv fn reopen(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if kind_of(path) != .Some(.File) { return .None }
+    try { .Some(read_document(path)?) } catch { OpenError.NotText { .. } | OpenError.Io { .. } => .None }
+}
+
+/// Sin enlaces, ni `.` ni `..`: vale empiece donde empiece la próxima sesión.
+priv fn absolute(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.path.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Qué hay en `path`, siguiendo los enlaces. `.None` si nada.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn Session.start(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>, move state: AppState) -> Session needs { Platform, std.sys.Fs } {
+    let s = Session.bare(bytes, move path, move home, move tree, move state)
     s.follow_file()
     s.follow_folder()
+    s
+}
+
+/// Sin vigilar el archivo ni mirar su carpeta.
+priv fn Session.bare(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>, move state: AppState) -> Session needs { Platform } {
+    let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
+    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, state, state_changed: false }
+    if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
     s
 }
 
@@ -108,6 +148,7 @@ pub fn Session.configure(mut s: Session, c: Config) needs { Platform } {
     s.editor.view.set_zoom(c.zoom)
     s.editor.view.set_index(c.sidebar)
     s.editor.view.set_zen(c.zen)
+    s.editor.view.blood_fx = c.blood_fx
     let mode: bemd_render.ViewMode = match c.mode {
         "read" => .Read
         "split" => .Split
@@ -130,6 +171,10 @@ priv fn Session.follow_file(mut s: Session) needs { Platform, std.sys.Fs } {
         Platform.set_title("bemd")
         Platform.unwatch_file()
         return
+    }
+    if absolute(path) is .Some(full) && !(s.state.last_file is .Some(old) && old == full) {
+        s.state.last_file = .Some(full)
+        s.state_changed = true
     }
     Platform.set_title("${display_path(path, s.home)} · bemd")
     // Los cambios ocurren en la carpeta del destino, no en la del enlace.
@@ -253,16 +298,22 @@ priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bem
     }
 }
 
-/// Lee `root` para el panel lateral. Lo plegado era de la carpeta de antes.
+/// Lee `root` y pasa sus archivos al panel lateral. Una carpeta nueva empieza plegada; la misma sigue
+/// como estaba.
 priv fn Session.read_tree(mut s: Session, root: str) needs { std.sys.Fs } {
-    if !(s.tree is .Some(t) && t.root == root) { s.editor.view.unfold_all() }
+    let same = s.tree is .Some(t) && t.root == root
     s.tree = .Some(FolderTree.scan(root))
+    s.list_files()
+    if !same { s.editor.view.fold_files() }
+    if absolute(root) is .Some(full) && !(s.state.last_folder is .Some(old) && old == full) {
+        s.state.last_folder = .Some(full)
+        s.state_changed = true
+    }
 }
 
 /// Lee `path` y la enseña en el panel lateral.
 priv fn Session.open_folder(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
     s.read_tree(path)
-    s.list_files()
     s.editor.view.set_side_tab(.Files)
     s.editor.view.set_index(true)
     if s.tree is .Some(t) && t.entries.len() == 0 {
@@ -284,7 +335,6 @@ priv fn Session.follow_folder(mut s: Session) needs { std.sys.Fs } {
 priv fn Session.read_own_folder(mut s: Session) needs { std.sys.Fs } {
     if s.editor.path.is_none() { return }
     if parent_dir(s.own_path().real) is .Some(dir) { s.read_tree(dir) }
-    s.list_files()
 }
 
 /// La ruta del archivo abierto, tal como se pidió y sin enlaces. Vacías si no hay archivo.
@@ -420,6 +470,7 @@ priv fn Session.write(mut s: Session, path: str) -> bool needs { Platform, bemd_
     s.refresh_bar()
     s.tracker.saved(s.editor.doc.buffer)
     s.show_state()
+    if s.editor.view.blood_fx { s.editor.view.fx.on_save(std.perf.now_ns()) }
     true
 }
 
@@ -449,10 +500,11 @@ priv fn Session.go(mut s: Session, next: Next) needs { Platform, std.sys.Fs } {
 /// Pone otro documento en la ventana.
 priv fn Session.replace_with(mut s: Session, bytes: [u8], move path: Option<str>) needs { Platform, std.sys.Fs } {
     let root = if s.tree is .Some(t) { t.root.clone() } else { "" }
-    let next = Session.start(bytes, move path, s.home.clone(), std.mem.take(mut s.tree))
+    let next = Session.start(bytes, move path, s.home.clone(), std.mem.take(mut s.tree), std.mem.replace(mut s.state, AppState.new()))
+    if s.state_changed { next.state_changed = true }
     next.tracker.copy_autosave(s.tracker)
     next.editor.preserve_view_prefs(s.editor)
-    if !(next.tree is .Some(t) && t.root == root) { next.editor.view.unfold_all() }
+    if !(next.tree is .Some(t) && t.root == root) { next.editor.view.fold_files() }
     s = next
 }
 
@@ -477,30 +529,47 @@ priv fn Session.open(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
     if problem.len() > 0 { s.tell(problem) }
 }
 
-/// Cuánto puede dormir el bucle: hasta el próximo autoguardado, hasta quitar la barra de scroll, o
-/// sin límite (-1).
+/// Lleva al disco lo que retomará la próxima sesión, si cambió.
+priv fn Session.save_state(mut s: Session) needs { std.sys.Env, std.sys.Fs } {
+    if !s.state_changed { return }
+    s.state_changed = false
+    let _ = AppState.save(s.state)
+}
+
+/// Lo que dura cada fotograma de los efectos.
+const FX_FRAME_MS: i32 = 16
+
+/// Cuánto puede dormir el bucle: hasta el próximo autoguardado, hasta quitar la barra de scroll, hasta el
+/// siguiente fotograma de un efecto, o sin límite (-1).
 pub fn Session.timeout_ms(s: Session, now_ns: u64) -> i32 {
     // Sin archivo no hay dónde autoguardar: contar ese plazo dejaría el bucle girando sin parar.
     let autosave: Option<u64> = if s.editor.path.is_some() { s.tracker.autosave_wait(now_ns) } else { .None }
     let ns = std.num.min(autosave ?? std.u64.MAX, s.editor.scrollbar_wait(now_ns) ?? std.u64.MAX)
-    if ns == std.u64.MAX { return -1 }
-    ((ns + 999_999) / 1_000_000).to_i32()
+    let moving = s.editor.view.blood_fx && s.editor.view.fx.is_active()
+    if ns == std.u64.MAX { return if moving { FX_FRAME_MS } else { -1 } }
+    let ms = ((ns + 999_999) / 1_000_000).to_i32()
+    if moving { std.num.min(ms, FX_FRAME_MS) } else { ms }
 }
 
-/// Autoguarda y quita la barra de scroll, si toca.
+/// Avanza los efectos, autoguarda y quita la barra de scroll, si toca. Va antes de cada fotograma: el que
+/// sigue al final de un efecto ya sale limpio.
 pub fn Session.tick(mut s: Session, now_ns: u64) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     s.editor.tick(now_ns)
+    let _ = s.editor.view.step_fx(now_ns)
     if s.editor.path.is_some() && s.tracker.autosave_wait(now_ns) is .Some(ns) && ns == 0 { s.save() }
 }
 
 priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
     let .Some(bytes) = load(path) else { return 1 }
     if !open_window("bemd", 0.0, 0) { return 1 }
-    let s = Session.new(bytes, path.clone(), std.sys.Env.var("HOME"))
+    let home = std.sys.Env.var("HOME")
+    let state = AppState.load()
+    let s = if path is .None { Session.resume(move state, move home) } else { Session.start(bytes, path.clone(), move home, .None, move state) }
     s.configure(Config.load())
     let ev = Event {}
     s.editor.render()
     Platform.present()
+    s.save_state()
     while !s.editor.quit {
         // En los ratos libres prepara lo cercano, de hoja en hoja para no hacer esperar a una tecla.
         let more = Platform.next_event(mut ev, 0)
@@ -516,6 +585,7 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
         let r = s.editor.view.caret_rect()
         Platform.text_area(r.x, r.y, r.h)
         Platform.present()
+        s.save_state()
     }
     Platform.close()
     0
@@ -527,6 +597,8 @@ priv fn smoke(image: str, path: Option<str>) -> u8 needs { Platform, bemd_render
     let .Some(bytes) = load(path) else { return 1 }
     if !open_window("bemd", TEST_SCALE, HIDDEN) { return 1 }
     let e = Editor.new(bytes, path.clone(), window_size())
+    // Las gotas dependen del reloj, y dos capturas iguales tienen que salir idénticas.
+    e.view.blood_fx = false
     let ev = Event {}
     if path is .None {
         let mark = "*pingüino*."

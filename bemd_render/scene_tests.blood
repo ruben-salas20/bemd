@@ -123,6 +123,13 @@ priv fn boxes(v: View, color: u32) -> Vec<Draw> {
     out
 }
 
+/// Como `boxes`, sin el filo de sangre de la barra superior, que lleva el mismo carmesí.
+priv fn page_boxes(v: View, color: u32) -> Vec<Draw> {
+    let out: Vec<Draw> = []
+    for x in boxes(v, color) { if x.y >= 50.0 { out.push(x) } }
+    out
+}
+
 /// Pinta `text` a escala 1 con el cursor al final. La columna empieza en 100.
 priv fn shown(text: str) -> View needs { Shaper, Painter } {
     let d = bemd_core.Document.from_bytes(text)
@@ -302,13 +309,16 @@ test "un clic en una hoja del medio lleva a su byte, y las flechas cruzan de hoj
 test "los adornos miden lo que dice la sección 2" {
     provide { GridShaper, NoPainter } {
         let h1 = shown("# T\n\nFin.")
-        let rule = boxes(h1, CARMESI)
-        assert rule.len() == 1 && rule[0].x == 100.0 && rule[0].w == 56.0 && rule[0].h == 3.0
+        let rule = page_boxes(h1, CARMESI)
+        assert rule[0].x == 100.0 && rule[0].w == 56.0 && rule[0].h == 3.0
         assert rule[0].y == leaf_y(h1, 0, 0) + 54.0 + 10.0
+        // Lo demás es la gota, que va detrás de la regla y centrada en ella.
+        assert rule.len() > 1
+        for x in rule.view_of()[1..rule.len()] { assert x.x > 156.0 && x.x + x.w < 170.0 && x.y >= rule[0].y - 4.0 && x.y + x.h <= rule[0].y + 7.0 }
 
         // Una sola barra aunque la cita ocupe varias hojas.
         let quote = shown("${repeated("> x\n", 70)}\nFin.")
-        let bar = boxes(quote, CARMESI)
+        let bar = page_boxes(quote, CARMESI)
         assert bar.len() == 1 && bar[0].x == 100.0 && bar[0].w == 2.0 && bar[0].h == 70.0 * 30.0 - 2.0
         // El texto, a 26 px de la barra; la franja lleva 6 de margen.
         for x in quote.draws { if x.page == 0 && x.y == bar[0].y - 1.0 { assert x.x == 100.0 + 26.0 - 6.0 } }
@@ -316,7 +326,13 @@ test "los adornos miden lo que dice la sección 2" {
         for (name, color) in [("NOTE", NOTA), ("TIP", CONSEJO), ("IMPORTANT", IMPORTANTE), ("WARNING", ADVERTENCIA), ("CAUTION", PRECAUCION)] {
             let callout = shown("> [!$name]\n> x\n\nFin.")
             let mark = boxes(callout, color)
-            assert mark.len() > 0 && mark[0].x == 100.0 && mark[0].w == 2.0 && mark[0].h == 58.0
+            // La barra: dos líneas de 30 y 14 de aire por cada lado. Después, el icono.
+            assert mark.len() > 1 && mark[0].x == 100.0 && mark[0].w == 3.0 && mark[0].h == 88.0
+            for x in mark.view_of()[1..mark.len()] {
+                // El rojo de `CAUTION` es también el del cursor, que está más abajo.
+                if x.y >= mark[0].y + 88.0 { continue }
+                assert x.x > 103.0 && x.x + x.w <= 142.0 && x.y >= mark[0].y + 14.0 && x.y + x.h <= mark[0].y + 44.0
+            }
         }
 
         for text in ["```\nx\n```\n\nFin.", "---\na: 1\n---\n\nFin."] {
@@ -329,7 +345,7 @@ test "los adornos miden lo que dice la sección 2" {
         }
 
         let list = shown("- a\n  - b\n\nFin.")
-        let dots = boxes(list, CARMESI)
+        let dots = page_boxes(list, CARMESI)
         assert dots.len() == 2 && dots[0].w == 5.0 && dots[0].h == 5.0 && dots[1].x - dots[0].x == 32.0
         assert dots[0].x > 100.0 && dots[0].x + 5.0 < 132.0
         assert leaf_y(list, 0, 1) - leaf_y(list, 0, 0) == 34.0
@@ -516,9 +532,27 @@ test "en la hoja del cursor solo se ven los marcadores del fragmento que toca" {
     assert seen("**a *b* c**", .Some(3)) == "**a b c**"
     assert seen("**a *b* c**", .Some(6)) == "**a *b* c**"
     assert seen("**a **b** c** d", .Some(15)) == "a b c d"
-    // Las dos vallas aparecen al entrar en el bloque, y se van en la línea vacía de detrás.
+    // Las dos vallas aparecen al entrar en el bloque. La línea vacía de detrás ya no es suya.
     assert seen("```c\nx\n```\n\n", .Some(6)) == "```c\nx\n```"
-    assert seen("```c\nx\n```\n\n", .Some(12)) == "\nx\n\n\n"
+    assert seen("```c\nx\n```\n\n", .Some(12)) == "\n"
+}
+
+test "la etiqueta de un aviso solo se ve con el cursor en su línea" {
+    let text = "> [!NOTE]\n> x\n\nFin."
+    for i in 2..10u64 { assert seen(text, .Some(i)) == "[!NOTE]\nx" }
+    for i in 12..14u64 { assert seen(text, .Some(i)) == "\nx" }
+    assert seen(text, .None) == "\nx"
+}
+
+test "el filo de sangre va bajo la barra superior, y en zen no hay" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("Fin.")
+        let v = view_of(d, 4, 800.0)
+        assert boxes(v, SANGRE_FRESCA).len() > 0 && page_boxes(v, SANGRE_FRESCA).len() == 0
+        v.set_zen(true)
+        v.render(d, 4, "")
+        assert boxes(v, SANGRE_FRESCA).len() == 0
+    }
 }
 
 /// Documentos que mezclan todo lo que oculta bytes.

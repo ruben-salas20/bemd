@@ -241,6 +241,6 @@ test "el relleno de la tarjeta cabe en los márgenes del callout" {
     for tone in FX_TONES {
         let style = block_style(.Callout(tone))
         assert style.before > CALLOUT_PAD && style.after > CALLOUT_PAD
-        assert style.indent == CALLOUT_INDENT && style.decor == .Bar(callout_color(tone))
+        assert style.indent == CALLOUT_INDENT && style.decor == .Card(tone)
     }
 }

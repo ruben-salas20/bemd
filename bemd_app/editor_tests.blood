@@ -748,8 +748,8 @@ test "Lectura y Doble, píxel a píxel: sin cursor ni marcadores donde no tocan,
             let split = decode_png(snapshot(shot)?)?
             assert pixels_of(split, bemd_render.ARTERIAL, 0, half) > 20 && pixels_of(split, bemd_render.ARTERIAL, half, w) == 0
             assert pixels_of(split, bemd_render.MARCADOR, 0, half) > 20 && pixels_of(split, bemd_render.MARCADOR, half, w) == 0
-            // La divisoria va de barra a barra y nada la pisa.
-            assert pixels_of(split, bemd_render.COAGULO, half, half + 1) == split.height - 45 - 35
+            // La divisoria va de barra a barra y solo la pisan los 4 px del filo de sangre.
+            assert pixels_of(split, bemd_render.COAGULO, half, half + 1) == split.height - 45 - 35 - 4
             assert pixels_of(split, bemd_render.COAGULO, half - 10, half) == 0 && pixels_of(split, bemd_render.COAGULO, half + 1, half + 10) == 0
         }
 
@@ -1363,24 +1363,33 @@ test "Ctrl+Shift+P abre una carpeta en el panel lateral, y pulsar un archivo lo 
         push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
         assert s.editor.view.has_side() && s.editor.view.side_tab() == .Files
 
-        // Una carpeta se pliega y se despliega; un archivo se abre, y el panel se queda como estaba.
+        // Una carpeta empieza plegada, y pulsarla la despliega y la vuelve a plegar.
+        s.editor.render()
+        assert s.editor.view.files.is_collapsed("ref") && label_center(s.editor.view.files.paint, "guia.md").0 < 0.0
         click_side(mut s, "ref")
-        assert content(s) == "# Skill\n\ntexto" && s.editor.view.files.is_collapsed("ref")
-        assert label_center(s.editor.view.files.paint, "guia.md").0 < 0.0
-        // Sigue plegada al abrir otro archivo de la misma carpeta, y no al cambiar de carpeta.
+        assert content(s) == "# Skill\n\ntexto" && !s.editor.view.files.is_collapsed("ref")
+        assert label_center(s.editor.view.files.paint, "guia.md").0 > 0.0
+        click_side(mut s, "ref")
+        assert s.editor.view.files.is_collapsed("ref") && label_center(s.editor.view.files.paint, "guia.md").0 < 0.0
+        // Sigue como estaba al abrir otro archivo de la misma carpeta, y empieza de nuevo al cambiar de carpeta.
         push(mut s, EV_DROP_FILE, 0, 0, dir.join("skill/ref/guia.md")?)
         assert content(s) == "guía" && s.editor.view.files.is_collapsed("ref")
         push(mut s, EV_DROP_FILE, 0, 0, dir.join("otra/suelto.md")?)
-        assert s.editor.view.files_folder == "otra" && !s.editor.view.files.is_collapsed("ref")
+        assert s.editor.view.files_folder == "otra"
         push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
         click_side(mut s, "ref")
+        assert !s.editor.view.files.is_collapsed("ref")
         push(mut s, EV_DIALOG_FOLDER, 0, 0, dir.join("otra")?)
         push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
+        assert s.editor.view.files.is_collapsed("ref")
         click_side(mut s, "SKILL.md")
-        assert content(s) == "# Skill\n\ntexto" && !s.editor.view.files.is_collapsed("ref")
-        click_side(mut s, "ref")
+        assert content(s) == "# Skill\n\ntexto" && s.editor.view.files.is_collapsed("ref")
         click_side(mut s, "ref")
         click_side(mut s, "guia.md")
+        // Al volver a la carpeta, se ve el camino hasta el archivo abierto.
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, dir.join("otra")?)
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
+        assert !s.editor.view.files.is_collapsed("ref")
         assert content(s) == "guía" && s.editor.view.has_side() && s.editor.view.side_tab() == .Files
         assert s.editor.view.files_folder == "skill" && s.editor.view.file_items[1].active
 
@@ -1411,6 +1420,113 @@ test "Ctrl+Shift+P abre una carpeta en el panel lateral, y pulsar un archivo lo 
         s.handle(Event { kind: EV_WHEEL, y: 0.0 - 2.0 })
         s.editor.render()
         assert label_center(s.editor.view.files.paint, "f0.md").0 < 0.0 && !s.editor.view.scrolling
+        Platform.close()
+    }
+}
+
+// ---- Sesión anterior ----
+
+test "sin argumento se retoman el último archivo y la última carpeta, si siguen ahí" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("retomar", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for sub in ["notas/hondo", "notas/otra", "aparte"] { std.sys.Fs.make_dir_all(dir.join(sub)?)? }
+        let notes = dir.join("notas")?
+        let deep = dir.join("notas/hondo/a.md")?
+        let loose = dir.join("aparte/b.md")?
+        put(deep, "hondo")?
+        put(dir.join("notas/otra/c.md")?, "c")?
+        put(loose, "suelto")?
+        let binary = dir.join("aparte/no.md")?
+        std.sys.Fs.write(binary, [0xffu8, 0xfe])?
+
+        // El archivo y su carpeta: solo se despliega el camino hasta él.
+        let s = Session.resume(AppState { last_file: .Some(deep.clone()), last_folder: .Some(notes.clone()) }, .None)
+        assert content(s) == "hondo" && s.editor.view.files_folder == "notas" && !s.state_changed
+        assert !s.editor.view.files.is_collapsed("hondo") && s.editor.view.files.is_collapsed("otra")
+
+        // La carpeta retomada manda aunque el archivo sea de otra.
+        let far = Session.resume(AppState { last_file: .Some(loose.clone()), last_folder: .Some(notes.clone()) }, .None)
+        assert content(far) == "suelto" && far.editor.view.files_folder == "notas" && far.editor.view.files.is_collapsed("hondo")
+
+        // Lo que ya no está, o no es texto, deja la muestra; la carpeta se carga igual.
+        for gone in [dir.join("borrado.md")?, binary, notes.clone()] {
+            let m = Session.resume(AppState { last_file: .Some(gone.clone()), last_folder: .Some(notes.clone()) }, .None)
+            assert content(m) == SAMPLE && m.editor.path.is_none() && m.editor.view.files_folder == "notas"
+        }
+        let bare = Session.resume(AppState { last_file: .Some(loose.clone()), last_folder: .Some(dir.join("borrada")?) }, .None)
+        assert content(bare) == "suelto" && bare.editor.view.files_folder == "aparte"
+        let first = Session.resume(AppState.new(), .None)
+        assert content(first) == SAMPLE && first.editor.view.file_items.len() == 0 && !first.state_changed
+
+        // Abrir apunta la ruta completa, venga de donde venga; un documento nuevo no la olvida.
+        push(mut first, EV_DROP_FILE, 0, 0, "${dir.join("aparte")?}/../notas/hondo/a.md")
+        assert first.state_changed && first.state.last_file == .Some(deep.clone()) && first.state.last_folder == .Some(dir.join("notas/hondo")?)
+        push(mut first, EV_DIALOG_FOLDER, 0, 0, notes)
+        assert first.state.last_folder == .Some(notes.clone()) && first.state.last_file == .Some(deep.clone())
+        push(mut first, EV_KEY, 'n', MOD_CTRL, "")
+        assert content(first) == "" && first.state.last_file == .Some(deep.clone()) && first.state.last_folder == .Some(notes.clone())
+        push(mut first, EV_DIALOG_OPEN, 0, 0, loose)
+        assert content(first) == "suelto" && first.state.last_file == .Some(loose.clone())
+        Platform.close()
+    }
+}
+
+// ---- Efectos de sangre ----
+
+/// Deja pasar el tiempo de sobra para que acabe cualquier efecto.
+priv fn settle(mut s: Session, mut now: u64) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    now += 5_000_000_000
+    s.tick(now)
+}
+
+test "los efectos despiertan el bucle al teclear y al guardar, y después vuelve a dormir" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("efectos", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        for on in [true, false] {
+            put(file, "uno dos")?
+            let s = Session.new(read_document(file)?, .Some(file.clone()), .None)
+            s.editor.view.blood_fx = on
+            s.editor.render()
+            let now = std.perf.now_ns()
+            assert !s.editor.view.fx.is_active() && s.timeout_ms(now) == -1
+
+            // Teclear, saltar de línea, borrar una selección y guardar.
+            for (kind, key, mods, text, moves) in [
+                (EV_TEXT, 0u32, 0u32, "x", true), (EV_KEY, KEY_RIGHT, 0, "", false), (EV_KEY, KEY_ENTER, 0, "", true),
+                (EV_KEY, KEY_BACKSPACE, 0, "", false), (EV_KEY, 'a', MOD_CTRL, "", false), (EV_KEY, KEY_DELETE, 0, "", true),
+                (EV_KEY, KEY_DELETE, 0, "", false), (EV_KEY, 's', MOD_CTRL, "", true),
+            ] {
+                push(mut s, kind, key, mods, text)
+                s.editor.render()
+                assert s.editor.view.fx.is_active() == (on && moves)
+                assert s.timeout_ms(now) == if on && moves { 16 } else { -1 }
+                settle(mut s, mut now)
+                assert !s.editor.view.fx.is_active() && s.timeout_ms(now) == -1
+            }
+            assert holds(file, "")?
+        }
+        Platform.close()
+    }
+}
+
+test "Backspace al principio de una tarea quita su marca entera, y se deshace de una vez" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("tareas", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        for (marked, want) in [
+            ("- [x] |dos", "|dos"), ("a\n\n- [ ] |dos\n- tres", "a\n\n|dos\n- tres"), ("- a\n  - [ ] |b", "- a\n  |b"),
+            ("- [ ] d|os", "- [ ] |os"), ("- [ ] ^do|s", "- [ ] |s"),
+        ] { assert after_key(marked, KEY_BACKSPACE, 0) == want }
+        // En Doble la marca se ve, y se borra letra a letra.
+        let e = load_marked("- [x] |dos")
+        e.set_mode(.Split)
+        e.render()
+        tap(mut e, KEY_BACKSPACE, 0)
+        assert show_marked(e) == "- [x]|dos"
         Platform.close()
     }
 }
@@ -1622,6 +1738,8 @@ test "teclas al azar en una tabla: conserva sus columnas y deja los píxeles de 
         let rng = seed * 7919 + 17
         for table in ["| a | b\\|c | |\n|:-:|--:|---|\n| **d** | `e\\|f` | g |\n| h |\n", "a | b | c\n---|---|---\nd | e | f\n"] {
             let e = Editor.new("$table\nFin", .None, window_size())
+            // Las gotas de lo tecleado no están en la ventana recién abierta.
+            e.view.blood_fx = false
             e.selection = bemd_core.Selection.at(3)
             e.render()
             for step in 0..60u64 {

@@ -32,7 +32,7 @@ No es un gestor de notas: no hay bóvedas ni enlaces entre notas.
 ### 1.2 Principios
 
 1. **Solo se trabaja sobre lo que cambió.** Una tecla recompone un bloque, nunca el documento.
-2. **En reposo, consumo cero.** No hay animaciones ni temporizadores. El cursor no parpadea.
+2. **En reposo, consumo cero.** El cursor no parpadea. Los efectos de sangre duran menos de un segundo; al acabar, el bucle vuelve a dormir sin plazo.
 3. **El rojo significa algo:** foco, acción o estructura. Nunca es relleno.
 4. **La página no salta.** Los marcadores de bloque cuelgan en el margen.
 5. **El archivo es sagrado.** `bemd` no cambia un byte que no hayas editado.
@@ -69,7 +69,7 @@ Los colores viven en `bemd_render/theme.blood` y en ningún otro sitio.
 | `hueso_medio` | `#c9c5be` | Citas, valores del frontmatter | 11.5 |
 | `ceniza` | `#9a958d` | Interfaz, H6, tareas hechas | 6.7 |
 | `ceniza_baja` | `#787570` | Solo adornos | 4.3 |
-| `carmesi` | `#dc1f3a` | Regla del H1, viñetas, casillas, citas, borde de la coincidencia activa | 4.1 |
+| `carmesi` | `#dc1f3a` | Regla del H1 y su gota, filo de la barra superior, viñetas, casillas, citas, borde de la coincidencia activa | 4.1 |
 | `arterial` | `#ff4258` | Cursor, foco, gota de «sin guardar» | 5.8 |
 | `enlace` | `#ff5a6c` | Enlaces, palabras clave | 6.5 |
 | `marcador` | `#cf6377` | `#`, `**`, `` ` ``, `[ ]( )` | 5.4 |
@@ -80,7 +80,7 @@ Los colores viven en `bemd_render/theme.blood` y en ningún otro sitio.
 **Estados:** correcto `#8fb573`, aviso `#d1bc8c`, error `arterial`.
 El error lleva siempre texto, para no confundirlo con el acento.
 
-**Callouts de GitHub** (barra y etiqueta)
+**Callouts de GitHub** (barra, icono y etiqueta; el fondo es el mismo tono, muy oscuro)
 
 | Callout | Color |
 |---|---|
@@ -110,7 +110,7 @@ La columna mide 720 px.
 
 | Elemento | Fuente | Tamaño / línea | Antes / después | Detalle |
 |---|---|---|---|---|
-| H1 | Noto Serif Display Bold | 46 / 54 | 0 / 30 | Regla carmesí de 56×3 |
+| H1 | Noto Serif Display Bold | 46 / 54 | 0 / 30 | Regla carmesí de 56×3, con una gota al final |
 | H2 | Noto Serif Display Bold | 30 / 40 | 34 / 12 | |
 | H3 | Noto Serif Display Bold | 24 / 34 | 28 / 10 | |
 | H4 | Noto Serif Bold | 20 / 30 | 24 / 8 | |
@@ -118,7 +118,7 @@ La columna mide 720 px.
 | H6 | Adwaita Sans Bold | 13 / 20 | 20 / 6 | `ceniza`, espaciado 0.9 px |
 | Cuerpo | Noto Serif | 18 / 30 | 0 / 18 | |
 | Cita | Noto Serif Italic | 18 / 30 | 4 / 22 | Línea carmesí de 2 px, sangría de 26 |
-| Callout | Noto Serif | 18 / 30 | 4 / 22 | Como la cita, con el color de su tipo |
+| Callout | Noto Serif | 18 / 30 | 4 / 22 | Tarjeta con fondo, barra de 3 px y 14 px de aire arriba y abajo. Icono y etiqueta en Adwaita Sans Bold |
 | Código en línea | JetBrainsMono | 15.3 | – | `#f0b8b0` sobre `superficie_alta` |
 | Bloque de código | JetBrainsMono | 14.5 / 22 | 18 / 26 | Relleno 16/20, borde izquierdo `coagulo` |
 | Frontmatter | JetBrainsMono | 14.5 / 22 | 0 / 36 | Como el código, con las claves en `#d1bc8c` |
@@ -142,9 +142,10 @@ La columna mide 720 px.
 | Barra superior | 36 px | Botones `☰`, `Abrir`, `Carpeta` y `Guardar` (con gota si hay cambios sin guardar), ruta, y botones del modo, `Buscar` y `?` |
 | Lienzo | 720 px, centrado | Margen de 64 px a la izquierda para marcadores |
 | Barra inferior | 28 px | Línea y columna, palabras, minutos de lectura y la pista `F1 atajos`, que se puede pulsar |
-| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos» y «Archivos», y botón «Abrir carpeta…». Un clic en una carpeta la pliega |
+| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos» y «Archivos», y fila con el nombre de la carpeta y «Cambiar». Las subcarpetas empiezan plegadas; un clic las despliega |
 | Botones de tabla | 22 px, 4 px por encima de la tabla | `+ Fila`, `− Fila`, `+ Col`, `− Col`. Solo en la tabla del cursor, en la vista viva |
 | Ayuda (`F1`) | 720 px, centrada | Todos los atajos, sobre un velo que oscurece la ventana |
+| Filo de sangre | 1 px, 3 de resplandor e hilos cortos en los extremos | Fijo, bajo la barra superior. En zen no se ve |
 | Barra de scroll | 3 px | Visible solo al desplazarse |
 | Cursor | 2 px, `arterial` | Fijo, sin parpadeo |
 
@@ -153,6 +154,18 @@ La columna mide 720 px.
   - `☰` avisa si el panel no cabe.
   - Si falta sitio para la ruta, los botones se esconden en este orden: `Carpeta`, `Buscar`, `?`, `Abrir`, `☰`, modo y `Guardar`.
 - **Botones de tabla:** el que no cambiaría nada va en `ceniza`. El margen de 20 px sobre la tabla, sumado al del bloque anterior, les deja sitio sin tapar nada.
+
+### 2.4 Efectos de sangre
+
+| Cuándo | Qué se ve |
+|---|---|
+| Al teclear | Una o dos gotas caen desde el cursor |
+| Al saltar de línea, borrar una selección o marcar una casilla | Una salpicadura de seis gotas |
+| Al guardar, también con el autoguardado | Un pulso recorre el borde de la barra superior |
+
+- **Coste:** mientras hay algo en marcha se dibuja un fotograma cada 16 ms. Las gotas no piden memoria al moverse.
+- **Al acabar:** un último fotograma los borra y el bucle duerme sin plazo.
+- **Apagarlos:** `blood_fx = false` en `config.toml`. Quita las gotas y el pulso; el filo de la barra y la gota del H1 son adornos fijos y se quedan.
 
 ## 3. Edición
 
@@ -183,6 +196,8 @@ La columna mide 720 px.
 - **Notas al pie:** la llamada y su definición enseñan `[^1]` solo si el cursor lo toca.
 - **Imágenes:** solo PNG locales, con la ruta contada desde la carpeta del documento. Se ven con el cursor fuera; dentro se ve el Markdown. Si falta el archivo, se ve el texto alternativo.
 - **Casillas:** un clic alterna `[ ]` y `[x]` como una edición normal que se puede deshacer.
+- **Tareas:** `- [ ] ` no se ve nunca en la vista viva, tampoco con el cursor en su línea. `Retroceso` al principio del texto borra la marca entera.
+- **Callouts:** la línea `[!NOTE]` se ve como icono y etiqueta. Con el cursor en ella se ve el Markdown y se puede editar. Al copiar en Lectura, la etiqueta no se incluye.
 
 Revelar un marcador en línea puede cambiar el salto de línea del párrafo.
 En ese caso se mantiene fija en pantalla la línea del cursor.
@@ -231,6 +246,11 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
 - **Cambio externo con ediciones tuyas:** una barra ofrece «Conservar lo mío» o «Cargar lo del disco». Nunca decide solo.
 - **Arrastrar un `.md`:** lo abre. Si hay cambios sin guardar, pregunta antes.
 - **Carpeta:** al abrir un archivo se leen los `.md` de su carpeta, y se ven en la pestaña «Archivos». Pulsar uno lo abre con la misma pregunta. Abrir un archivo de fuera cambia a su carpeta.
+- **Carpetas plegadas:** una carpeta nueva empieza con sus subcarpetas plegadas, salvo las que llevan al archivo abierto. Abrir otro archivo de la misma carpeta no cambia lo que hayas desplegado.
+- **Retomar la sesión:** `bemd` sin argumentos abre el último archivo y la última carpeta.
+  - Las rutas están en `$XDG_STATE_HOME/bemd/state.toml`, o en `~/.local/state/bemd/state.toml`, con las claves `last_file` y `last_folder`.
+  - Se guardan completas y sin enlaces, al abrir un archivo o una carpeta por cualquier vía.
+  - Si el archivo ya no está o no es UTF-8, se abre la muestra. Si falta la carpeta, se usa la del archivo.
 - **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas. Se omiten las ocultas, `node_modules` y `target`. La lista no se actualiza sola si otro programa crea archivos.
 
 ## 4. Arquitectura

@@ -1102,6 +1102,35 @@ void bp_image_draw(int32_t image_id, float x, float y, float w, float h) {
     SDL_FlushRenderer(g.renderer);
 }
 
+/* Rectángulos de color seguidos, que salen en una sola llamada: con una por rectángulo, las gotas de sangre
+   se comen el margen de cada tecla. */
+enum { QUADS = 256 };
+static struct {
+    SDL_Vertex at[QUADS * 4];
+    int corners[QUADS * 6];
+    int count;
+} quads;
+
+static void add_quad(const BpDraw *d) {
+    SDL_FColor c = {(d->color >> 24) / 255.0f, (d->color >> 16 & 255) / 255.0f, (d->color >> 8 & 255) / 255.0f,
+                    (d->color & 255) / 255.0f};
+    int first = quads.count * 4;
+    SDL_Vertex *v = &quads.at[first];
+    int *k = &quads.corners[quads.count * 6];
+    for (int i = 0; i < 4; i++) {
+        v[i].position = (SDL_FPoint){d->x + (i == 1 || i == 2 ? d->w : 0), d->y + (i >= 2 ? d->h : 0)};
+        v[i].color = c;
+    }
+    k[0] = first, k[1] = first + 1, k[2] = first + 2;
+    k[3] = first, k[4] = first + 2, k[5] = first + 3;
+    quads.count++;
+}
+
+static void flush_quads(void) {
+    if (quads.count) SDL_RenderGeometry(g.renderer, NULL, quads.at, quads.count * 4, quads.corners, quads.count * 6);
+    quads.count = 0;
+}
+
 void bp_draw(const BpDraw *draws, size_t n, uint32_t clear) {
     SDL_Renderer *r = g.renderer;
     if (!r) return;
@@ -1114,15 +1143,19 @@ void bp_draw(const BpDraw *draws, size_t n, uint32_t clear) {
         const BpDraw *d = &draws[i];
         SDL_FRect dst = {d->x, d->y, d->w, d->h};
         if (d->page < 0) {
-            SDL_SetRenderDrawColor(r, d->color >> 24, d->color >> 16 & 255, d->color >> 8 & 255, d->color & 255);
-            SDL_RenderFillRect(r, &dst);
-        } else if (d->page < BP_PAGES && g.pages[d->page]) {
+            if (quads.count == QUADS) flush_quads();
+            add_quad(d);
+            continue;
+        }
+        flush_quads();
+        if (d->page < BP_PAGES && g.pages[d->page]) {
             SDL_FRect src = {d->sx, d->sy, d->w, d->h};
             SDL_RenderTexture(r, g.pages[d->page], &src, &dst);
         } else if (d->page >= BP_IMAGE_PAGE) {
             draw_image(d->page - BP_IMAGE_PAGE, dst);
         }
     }
+    flush_quads();
     SDL_FlushRenderer(r);
 }
 

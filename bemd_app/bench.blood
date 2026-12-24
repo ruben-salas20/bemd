@@ -53,6 +53,8 @@ priv fn type_keys(mut e: Editor, keys: u64, pause_ms: i32) -> Run needs { Platfo
             event_ns = std.perf.now_ns() - t0
             e.handle(ev)
         }
+        // Como en el bucle de la aplicación: las gotas también cuentan en la medida.
+        let _ = e.view.step_fx(std.perf.now_ns())
         e.render()
         let total = std.perf.now_ns() - t0
         let c = e.view.cost

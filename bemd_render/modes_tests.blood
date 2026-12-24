@@ -122,7 +122,7 @@ priv fn reading(text: str) -> str {
 test "en Lectura no se ve ningún marcador de bloque ni en línea" {
     for (text, want) in [
         ("# T **a** ##", "T a"), ("## A #b", "A #b"), ("# C#", "C#"), ("T *a*\n===\n\nx", "T a¦x"), ("T\nu\n---", "T u"),
-        ("> a\n> > *b*\n> > > c", "a\nb\nc"), ("> [!TIP]\n> x\n> > y", "TIP\nx\ny"), ("> ```\n> > x\n> ```", "\n> x\n"),
+        ("> a\n> > *b*\n> > > c", "a\nb\nc"), ("> [!TIP]\n> x\n> > y", "\nx\ny"), ("> ```\n> > x\n> ```", "\n> x\n"),
         ("> [a\n> > b](u) c", "a\nb c"),
         ("---\na: 1\n---", "\na: 1\n"), ("---\na: 1\n---\n\n# T", "\na: 1\n¦T"), ("---\n${repeated("a: 1\n", 80)}---", "\n${repeated("a: 1\n", 40)}¦${repeated("a: 1\n", 40)}"),
         ("```c\nx\n```", "\nx\n"), ("- a **b**\n  1. c\n", "a b¦c"), ("a\n\n---\n\nb", "a¦¦b"), ("[a](u) `b` ~~c~~ \\*", "a b c *"),
@@ -170,7 +170,7 @@ test "el texto sin marcas sale como se lee" {
             ("# T ##\n\nuno\n\n- a **b**\n  - c\n\n1. x\n2. y", "T\n\nuno\n\na b\nc\n\nx\ny"),
             ("a\r\n**b**\r\n\r\nc\r\n", "a b\n\nc"), ("```c\r\nx \r\ny\r\n```\r\n\r\nz", "x \ny\n\nz"),
             ("```\nx\n\n  y\n```", "x\n\n  y"), ("```\n```\n\na", "a"), ("```\n${repeated("x\n", 150)}```", "${repeated("x\n", 149)}x"),
-            ("---\nk: v\n---\n\na\n\n---\n\nb", "k: v\n\na\n\nb"), ("> [!NOTE]\n> a\n> > b", "NOTE\na\nb"), ("á *ñ* €", "á ñ €"), ("", ""),
+            ("---\nk: v\n---\n\na\n\n---\n\nb", "k: v\n\na\n\nb"), ("> [!NOTE]\n> a\n> > b", "a\nb"), ("á *ñ* €", "á ñ €"), ("", ""),
         ] {
             let d = bemd_core.Document.from_bytes(text)
             let v = in_mode(d, 0, 920.0, 900.0, .Read)

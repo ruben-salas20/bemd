@@ -18,13 +18,14 @@ Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
 ## Características
 
 - **Rápido.** El objetivo es tardar menos de 0.25 ms por tecla. Una tecla recompone un bloque, nunca el documento.
-- **Quieto en reposo.** No hay animaciones y el cursor no parpadea.
+- **Quieto en reposo.** El cursor no parpadea. Las gotas y el pulso de sangre duran menos de un segundo, y después no se dibuja nada.
+- **Sigue donde lo dejaste.** Sin argumentos, abre el último archivo y la última carpeta.
 - **Respeta el archivo.** Abrir y guardar sin editar lo deja idéntico, byte a byte.
 - **Guarda sin riesgo.** Escribe una copia temporal y solo entonces sustituye el archivo.
 - **Vigila el disco.** Si otro programa cambia el archivo, lo recarga. Si además tienes cambios sin guardar, te pregunta.
 - **Edita las tablas ya dibujadas**, celda a celda, sin ver las barras del Markdown.
 - **Abre carpetas** y enseña sus archivos `.md` en un panel lateral.
-- **Entiende el Markdown de GitHub.** Tablas, casillas, notas al pie, código coloreado y avisos `> [!NOTE]`.
+- **Entiende el Markdown de GitHub.** Tablas, casillas, notas al pie, código coloreado y avisos `> [!NOTE]`, que se ven como tarjetas.
 - **Muestra el frontmatter**, la cabecera entre `---` de archivos como `SKILL.md`, y deja editarlo.
 - **Enseña imágenes PNG locales** dentro del texto.
 
@@ -65,11 +66,20 @@ Para desinstalar, borra los tres archivos de la tabla.
 
 ```sh
 bemd archivo.md     # abre el archivo; si no existe, se crea al guardar
-bemd                # abre un documento de muestra
+bemd                # retoma el último archivo y la última carpeta, o abre una muestra
 bemd --help         # todas las opciones
 ```
 
 También puedes arrastrar un `.md` a la ventana, o abrir una carpeta con `Ctrl+Shift+P`.
+
+`bemd` apunta la ruta del último archivo y de la última carpeta en `~/.local/state/bemd/state.toml`.
+Si defines `XDG_STATE_HOME`, lo guarda en `$XDG_STATE_HOME/bemd/state.toml`.
+Ahí solo hay rutas, nunca texto de tus documentos. Si borras el archivo, `bemd` empieza con la muestra.
+
+### Avisos y tareas
+
+- **Avisos.** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` y `[!CAUTION]` se ven como tarjetas, con su color, su icono y su nombre en español. La etiqueta `[!NOTE]` solo aparece, y se puede editar, con el cursor en su línea.
+- **Tareas.** `- [ ] ` y `- [x] ` se ven como una casilla, también con el cursor en su línea. `Retroceso` al principio del texto quita la casilla entera.
 
 ## Modos
 
@@ -163,7 +173,7 @@ No se pueden quitar la cabecera, la única fila de datos ni la única columna: e
 - La rueda desplaza la página aunque el cursor quede fuera de la vista. La página vuelve a él cuando tecleas o lo mueves.
 - Con el puntero sobre el panel lateral, la rueda desplaza su lista y no la página.
 - Un clic en un archivo del panel lateral lo abre. Si tienes cambios sin guardar, pregunta antes.
-- Un clic en una carpeta del panel lateral la pliega o la despliega.
+- Un clic en una carpeta del panel lateral la despliega o la pliega. Al abrir otra carpeta, sus subcarpetas empiezan plegadas, salvo las que llevan al archivo abierto.
 
 ### Barra superior
 
@@ -197,6 +207,7 @@ zoom = 1.0
 mode = "live"
 sidebar = false
 zen = false
+blood_fx = true
 ```
 
 | Clave | Qué cambia | Valores | Por defecto |
@@ -209,6 +220,7 @@ zen = false
 | `mode` | Modo inicial | `"live"` (Viva), `"read"` (Lectura) o `"split"` (Doble) | `"live"` |
 | `sidebar` | Empezar con el panel lateral abierto | `true` o `false` | `false` |
 | `zen` | Empezar en modo Zen | `true` o `false` | `false` |
+| `blood_fx` | Gotas al teclear, saltar de línea, borrar una selección o marcar una casilla, y pulso al guardar | `true` o `false` | `true` |
 
 - Las secciones `[editor]` y `[ui]` son opcionales y admiten cualquiera de estas claves.
 - Un número fuera de rango pasa al límite más cercano.

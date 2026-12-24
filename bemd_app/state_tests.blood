@@ -79,7 +79,7 @@ priv fn load_state(home: str) -> AppState needs { std.sys.Fs } fails { std.Malfo
     provide { std.sys.Env.Fixed(move map) } { AppState.load() }
 }
 
-priv fn save_state(home: str, s: AppState) needs { std.sys.Fs } fails { std.Malformed } {
+priv fn save_state(home: str, s: AppState) -> bool needs { std.sys.Fs } fails { std.Malformed } {
     let map = std.sys.EnvMap.from([("XDG_STATE_HOME", home.clone())])?
     provide { std.sys.Env.Fixed(move map) } { AppState.save(s) }
 }
@@ -91,10 +91,10 @@ test "guardar crea la carpeta, y cargar devuelve lo guardado" {
         let home = dir.join("sin crear/estado")?
         assert is_blank(load_state(home)?)
         let first = state_of(.Some("/mis notas/año \"1\".md"), .Some("/mis notas"))
-        save_state(home, first)?
+        assert save_state(home, first)?
         assert same(load_state(home)?, first)
         let second = state_of(.None, .Some("/otra"))
-        save_state(home, second)?
+        assert save_state(home, second)?
         assert same(load_state(home)?, second)
         // No quedan temporales.
         assert std.sys.Fs.list(dir.join("sin crear/estado/bemd")?)?.len() == 1
@@ -113,23 +113,23 @@ test "un estado dañado, enorme o que no es un archivo se lee vacío, y guardar 
         for bytes in [std.bytes.of_str("\0\u{1}basura = = ["), huge] {
             std.sys.Fs.write(dir.join("bemd/state.toml")?, bytes)?
             assert is_blank(load_state(home)?)
-            save_state(home, good)?
+            assert save_state(home, good)?
             assert same(load_state(home)?, good)
         }
 
-        // Una carpeta con ese nombre: ni leer ni guardar fallan.
+        // Una carpeta con ese nombre: leer da vacío y guardar no se puede.
         std.sys.Fs.make_dir_all(dir.join("otra/bemd/state.toml")?)?
-        save_state(dir.join("otra")?, good)?
+        assert !save_state(dir.join("otra")?, good)?
         assert is_blank(load_state(dir.join("otra")?)?)
         // Un archivo donde debería ir la carpeta.
         std.sys.Fs.write(dir.join("tapon")?, [])?
-        save_state(dir.join("tapon")?, good)?
+        assert !save_state(dir.join("tapon")?, good)?
         assert is_blank(load_state(dir.join("tapon")?)?)
         // Sin permiso de escritura, y sin variables.
-        save_state("/proc/bemd", good)?
+        assert !save_state("/proc/bemd", good)?
         assert is_blank(load_state("/proc/bemd")?)
         provide { std.sys.Env.Empty } {
-            AppState.save(good)
+            assert !AppState.save(good)
             assert is_blank(AppState.load())
         }
     }

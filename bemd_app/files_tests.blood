@@ -591,7 +591,9 @@ test "abrir, guardar y resolver conflictos de principio a fin" {
         push(mut s, EV_KEY, 's', MOD_CTRL, "")
         assert holds(third, "cambiado")? && s.tracker.state == .Synced
 
-        // Autoguardado: apagado no despierta el bucle; encendido, guarda al cumplirse el plazo.
+        // Autoguardado: apagado no despierta el bucle; encendido, guarda al cumplirse el plazo. Los efectos
+        // también lo despiertan, y aquí estorban.
+        s.editor.view.blood_fx = false
         push(mut s, EV_TEXT, 0, 0, "Z")
         assert s.timeout_ms(std.perf.now_ns()) == -1
         s.tracker.autosave_enabled = true
@@ -874,10 +876,10 @@ test "la configuración se aplica al arrancar y sigue al abrir otro archivo" {
         s.editor.render()
         assert !std.slice.eq(before.view_of(), snapshot(dir.join("c.png")?)?.view_of())
 
-        s.configure(Config.parse("mode = 'split'\nzoom = 1.5\nfont_size = 27\nzen = true\nsidebar = true\nautosave = true\nautosave_ms = 2000"))
+        s.configure(Config.parse("mode = 'split'\nzoom = 1.5\nfont_size = 27\nzen = true\nsidebar = true\nautosave = true\nautosave_ms = 2000\nblood_fx = false"))
         s.editor.render()
         let v = s.editor.view
-        assert v.mode() == .Split && v.zoom == 1.5 && v.scale == 2.25 && v.zen && v.index
+        assert v.mode() == .Split && v.zoom == 1.5 && v.scale == 2.25 && v.zen && v.index && !v.blood_fx
         // Sin archivo no hay dónde autoguardar: el bucle tiene que dormir.
         push(mut s, EV_TEXT, 0, 0, "x")
         assert s.editor.unsaved() && s.timeout_ms(std.perf.now_ns() + 9_000_000_000) == -1
@@ -885,7 +887,7 @@ test "la configuración se aplica al arrancar y sigue al abrir otro archivo" {
         push(mut s, EV_DIALOG_SAVE, 0, 0, dir.join("nuevo.md")?)
         assert s.tracker.autosave_enabled && s.tracker.autosave_delay_ns == 2_000_000_000
         push(mut s, EV_DROP_FILE, 0, 0, file)
-        assert content(s) == "otro" && s.editor.view.mode() == .Split && s.editor.view.scale == 2.25
+        assert content(s) == "otro" && s.editor.view.mode() == .Split && s.editor.view.scale == 2.25 && !s.editor.view.blood_fx
         assert s.tracker.autosave_enabled && s.tracker.autosave_delay_ns == 2_000_000_000
         push(mut s, EV_TEXT, 0, 0, "x")
         let wait = s.timeout_ms(std.perf.now_ns())

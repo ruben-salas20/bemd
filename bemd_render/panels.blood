@@ -183,8 +183,12 @@ pub fn View.has_side(v: View) -> bool { frame_of(v).side.w > 0.0 }
 /// Pliega o despliega una carpeta de la lista. `key` es su ruta desde la raíz.
 pub fn View.toggle_dir(mut v: View, key: str) { v.files.toggle_dir(key) }
 
-/// Despliega todas las carpetas: la lista va a ser de otra raíz.
-pub fn View.unfold_all(mut v: View) { v.files.collapsed = Set.new() }
+/// La lista es de otra raíz: pliega todas sus carpetas, salvo las que llevan al archivo abierto.
+pub fn View.fold_files(mut v: View) {
+    v.files.collapsed = Set.new()
+    v.files.collapse_all(v.file_items)
+    for i in 0..v.file_items.len() { if v.file_items[i].active { v.files.expand_ancestors(v.file_items, i) } }
+}
 
 /// El botón de la barra superior que hay bajo un punto. `.None` con la paleta abierta, que se cierra con
 /// un clic fuera de ella.
@@ -245,6 +249,8 @@ priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Pa
     let active: Option<u64> = if list.w > 0.0 { bemd_core.active_heading(v.headings, v.lit_caret) } else { .None }
     v.sidebar.update(ChromeLayout { side: list, ..frame }, v.headings, active)
     if !emit_paint(v.sidebar.paint, mut v.panels.index, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
+    // Encima del panel lateral, que llega hasta la barra, y debajo de lo que se abre sobre la página.
+    if frame.top.h > 0.0 { emit_blood_bar_edge(frame.top.x, frame.top.h, frame.top.w, k, mut v.draws) }
     v.search_bar.update(frame, v.search)
     if !emit_paint(v.search_bar.paint, mut v.panels.search, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Search) { return false }
     v.palette.update(frame, v.headings)

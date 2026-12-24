@@ -11,7 +11,7 @@ pub struct AppState {
     pub last_folder: Option<str>
 }
 
-priv fn AppState.empty() -> AppState { AppState { last_file: .None, last_folder: .None } }
+pub fn AppState.new() -> AppState { AppState { last_file: .None, last_folder: .None } }
 
 /// `$XDG_STATE_HOME/bemd/state.toml`, o `~/.local/state/bemd/state.toml`. Como en `Config.path`, una ruta
 /// relativa en esas variables no cuenta.
@@ -27,7 +27,7 @@ pub fn AppState.path() -> Option<str> needs { std.sys.Env } {
 
 /// Lee lo que escribe `format`. Nunca falla: una línea dañada se salta, y su ruta queda en `.None`.
 pub fn AppState.parse(bytes: [u8]) -> AppState {
-    let s = AppState.empty()
+    let s = AppState.new()
     let at: u64 = 0
     while at < bytes.len() {
         skip_spaces(bytes, mut at)
@@ -79,17 +79,18 @@ priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'a' + (n - 10) } }
 
 /// Lo guardado en la última sesión, o vacío si no hay nada que se pueda leer.
 pub fn AppState.load() -> AppState needs { std.sys.Env, std.sys.Fs } {
-    let .Some(path) = AppState.path() else { return AppState.empty() }
-    try { AppState.parse(std.sys.Fs.read_regular_bounded(path, STATE_LIMIT)?) } catch { std.sys.IoError { .. } => AppState.empty() }
+    let .Some(path) = AppState.path() else { return AppState.new() }
+    try { AppState.parse(std.sys.Fs.read_regular_bounded(path, STATE_LIMIT)?) } catch { std.sys.IoError { .. } => AppState.new() }
 }
 
-/// Sustituye el archivo de una vez, así que nunca queda a medias. Si no se puede escribir, no pasa nada:
-/// perder la última ruta no justifica molestar a quien edita.
-pub fn AppState.save(s: AppState) needs { std.sys.Env, std.sys.Fs } {
-    let .Some(path) = AppState.path() else { return }
-    let .Some(dir) = parent_dir(path) else { return }
+/// Sustituye el archivo de una vez, así que nunca queda a medias. Falso si no se pudo escribir: perder la
+/// última ruta no justifica molestar a quien edita.
+pub fn AppState.save(s: AppState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = AppState.path() else { return false }
+    let .Some(dir) = parent_dir(path) else { return false }
     try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.write_atomic(path, std.bytes.of_str(AppState.format(s)))?
-    } catch { std.sys.IoError { .. } => {} }
+        true
+    } catch { std.sys.IoError { .. } => false }
 }

@@ -333,7 +333,11 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
             e.take_text(ev)
             e.preedit.clear()
             let text = std.mem.take(mut e.incoming)
-            if text.len() > 0 { e.insert(text) }
+            if text.len() > 0 {
+                let r = e.view.caret_rect()
+                if e.view.blood_fx && r.h > 0.0 { e.view.fx.on_type(r.x, r.y, r.h, std.perf.now_ns()) }
+                e.insert(text)
+            }
             e.incoming = text
         }
         EV_PREEDIT => {
@@ -343,7 +347,13 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
             // cursor en pantalla: también tras desplazarse. Eso no es teclear.
             if !std.slice.eq(e.preedit.view_of(), e.incoming.view_of()) { e.view.reveal_caret(false) }
         }
-        EV_KEY => { e.key(ev) }
+        EV_KEY => {
+            let r = e.view.caret_rect()
+            let edits = e.edits
+            let cuts = !e.selection.is_empty() && (ev.key == KEY_BACKSPACE || ev.key == KEY_DELETE || ev.key == 'x')
+            e.key(ev)
+            if e.edits != edits && (cuts || ev.key == KEY_ENTER) && r.h > 0.0 { e.splash(r.x, r.y + r.h * 0.5) }
+        }
         EV_MOUSE_DOWN => { e.press(ev) }
         EV_MOUSE_MOVE => {
             e.pointer = (ev.x, ev.y)
@@ -367,6 +377,9 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         _ => {}
     }
 }
+
+/// Salpica en un punto de la ventana, si los efectos están activos.
+priv fn Editor.splash(mut e: Editor, x: f32, y: f32) { if e.view.blood_fx { e.view.fx.on_burst(x, y, 6, std.perf.now_ns()) } }
 
 /// Con la ayuda abierta, el teclado y el ratón son suyos. Falso si el evento no es de ninguno de los dos.
 priv fn Editor.help_takes(mut e: Editor, ev: Event) -> bool {
@@ -512,6 +525,10 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
         '-' if ctrl => { e.view.set_zoom(e.view.zoom / ZOOM_STEP) }
         KEY_F11 => { e.view.set_zen(!e.view.zen) }
         KEY_BACKSPACE => {
+            if s.is_empty() && e.view.task_start(e.doc, head) is .Some(from) {
+                // `- [x] ` no se ve: borrar solo su espacio dejaría un `- [x]Texto` que nadie pidió.
+                return e.edit_alone(from, head - from, "", bemd_core.Selection.at(from))
+            }
             let from = if s.is_empty() { bemd_core.prev_boundary(e.doc.buffer, head) } else { s.start() }
             if from < s.end() { e.replace(from, s.end() - from, "") }
         }
@@ -675,6 +692,7 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
         let s = e.selection
         e.edit_alone(box.0, 1, [box.1], s)
         e.view.scroll_by(0.0)
+        if box.1 == 'x' { e.splash(ev.x, ev.y) }
         return
     }
     let unit: Unit = if ev.clicks >= 3 { .Block } else if ev.clicks == 2 { .Word } else { .Letter }
