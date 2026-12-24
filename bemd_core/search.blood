@@ -1,0 +1,153 @@
+/// Búsqueda de texto dentro del búfer.
+///
+/// Sin distinguir mayúsculas se comparan bytes plegados a minúscula: A–Z y las letras acentuadas de
+/// Latin-1 (`Á`, `É`, `Ñ`, `Ü`…). En todas ellas la minúscula ocupa los mismos bytes, así que los
+/// offsets del texto valen sin traducirlos.
+namespace bemd_core
+
+/// Coincidencia `[start, end)`, en offsets del archivo.
+@derive(Copy, Eq, Show)
+pub struct Match {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct SearchState {
+    /// Ordenadas y sin solaparse. Valen para el búfer del último `run`.
+    pub matches: Vec<Match>
+    /// Posición en `matches` de la coincidencia activa; 0 si no hay ninguna.
+    pub current: u64
+    priv query: str
+    priv match_case: bool
+    /// La consulta, ya plegada si no se distinguen mayúsculas.
+    priv needle: std.bytes.Bytes
+    /// Lo que rodea al hueco del búfer.
+    priv seam: std.bytes.Bytes
+}
+
+pub fn SearchState.new() -> SearchState {
+    SearchState { matches: [], current: 0, query: "", match_case: false, needle: std.bytes.Bytes.new(), seam: std.bytes.Bytes.new() }
+}
+
+pub fn SearchState.query(s: SearchState) -> view str { s.query }
+
+/// Cambia la consulta. Los resultados siguen siendo los de antes hasta el próximo `run`.
+pub fn SearchState.set_query(mut s: SearchState, query: str) {
+    s.query = query.clone()
+    s.prepare()
+}
+
+/// Distinguir mayúsculas de minúsculas; apagado al empezar. También pide un `run`.
+pub fn SearchState.set_match_case(mut s: SearchState, on: bool) {
+    s.match_case = on
+    s.prepare()
+}
+
+priv fn SearchState.prepare(mut s: SearchState) {
+    s.needle.clear()
+    let raw: [u8] = s.query
+    for i in 0..raw.len() { s.needle.push_byte(if s.match_case { raw[i] } else { folded(raw, i) }) }
+}
+
+/// Busca en todo el búfer. La activa pasa a ser la primera a partir de donde estaba la anterior.
+///
+/// Los dos lados del hueco se leen donde están; solo se copia lo que mide la consulta alrededor
+/// del hueco, para las coincidencias que lo cruzan.
+pub fn SearchState.run(mut s: SearchState, buf: Buffer) {
+    let anchor: u64 = if s.active() is .Some(m) { m.start } else { 0 }
+    s.matches.clear()
+    s.current = 0
+    let n = s.needle.len()
+    if n == 0 { return }
+    let gap = buf.before().len()
+    let free = s.scan(buf.before(), 0, 0)
+
+    // Lo que empieza antes de `left` cabe entero antes del hueco, y ya está mirado.
+    let left = std.num.max(free, (gap + 1).saturating_sub(n))
+    let right = std.num.min(gap + n - 1, buf.len())
+    if left < gap && gap < right {
+        let seam = std.mem.take(mut s.seam)
+        seam.clear()
+        buf.copy_into(left, right, mut seam)
+        free = std.num.max(free, s.scan(seam, left, 0))
+        s.seam = seam
+    }
+    let _ = s.scan(buf.after(), gap, free.saturating_sub(gap))
+    let _ = s.jump_near(anchor)
+}
+
+/// Añade las coincidencias de `text`, que empieza en el offset `base` del archivo, desde `from`.
+/// Devuelve el primer offset libre tras la última, o 0 si no hay.
+priv fn SearchState.scan(mut s: SearchState, text: [u8], base: u64, from: u64) -> u64 {
+    let n = s.needle.len()
+    if text.len() < n { return 0 }
+    let last = text.len() - n + 1
+    let first = s.needle.byte(0)
+    let upper: u8 = if !s.match_case && first >= 'a' && first <= 'z' { first - 32 } else { first }
+    let free: u64 = 0
+    let at = from
+    while at < last {
+        at = std.bytes.find_byte2(text, at, last, first, upper)
+        if at >= last { break }
+        if s.matches_at(text, at) {
+            s.matches.push(Match { start: base + at, end: base + at + n })
+            at += n
+            free = base + at
+        } else {
+            at += 1
+        }
+    }
+    free
+}
+
+/// El primer byte ya coincide.
+priv fn SearchState.matches_at(s: SearchState, text: [u8], at: u64) -> bool {
+    for k in 1..s.needle.len() {
+        let c = if s.match_case { text[at + k] } else { folded(text, at + k) }
+        if c != s.needle.byte(k) { return false }
+    }
+    true
+}
+
+/// El byte `i` en minúscula. `À`–`Þ` son `c3 80`–`c3 9e` y su minúscula está 32 más allá; en medio,
+/// `c3 97` es el signo `×`.
+priv fn folded(text: [u8], i: u64) -> u8 {
+    let c = text[i]
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c >= 0x80 && c <= 0x9e && c != 0x97 && i > 0 && text[i - 1] == 0xc3 { return c + 32 }
+    c
+}
+
+pub fn SearchState.active(s: SearchState) -> Option<Match> {
+    if s.current < s.matches.len() { .Some(s.matches[s.current]) } else { .None }
+}
+
+/// Pasa a la siguiente; tras la última vuelve a la primera.
+pub fn SearchState.next(mut s: SearchState) -> Option<Match> {
+    s.current = if s.current + 1 < s.matches.len() { s.current + 1 } else { 0 }
+    s.active()
+}
+
+/// Pasa a la anterior; antes de la primera va la última.
+pub fn SearchState.prev(mut s: SearchState) -> Option<Match> {
+    s.current = if s.current > 0 { s.current - 1 } else { s.matches.len().saturating_sub(1) }
+    s.active()
+}
+
+/// Activa la coincidencia que contiene `caret` o la primera que la sigue; si no queda ninguna, la
+/// primera del archivo.
+pub fn SearchState.jump_near(mut s: SearchState, caret: u64) -> Option<Match> {
+    let found = first_ending_after(s.matches, caret)
+    s.current = if found < s.matches.len() { found } else { 0 }
+    s.active()
+}
+
+/// Las coincidencias que tocan `[from, to)`. Busca por bisección, así que pintar no recorre las
+/// que están fuera de la pantalla.
+pub fn SearchState.matches_in_range(s: SearchState, from: u64, to: u64) -> [Match] {
+    let all = s.matches.view_of()
+    if from >= to { return all[0..0] }
+    all[first_ending_after(all, from)..all.partition_point({ m => m.start < to })]
+}
+
+priv fn first_ending_after(matches: [Match], at: u64) -> u64 { matches.partition_point({ m => m.end <= at }) }

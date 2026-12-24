@@ -1,0 +1,332 @@
+namespace bemd_render
+
+priv fn frame_of(width: f32, height: f32, scale: f32) -> ChromeLayout {
+    ChromeLayout.new(width, height, scale, ChromeParts { index: true })
+}
+
+priv fn search_of(text: str, query: str) -> bemd_core.SearchState {
+    let s = bemd_core.SearchState.new()
+    s.set_query(query)
+    s.run(bemd_core.Buffer.from_bytes(text))
+    s
+}
+
+priv fn outline_of(text: str) -> Vec<bemd_core.Heading> {
+    let d = bemd_core.Document.from_bytes(text)
+    bemd_core.extract_outline(d.buffer, d.blocks)
+}
+
+/// `n` títulos llamados `T0`, `T1`…
+priv fn many(n: u64) -> Vec<bemd_core.Heading> {
+    let text = ""
+    for i in 0..n { text.push("## T$i\n\n") }
+    outline_of(text)
+}
+
+priv fn label_text(p: OverlayPaint, i: u64) -> str { p.labels()[i].text.to_str() ?? "<utf-8 inválido>" }
+
+priv fn is_box(d: Draw, color: u32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    d.page < 0 && d.color == color && d.x == x && d.y == y && d.w == w && d.h == h
+}
+
+/// Los rectángulos de un color.
+priv fn painted(p: OverlayPaint, color: u32) -> Vec<Draw> {
+    let out: Vec<Draw> = []
+    for d in p.draws { if d.color == color { out.push(d) } }
+    out
+}
+
+priv fn strip_of(w: u32, h: u32) -> Strip { Strip { page: 1, y: 64, w, h, id: 1 } }
+
+test "la barra de búsqueda flota arriba a la derecha con borde de 1 px" {
+    let b = SearchBar.new()
+    b.open = true
+    b.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {}), search_of("a a a", "a"))
+    assert b.area == Rect { x: 1204.0, y: 48.0, w: 320.0, h: 36.0 }
+    assert b.paint.draws.len() == 2
+    assert is_box(b.paint.draws[0], COAGULO, 1204.0, 48.0, 320.0, 36.0)
+    assert is_box(b.paint.draws[1], SUPERFICIE, 1205.0, 49.0, 318.0, 34.0)
+    assert label_text(b.paint, 0) == "a" && b.paint.labels()[0].para.color == HUESO
+    // Consulta y contador no se pisan.
+    let q = b.paint.labels()[0].band
+    let n = b.paint.labels()[1].band
+    assert q.x == 1216.0 && q.x + q.w <= n.x && n.x + n.w == 1512.0
+}
+
+test "el contador dice cuál de cuántas, y 0 en rojo si no hay" {
+    let l = ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {})
+    let b = SearchBar.new()
+    b.open = true
+    let s = search_of(std.text.repeat("ñu ", 17), "Ñ")
+    let _ = s.next()
+    let _ = s.next()
+    b.update(l, s)
+    assert label_text(b.paint, 1) == "3/17" && b.paint.labels()[1].para.color == CENIZA
+    b.update(l, search_of("texto", "zzz"))
+    assert label_text(b.paint, 1) == "0" && b.paint.labels()[1].para.color == ARTERIAL
+    b.update(l, search_of("texto", ""))
+    assert label_text(b.paint, 1) == ""
+}
+
+test "cerrada no dibuja nada, y en una ventana estrecha no se sale" {
+    let b = SearchBar.new()
+    let s = search_of("a", "a")
+    b.update(frame_of(1536.0, 960.0, 1.0), s)
+    assert b.paint.draws.len() == 0 && b.paint.labels().len() == 0 && b.area.w == 0.0
+    b.open = true
+    for width in [300.0f32, 200.0, 90.0, 10.0] {
+        b.update(frame_of(width, 400.0, 1.0), s)
+        assert b.area.x >= 0.0 || b.area.w == 0.0
+        assert b.area.x + b.area.w <= width
+        for x in b.paint.labels() { assert x.band.w >= 0.0 }
+    }
+    b.open = false
+    b.update(frame_of(1536.0, 960.0, 1.0), s)
+    assert b.paint.draws.len() == 0 && b.paint.labels().len() == 0
+}
+
+test "a escala 1.25 las cajas caen en píxeles enteros" {
+    let l = frame_of(1920.0, 1200.0, 1.25)
+    let b = SearchBar.new()
+    b.open = true
+    b.update(l, search_of("a", "a"))
+    assert b.area == Rect { x: 1505.0, y: 60.0, w: 400.0, h: 45.0 }
+    let hs = many(30)
+    let p = Palette.new()
+    p.show(hs)
+    p.update(l, hs)
+    let s = Sidebar.new()
+    s.update(l, hs, .Some(3))
+    for x in b.paint.draws { assert whole_pixels(x) }
+    for x in p.paint.draws { assert whole_pixels(x) }
+    for x in s.paint.draws { assert whole_pixels(x) }
+}
+
+priv fn whole_pixels(d: Draw) -> bool {
+    std.f32.round(d.x) == d.x && std.f32.round(d.y) == d.y && std.f32.round(d.w) == d.w && std.f32.round(d.h) == d.h
+}
+
+test "la paleta se centra arriba y enseña hasta 10 títulos" {
+    let hs = many(25)
+    let p = Palette.new()
+    p.show(hs)
+    p.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {}), hs)
+    // Filtro de 40, divisoria, 10 filas de 30 y borde inferior.
+    assert p.area == Rect { x: 488.0, y: 60.0, w: 560.0, h: 342.0 }
+    assert is_box(p.paint.draws[0], COAGULO, 488.0, 60.0, 560.0, 342.0)
+    assert is_box(p.paint.draws[1], SUPERFICIE, 489.0, 61.0, 558.0, 340.0)
+    assert p.paint.labels().len() == 11 && p.hits.len() == 25
+    assert label_text(p.paint, 1) == "T0" && label_text(p.paint, 10) == "T9"
+    let lit = painted(p.paint, SELECCION)
+    let bar = painted(p.paint, ARTERIAL)
+    assert lit.len() == 1 && is_box(lit[0], SELECCION, 489.0, 101.0, 558.0, 30.0)
+    assert bar.len() == 1 && is_box(bar[0], ARTERIAL, 489.0, 101.0, 2.0, 30.0)
+}
+
+test "la paleta filtra, se recorre con las flechas y salta con Enter" {
+    let hs = outline_of("# Guía\n\n## Instalar\n\n## Uso\n\n## Instantáneas\n")
+    let p = Palette.new()
+    p.show(hs)
+    assert p.open && p.hits.len() == 4
+    p.set_query(hs, "inst")
+    assert p.hits.len() == 2 && p.hits[0].index == 1 && p.hits[1].index == 3
+    assert p.key(.Down) == .Stay && p.selected == 1
+    assert p.key(.Down) == .Stay && p.selected == 0
+    assert p.key(.Up) == .Stay && p.selected == 1
+    assert p.key(.Enter) == .Jump(3) && !p.open
+    // Al volver a abrirla no recuerda el filtro.
+    p.show(hs)
+    assert p.query() == "" && p.selected == 0 && p.hits.len() == 4
+    assert p.key(.Esc) == .Close && !p.open
+    p.update(frame_of(1536.0, 960.0, 1.0), hs)
+    assert p.paint.draws.len() == 0 && p.paint.labels().len() == 0 && p.area.w == 0.0
+}
+
+test "sin resultados la paleta solo enseña el filtro y Enter no salta" {
+    let hs = many(3)
+    let p = Palette.new()
+    p.show(hs)
+    p.set_query(hs, "zzz")
+    for key in [PaletteKey.Up, PaletteKey.Down, PaletteKey.Enter] { assert p.key(key) == .Stay && p.selected == 0 }
+    p.update(frame_of(1536.0, 960.0, 1.0), hs)
+    assert p.open && p.area.h == 40.0 && p.paint.labels().len() == 1 && label_text(p.paint, 0) == "zzz"
+    assert painted(p.paint, SELECCION).len() == 0
+}
+
+test "la fila activa siempre se ve, también en una ventana baja" {
+    let hs = many(25)
+    for height in [960.0f32, 300.0, 200.0] {
+        let l = frame_of(1000.0, height, 1.0)
+        let p = Palette.new()
+        p.show(hs)
+        for step in 0..60u64 {
+            p.update(l, hs)
+            assert painted(p.paint, SELECCION).len() == 1
+            assert p.area.y + p.area.h <= height
+            let shown = false
+            for i in 1..p.paint.labels().len() { if label_text(p.paint, i) == "T${p.selected}" { shown = true } }
+            assert shown
+            let _ = p.key(if step < 30 { .Down } else { .Up })
+        }
+    }
+    // Aquí no cabe ninguna fila.
+    let p = Palette.new()
+    p.show(hs)
+    p.update(frame_of(1000.0, 90.0, 1.0), hs)
+    assert p.paint.labels().len() == 1
+}
+
+test "el índice ocupa el panel izquierdo, con sangría por nivel" {
+    let hs = outline_of("# Uno\n\n## Dos\n\n###### Seis\n\n#\n")
+    let s = Sidebar.new()
+    s.update(frame_of(1536.0, 960.0, 1.0), hs, .Some(1))
+    assert is_box(s.paint.draws[0], PANEL, 0.0, 36.0, 248.0, 896.0)
+    assert is_box(s.paint.draws[1], LINEA, 247.0, 36.0, 1.0, 896.0)
+    assert is_box(s.paint.draws[2], ARTERIAL, 0.0, 64.0, 2.0, 28.0) && s.paint.draws.len() == 3
+    let rows = s.paint.labels()
+    assert rows.len() == 4
+    assert rows[0].band.x == 12.0 && rows[1].band.x == 24.0 && rows[2].band.x == 72.0
+    assert rows[0].para.color == CENIZA && rows[1].para.color == ARTERIAL && rows[2].para.color == CENIZA
+    assert label_text(s.paint, 2) == "Seis" && label_text(s.paint, 3) == "sin título"
+    for r in rows { assert r.band.x + r.band.w == 236.0 }
+}
+
+test "el índice se oculta por debajo de 860 px lógicos y en modo zen" {
+    let hs = many(3)
+    let s = Sidebar.new()
+    for (width, scale, seen) in [(860.0f32, 1.0f32, true), (859.0, 1.0, false), (1075.0, 1.25, true), (1074.0, 1.25, false)] {
+        s.update(frame_of(width, 600.0, scale), hs, .Some(0))
+        assert (s.area.w > 0.0) == seen
+        assert (s.paint.draws.len() > 0) == seen && (s.paint.labels().len() == 3) == seen
+        assert s.hit_sidebar(20.0, 60.0).is_some() == seen
+    }
+    s.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts { index: true, zen: true }), hs, .None)
+    assert s.paint.draws.len() == 0 && s.hit_sidebar(20.0, 60.0) is .None
+    s.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {}), hs, .None)
+    assert s.paint.draws.len() == 0 && s.hit_sidebar(20.0, 60.0) is .None
+}
+
+test "un clic en el índice da su título" {
+    let hs = outline_of("# Uno\n\nTexto.\n\n## Dos\n\n## Tres\n")
+    let s = Sidebar.new()
+    assert s.hit_sidebar(0.0, 0.0) is .None
+    s.update(frame_of(1536.0, 960.0, 1.0), hs, .None)
+    // Las filas miden 28 px y empiezan bajo la barra superior.
+    assert s.hit_sidebar(20.0, 35.0) is .None
+    assert s.hit_sidebar(0.0, 36.0) == .Some(0)
+    assert s.hit_sidebar(20.0, 63.0) == .Some(0)
+    assert s.hit_sidebar(247.0, 64.0) == .Some(1)
+    assert s.hit_sidebar(20.0, 119.0) == .Some(2)
+    assert s.hit_sidebar(20.0, 120.0) is .None
+    assert s.hit_sidebar(248.0, 64.0) is .None
+    assert s.hit_sidebar(20.0, 64.0) is .Some(i) && hs[i].byte_offset == 15
+}
+
+test "un índice largo sigue al título activo y se desplaza sin salirse" {
+    let hs = many(200)
+    let l = frame_of(1000.0, 624.0, 1.0)
+    let s = Sidebar.new()
+    s.update(l, hs, .Some(0))
+    // Caben 20 filas justas en 560 px.
+    assert s.paint.labels().len() == 20
+    s.update(l, hs, .Some(150))
+    let mine = painted(s.paint, ARTERIAL)
+    assert mine.len() == 1 && mine[0].y >= 36.0 && mine[0].y + mine[0].h <= 596.0
+    assert s.hit_sidebar(20.0, mine[0].y + 1.0) == .Some(150)
+
+    // Con la rueda se puede mirar otra parte: no vuelve hasta que cambia el título.
+    s.scroll_by(-99999.0)
+    s.update(l, hs, .Some(150))
+    assert s.hit_sidebar(20.0, 40.0) == .Some(0) && painted(s.paint, ARTERIAL).len() == 0
+    s.scroll_by(99999.0)
+    s.update(l, hs, .Some(150))
+    assert s.hit_sidebar(20.0, 595.0) == .Some(199)
+
+    // Al acortarse el documento no queda desplazado de más.
+    s.update(l, many(3), .Some(2))
+    assert s.hit_sidebar(20.0, 40.0) == .Some(0)
+}
+
+test "una fila a medio salir se corta en el borde del índice" {
+    let hs = many(200)
+    let l = frame_of(1000.0, 624.0, 1.0)
+    let s = Sidebar.new()
+    s.update(l, hs, .Some(0))
+    s.scroll_by(14.0)
+    s.update(l, hs, .Some(0))
+    assert s.paint.labels().len() == 21
+    let bar = painted(s.paint, ARTERIAL)
+    assert bar.len() == 1 && is_box(bar[0], ARTERIAL, 0.0, 36.0, 2.0, 14.0)
+    // La franja de 20 px va de 26 a 46: se ven los 10 últimos.
+    let cut = s.paint.labels()[0].draw(strip_of(60, 20), 1.0)
+    assert cut is .Some(d) && d.y == 36.0 && d.h == 10.0 && d.sy == 74.0 && d.page == 1
+    for r in s.paint.labels() {
+        if r.draw(strip_of(900, 20), 1.0) is .Some(x) { assert x.y >= 36.0 && x.y + x.h <= 596.0 && x.x + x.w <= 247.0 }
+    }
+}
+
+test "un texto que no cabe pierde el lado que menos importa" {
+    let band = Rect { x: 100.0, y: 10.0, w: 50.0, h: 40.0 }
+    let clip = Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }
+    let l = OverlayLabel { text: std.bytes.Bytes.new(), para: ui_para(13.0, HUESO), align: .Start, band, clip }
+    assert l.draw(strip_of(112, 20), 1.0) is .Some(a) && a.sx == 0.0 && a.x == 94.0 && a.w == 62.0 && a.y == 20.0
+    l.align = .Tail
+    assert l.draw(strip_of(112, 20), 1.0) is .Some(b) && b.sx == 50.0 && b.x == 94.0 && b.w == 62.0
+    l.align = .End
+    assert l.draw(strip_of(32, 20), 1.0) is .Some(c) && c.x == 124.0 && c.w == 32.0
+    l.clip = Rect { x: 0.0, y: 100.0, w: 500.0, h: 10.0 }
+    assert l.draw(strip_of(32, 20), 1.0) is .None
+}
+
+test "el cursor va detrás del texto y no se sale de la caja" {
+    let band = Rect { x: 100.0, y: 10.0, w: 50.0, h: 40.0 }
+    let l = OverlayLabel { text: std.bytes.Bytes.new(), para: ui_para(13.0, HUESO), align: .Tail, band, clip: band }
+    assert is_box(l.caret(.None, 1.0), ARTERIAL, 100.0, 20.0, 2.0, 20.0)
+    // Una franja de 32 px lleva 20 de texto.
+    assert is_box(l.caret(.Some(strip_of(32, 20)), 1.0), ARTERIAL, 120.0, 20.0, 2.0, 20.0)
+    assert is_box(l.caret(.Some(strip_of(900, 20)), 1.0), ARTERIAL, 150.0, 20.0, 2.0, 20.0)
+}
+
+/// Diez píxeles por byte y todo en una línea.
+priv layer TenShaper: Shaper {
+    fn shape(slot: u32, text: [u8], runs: [Run], para: Para) -> Extent { Extent { width: 0, height: 0, lines: 1 } }
+    fn caret(slot: u32, at: u32) -> Rect { Rect {} }
+    fn hit(slot: u32, x: f32, y: f32) -> u32 { 0 }
+    fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>) {
+        out.push(Rect { x: from.to_f32() * 10.0, y: 0.0, w: (to - from).to_f32() * 10.0, h: 30.0 })
+    }
+    fn lines(slot: u32, count: u32, mut out: Vec<u32>) {}
+}
+
+test "solo se marcan las coincidencias de la hoja, y la activa en carmesí" {
+    provide { TenShaper } {
+        // `## ` está oculto: `uno` empieza en el byte visible 0.
+        let s = search_of("uno\n\n## uno y uno\n\nuno\n", "uno")
+        assert s.jump_near(12) is .Some(m) && m.start == 14
+        let marks: Vec<MatchMark> = []
+        mark_matches(s, TextMap { hidden: 3, shown: 9 }, SLOT_LEAF, 5, 12, mut marks)
+        assert marks.len() == 2
+        assert marks[0] == MatchMark { rect: Rect { x: 0.0, y: 0.0, w: 30.0, h: 30.0 }, active: false }
+        assert marks[1] == MatchMark { rect: Rect { x: 60.0, y: 0.0, w: 30.0, h: 30.0 }, active: true }
+
+        let out: Vec<Draw> = []
+        emit_matches(marks, 100.0, 50.0, 600.0, mut out)
+        assert out.len() == 2
+        assert is_box(out[0], HALLAZGO, 100.0, 50.0, 30.0, 30.0) && is_box(out[1], CARMESI, 160.0, 50.0, 30.0, 30.0)
+        // Fuera de la ventana, por abajo y por arriba.
+        out.clear()
+        emit_matches(marks, 100.0, 600.0, 600.0, mut out)
+        emit_matches(marks, 100.0, -30.0, 600.0, mut out)
+        assert out.len() == 0
+    }
+}
+
+test "una coincidencia dentro de texto oculto no deja marca" {
+    provide { TenShaper } {
+        // `[x](uno)`: solo se ve la `x`.
+        let map = TextMap { shown: 1, cuts: [Cut { at: 0, len: 1, inline: true }, Cut { at: 1, len: 6, inline: true }] }
+        let marks: Vec<MatchMark> = []
+        mark_matches(search_of("[x](uno)", "uno"), map, SLOT_LEAF, 0, 8, mut marks)
+        assert marks.len() == 0
+    }
+}

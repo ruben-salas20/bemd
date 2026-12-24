@@ -1,0 +1,372 @@
+/// Lo que se dibuja encima del documento: barra de búsqueda (`Ctrl+F`), paleta de títulos
+/// (`Ctrl+O`), índice lateral (`Ctrl+Shift+O`) y resaltado de coincidencias.
+///
+/// Cada pieza decide sus rectángulos y sus textos; pintarlos es cosa de `View`. Medidas y
+/// coordenadas van en píxeles físicos, y las constantes, en lógicos.
+namespace bemd_render
+
+const SEARCH_WIDTH: f32 = 320.0
+const SEARCH_HEIGHT: f32 = 36.0
+const COUNT_WIDTH: f32 = 72.0
+const PALETTE_WIDTH: f32 = 560.0
+const PALETTE_INPUT: f32 = 40.0
+const PALETTE_ROW: f32 = 30.0
+/// Títulos que enseña la paleta a la vez. Con más, la lista se desplaza.
+pub const PALETTE_ROWS: u64 = 10
+const SIDEBAR_ROW: f32 = 28.0
+const SIDEBAR_STEP: f32 = 12.0
+/// Distancia entre una caja flotante y lo que la rodea.
+const MARGIN: f32 = 12.0
+const INSET: f32 = 12.0
+
+/// Cómo se coloca un texto en su sitio y qué parte pierde si no cabe.
+@derive(Copy, Eq, Show)
+pub enum LabelAlign {
+    /// A la izquierda; pierde el final.
+    Start
+    /// A la izquierda; pierde el principio, para que siempre se vea lo que se teclea.
+    Tail
+    /// A la derecha; pierde el final.
+    End
+}
+
+pub struct OverlayLabel {
+    pub text: std.bytes.Bytes
+    pub para: Para
+    pub align: LabelAlign
+    /// Sitio disponible. El texto se centra a lo alto.
+    pub band: Rect
+    /// Nada se dibuja fuera de aquí: una fila a medio salir del índice se corta.
+    pub clip: Rect
+}
+
+/// Dónde va la franja en la que se pintó el texto, que trae `PAD` a cada lado como las demás.
+/// `.None` si queda fuera de `clip`.
+pub fn OverlayLabel.draw(l: OverlayLabel, s: Strip, scale: f32) -> Option<Draw> {
+    let whole = l.place(s, scale)
+    let left = std.num.max(whole.x, l.clip.x)
+    let top = std.num.max(whole.y, l.clip.y)
+    let right = std.num.min(whole.x + whole.w, l.clip.x + l.clip.w)
+    let bottom = std.num.min(whole.y + whole.h, l.clip.y + l.clip.h)
+    if left >= right || top >= bottom { return .None }
+    .Some(Draw { sx: whole.sx + left - whole.x, sy: whole.sy + top - whole.y, x: left, y: top, w: right - left, h: bottom - top, ..whole })
+}
+
+priv fn OverlayLabel.place(l: OverlayLabel, s: Strip, scale: f32) -> Draw {
+    let pad = std.f32.round(PAD * scale)
+    let full = s.w.to_f32()
+    let w = std.num.min(full, l.band.w + 2.0 * pad)
+    Draw {
+        page: s.page.to_i32()
+        sx: if l.align is .Tail { full - w } else { 0.0 }
+        sy: s.y.to_f32()
+        x: if l.align is .End { l.band.x + l.band.w + pad - w } else { l.band.x - pad }
+        y: l.band.y + std.f32.round((l.band.h - s.h.to_f32()) / 2.0)
+        w, h: s.h.to_f32()
+    }
+}
+
+/// El cursor al final del texto. `strip` es la franja del texto, o `.None` si está vacío.
+pub fn OverlayLabel.caret(l: OverlayLabel, strip: Option<Strip>, scale: f32) -> Draw {
+    let end = if strip is .Some(s) {
+        let d = l.place(s, scale)
+        d.x + d.w - std.f32.round(PAD * scale)
+    } else {
+        l.band.x
+    }
+    let h = std.f32.round(l.para.line * scale)
+    Draw { color: ARTERIAL, x: end, y: l.band.y + std.f32.round((l.band.h - h) / 2.0), w: std.f32.round(2.0 * scale), h }
+}
+
+/// Lo que dibuja una pieza: primero `draws` y encima `labels()`. Reutiliza la memoria de los textos.
+pub struct OverlayPaint {
+    pub draws: Vec<Draw>
+    priv pool: Vec<OverlayLabel>
+    priv used: u64
+}
+
+priv fn OverlayPaint.new() -> OverlayPaint { OverlayPaint { draws: [], pool: [], used: 0 } }
+
+pub fn OverlayPaint.labels(p: OverlayPaint) -> [OverlayLabel] { p.pool.view_of()[0..p.used] }
+
+priv fn OverlayPaint.clear(mut p: OverlayPaint) {
+    p.draws.clear()
+    p.used = 0
+}
+
+priv fn OverlayPaint.fill(mut p: OverlayPaint, color: u32, x: f32, y: f32, w: f32, h: f32) {
+    if w > 0.0 && h > 0.0 { p.draws.push(Draw { color, x, y, w, h }) }
+}
+
+/// Caja `superficie` con borde `coagulo` de 1 px.
+priv fn OverlayPaint.framed(mut p: OverlayPaint, r: Rect, scale: f32) {
+    let b = hairline(scale)
+    p.fill(COAGULO, r.x, r.y, r.w, r.h)
+    p.fill(SUPERFICIE, r.x + b, r.y + b, r.w - 2.0 * b, r.h - 2.0 * b)
+}
+
+priv fn OverlayPaint.label(mut p: OverlayPaint, text: str, para: Para, align: LabelAlign, band: Rect, clip: Rect) {
+    if p.used == p.pool.len() { p.pool.push(OverlayLabel { text: std.bytes.Bytes.new(), para, align, band, clip }) }
+    let i = p.used
+    p.pool[i].text.clear()
+    p.pool[i].text.push_str(text)
+    p.pool[i].para = para
+    p.pool[i].align = align
+    p.pool[i].band = band
+    p.pool[i].clip = clip
+    p.used += 1
+}
+
+/// Un píxel lógico, y nunca menos de uno físico.
+priv fn hairline(scale: f32) -> f32 { std.num.max(std.f32.round(scale), 1.0) }
+
+priv fn ui_para(size: f32, color: u32) -> Para { Para { font: SANS, size, line: 20.0, color } }
+
+priv fn contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// La caja de `Ctrl+F`, arriba a la derecha del documento.
+pub struct SearchBar {
+    pub open: bool
+    /// `labels()[0]` es la consulta y `labels()[1]`, el contador.
+    pub paint: OverlayPaint
+    /// Mide 0 si está cerrada.
+    pub area: Rect
+}
+
+pub fn SearchBar.new() -> SearchBar { SearchBar { open: false, paint: OverlayPaint.new(), area: Rect {} } }
+
+pub fn SearchBar.update(mut b: SearchBar, l: ChromeLayout, search: bemd_core.SearchState) {
+    b.paint.clear()
+    b.area = Rect {}
+    if !b.open { return }
+    let k = l.scale
+    let margin = std.f32.round(MARGIN * k)
+    let w = std.num.max(std.num.min(std.f32.round(SEARCH_WIDTH * k), l.body.w - 2.0 * margin), 0.0)
+    b.area = Rect { x: l.width - margin - w, y: l.body.y + margin, w, h: std.f32.round(SEARCH_HEIGHT * k) }
+    b.paint.framed(b.area, k)
+
+    let inset = std.f32.round(INSET * k)
+    let count_w = std.f32.round(COUNT_WIDTH * k)
+    let text = Rect { x: b.area.x + inset, w: std.num.max(w - 3.0 * inset - count_w, 0.0), ..b.area }
+    b.paint.label(search.query(), ui_para(13.0, HUESO), .Tail, text, b.area)
+    let total = search.matches.len()
+    // Sin nada que buscar, un 0 en rojo sería una falsa alarma.
+    let count = if search.query().is_empty() { "" } else if total == 0 { "0" } else { "${search.current + 1}/$total" }
+    let color = if total == 0 { ARTERIAL } else { CENIZA }
+    b.paint.label(count, ui_para(12.0, color), .End, Rect { x: b.area.x + w - inset - count_w, w: count_w, ..b.area }, b.area)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteKey { Up, Down, Enter, Esc }
+
+/// Qué tiene que hacer la aplicación tras una tecla de la paleta.
+@derive(Copy, Eq, Show)
+pub enum PaletteAction {
+    Stay
+    Close
+    /// Ir al título que está en esa posición de la lista. La paleta ya se ha cerrado.
+    Jump { heading: u64 }
+}
+
+/// El selector de títulos de `Ctrl+O`.
+pub struct Palette {
+    pub open: bool
+    /// Los títulos que pasan el filtro, del mejor al peor.
+    pub hits: Vec<bemd_core.HeadingHit>
+    /// Posición en `hits` de la fila activa.
+    pub selected: u64
+    /// `labels()[0]` es el filtro; el resto, las filas que se ven.
+    pub paint: OverlayPaint
+    /// Mide 0 si está cerrada.
+    pub area: Rect
+    priv query: str
+    /// Primera fila que se ve.
+    priv first: u64
+}
+
+pub fn Palette.new() -> Palette {
+    Palette { open: false, hits: [], selected: 0, paint: OverlayPaint.new(), area: Rect {}, query: "", first: 0 }
+}
+
+pub fn Palette.query(p: Palette) -> view str { p.query }
+
+/// Abre la paleta sin filtro, con todos los títulos.
+pub fn Palette.show(mut p: Palette, headings: [bemd_core.Heading]) {
+    p.open = true
+    p.set_query(headings, "")
+}
+
+/// Filtra y activa el mejor resultado. También hay que llamarla si cambian los títulos.
+pub fn Palette.set_query(mut p: Palette, headings: [bemd_core.Heading], query: str) {
+    p.query = query.clone()
+    p.hits = bemd_core.fuzzy_filter_headings(headings, query)
+    p.selected = 0
+    p.first = 0
+}
+
+/// `Up` y `Down` dan la vuelta en los extremos. `Enter` sin resultados no hace nada.
+pub fn Palette.key(mut p: Palette, key: PaletteKey) -> PaletteAction {
+    let n = p.hits.len()
+    match key {
+        .Up => { if n > 0 { p.selected = if p.selected > 0 { p.selected - 1 } else { n - 1 } } }
+        .Down => { p.selected = if p.selected + 1 < n { p.selected + 1 } else { 0 } }
+        .Enter => {
+            if n > 0 {
+                p.open = false
+                return .Jump(p.hits[p.selected].index)
+            }
+        }
+        .Esc => {
+            p.open = false
+            return .Close
+        }
+    }
+    .Stay
+}
+
+/// `headings` es la misma lista que recibió `set_query`.
+pub fn Palette.update(mut p: Palette, l: ChromeLayout, headings: [bemd_core.Heading]) {
+    p.paint.clear()
+    p.area = Rect {}
+    if !p.open { return }
+    let k = l.scale
+    let margin = std.f32.round(MARGIN * k)
+    let input = std.f32.round(PALETTE_INPUT * k)
+    let row = std.f32.round(PALETTE_ROW * k)
+    let b = hairline(k)
+    let w = std.num.max(std.num.min(std.f32.round(PALETTE_WIDTH * k), l.width - 2.0 * margin), 0.0)
+    let y = l.body.y + 2.0 * margin
+
+    // En una ventana baja caben menos filas, pero la activa siempre se ve.
+    let room = (std.num.max(l.height - y - input - margin, 0.0) / row).to_u64()
+    let rows = std.num.min(std.num.min(p.hits.len(), PALETTE_ROWS), room)
+    if p.selected < p.first { p.first = p.selected }
+    if rows > 0 && p.selected >= p.first + rows { p.first = p.selected + 1 - rows }
+    p.first = std.num.min(p.first, p.hits.len() - rows)
+
+    let list = if rows > 0 { row * rows.to_f32() + 2.0 * b } else { 0.0 }
+    p.area = Rect { x: std.f32.round((l.width - w) / 2.0), y, w, h: input + list }
+    p.paint.framed(p.area, k)
+    let inset = std.f32.round(INSET * k)
+    let line = Rect { x: p.area.x + inset, y, w: std.num.max(w - 2.0 * inset, 0.0), h: input }
+    p.paint.label(p.query, ui_para(14.0, HUESO), .Tail, line, p.area)
+    if rows == 0 { return }
+
+    p.paint.fill(LINEA, p.area.x + b, y + input, w - 2.0 * b, b)
+    for i in 0..rows {
+        let top = y + input + b + i.to_f32() * row
+        let active = p.first + i == p.selected
+        if active {
+            p.paint.fill(SELECCION, p.area.x + b, top, w - 2.0 * b, row)
+            p.paint.fill(ARTERIAL, p.area.x + b, top, std.f32.round(2.0 * k), row)
+        }
+        let at = p.hits[p.first + i].index
+        p.paint.heading(headings[at], ui_para(13.0, if active { HUESO_VIVO } else { HUESO_MEDIO }), Rect { y: top, h: row, ..line }, p.area)
+    }
+}
+
+priv fn OverlayPaint.heading(mut p: OverlayPaint, h: bemd_core.Heading, para: Para, band: Rect, clip: Rect) {
+    if h.title.is_empty() { p.label("sin título", para, .Start, band, clip) } else { p.label(h.title, para, .Start, band, clip) }
+}
+
+/// El índice de `Ctrl+Shift+O`. Si se ve, lo decide `ChromeLayout.side`: así el marco y el índice
+/// no pueden discrepar en el límite de 860 px ni en el modo zen.
+pub struct Sidebar {
+    pub paint: OverlayPaint
+    /// Mide 0 si no se ve.
+    pub area: Rect
+    priv row: f32
+    priv count: u64
+    priv scroll: f32
+    /// Último título activo: el índice solo se mueve solo cuando cambia.
+    priv followed: Option<u64>
+}
+
+pub fn Sidebar.new() -> Sidebar { Sidebar { paint: OverlayPaint.new(), area: Rect {}, row: 0.0, count: 0, scroll: 0.0, followed: .None } }
+
+/// `active` es lo que da `bemd_core.active_heading`. Solo salen las filas que se ven.
+pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Heading], active: Option<u64>) {
+    s.paint.clear()
+    s.area = l.side
+    s.count = headings.len()
+    if s.area.w <= 0.0 || s.area.h <= 0.0 {
+        s.followed = .None
+        return
+    }
+    let k = l.scale
+    s.row = std.f32.round(SIDEBAR_ROW * k)
+    if active != s.followed {
+        s.followed = active
+        if active is .Some(i) {
+            let top = i.to_f32() * s.row
+            s.scroll = std.num.clamp(s.scroll, std.num.max(top + s.row - s.area.h, 0.0), top)
+        }
+    }
+    s.scroll_by(0.0)
+
+    let a = s.area
+    let b = hairline(k)
+    s.paint.fill(PANEL, a.x, a.y, a.w, a.h)
+    s.paint.fill(LINEA, a.x + a.w - b, a.y, b, a.h)
+    let inside = Rect { w: a.w - b, ..a }
+    let inset = std.f32.round(INSET * k)
+    let i = (s.scroll / s.row).to_u64()
+    while i < headings.len() {
+        let y = a.y + i.to_f32() * s.row - s.scroll
+        if y >= a.y + a.h { break }
+        let lit = active == .Some(i)
+        if lit {
+            let top = std.num.max(y, a.y)
+            s.paint.fill(ARTERIAL, a.x, top, std.f32.round(2.0 * k), std.num.min(y + s.row, a.y + a.h) - top)
+        }
+        let x = a.x + inset + std.f32.round((headings[i].level.to_u64() - 1).to_f32() * SIDEBAR_STEP * k)
+        let band = Rect { x, y, w: a.x + a.w - inset - x, h: s.row }
+        s.paint.heading(headings[i], ui_para(12.5, if lit { ARTERIAL } else { CENIZA }), band, inside)
+        i += 1
+    }
+}
+
+/// Desplaza el índice sin salirse de la lista.
+pub fn Sidebar.scroll_by(mut s: Sidebar, dy: f32) {
+    s.scroll = std.f32.round(std.num.clamp(s.scroll + dy, 0.0, std.num.max(s.count.to_f32() * s.row - s.area.h, 0.0)))
+}
+
+/// Posición del título que hay bajo un punto de la ventana. `.None` fuera del índice o debajo del
+/// último título.
+pub fn Sidebar.hit_sidebar(s: Sidebar, x: f32, y: f32) -> Option<u64> {
+    if !contains(s.area, x, y) { return .None }
+    let i = ((y - s.area.y + s.scroll) / s.row).to_u64()
+    if i < s.count { .Some(i) } else { .None }
+}
+
+/// Un trozo de coincidencia, en coordenadas de su hoja.
+@derive(Copy, Eq)
+pub struct MatchMark {
+    pub rect: Rect
+    pub active: bool
+}
+
+/// Añade a `out` las coincidencias de la hoja `[start, start + len)`, compuesta en `slot` con `map`.
+/// Las que están enteras en texto oculto, como la dirección de un enlace, no salen.
+pub fn mark_matches(search: bemd_core.SearchState, map: TextMap, slot: u32, start: u64, len: u64, mut out: Vec<MatchMark>) needs { Shaper } {
+    let rects: Vec<Rect> = []
+    let now = search.active()
+    for m in search.matches_in_range(start, start + len) {
+        let from = map.to_visible(std.num.max(m.start, start) - start)
+        let to = map.to_visible(std.num.min(m.end, start + len) - start)
+        if from >= to { continue }
+        rects.clear()
+        Shaper.range_rects(slot, from.to_u32(), to.to_u32(), mut rects)
+        for rect in rects { out.push(MatchMark { rect, active: now == .Some(m) }) }
+    }
+}
+
+/// Dibuja las marcas de una hoja colocada en `(x, y)`. Va antes que el texto, para quedar detrás.
+/// `view_h` es el alto de la ventana: lo que queda fuera no se emite.
+pub fn emit_matches(marks: [MatchMark], x: f32, y: f32, view_h: f32, mut out: Vec<Draw>) {
+    for m in marks {
+        let top = y + m.rect.y
+        if top >= view_h || top + m.rect.h <= 0.0 { continue }
+        out.push(Draw { color: if m.active { CARMESI } else { HALLAZGO }, x: x + m.rect.x, y: top, w: m.rect.w, h: m.rect.h })
+    }
+}
