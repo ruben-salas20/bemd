@@ -1,0 +1,164 @@
+/// Los títulos del documento: sacarlos, saber en cuál está el cursor y buscarlos por aproximación.
+namespace bemd_core
+
+pub struct Heading {
+    /// De 1 a 6.
+    pub level: u8
+    /// Dónde empieza su bloque.
+    pub byte_offset: u64
+    pub block_index: u64
+    /// Sin `#` ni espacios alrededor. Conserva los marcadores en línea, como `**`.
+    pub title: str
+}
+
+/// Los títulos de primer nivel de bloque, en el orden del archivo. Un `#` del frontmatter o de un
+/// bloque de código no lo es, porque `Blocks` ya lo ha clasificado.
+pub fn extract_outline(buf: Buffer, blocks: Blocks) -> Vec<Heading> {
+    let out: Vec<Heading> = []
+    let text = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for i in 0..blocks.len() {
+        let block = blocks.get(i)
+        if block.kind is .Heading { level } {
+            text.clear()
+            buf.copy_into(start + block.prefix, start + block.body, mut text)
+            let title = if block.prefix > 0 { atx_title(text) } else { setext_title(text) }
+            out.push(Heading { level, byte_offset: start, block_index: i, title })
+        }
+        start += block.len
+    }
+    out
+}
+
+/// `Uso ##` → `Uso`. Los `#` del final solo cierran el título si van tras un espacio.
+priv fn atx_title(text: [u8]) -> str {
+    let end = text_end(text, 0, text.len())
+    let close = end
+    while close > 0 && text[close - 1] == '#' { close -= 1 }
+    if close == 0 || close < end && is_blank(text[close - 1]) { end = text_end(text, 0, close) }
+    std.text.from_utf8_lossy(text[text_start(text, 0, end)..end])
+}
+
+/// Título subrayado con `===` o `---`: todas sus líneas menos la última, en una sola.
+priv fn setext_title(text: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let under = if std.bytes.rfind_byte(text, '\n') is .Some(i) { i } else { text.len() }
+    let at: u64 = 0
+    while at < under {
+        let from = at
+        let line = std.bytes.next_line(text, mut at)
+        let start = text_start(text, from, line)
+        let end = text_end(text, start, line)
+        if start == end { continue }
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push_bytes(text[start..end])
+    }
+    out.into_str_lossy()
+}
+
+priv fn text_start(text: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && is_blank(text[i]) { i += 1 }
+    i
+}
+
+priv fn text_end(text: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from && is_blank(text[i - 1]) { i -= 1 }
+    i
+}
+
+/// Posición en `headings` del título de la sección donde está `caret`. `.None` antes del primero.
+pub fn active_heading(headings: [Heading], caret: u64) -> Option<u64> {
+    let after = headings.partition_point({ h => h.byte_offset <= caret })
+    if after == 0 { .None } else { .Some(after - 1) }
+}
+
+/// Un título que coincide con el filtro.
+@derive(Copy, Eq, Show)
+pub struct HeadingHit {
+    /// Posición en la lista de títulos.
+    pub index: u64
+    pub score: u32
+}
+
+const HIT: u32 = 1
+const WORD_START: u32 = 8
+const CONSECUTIVE: u32 = 5
+/// Por letra: más de lo que suman las demás ventajas, así que un prefijo exacto siempre gana.
+const PREFIX: u32 = 16
+
+/// Los títulos que contienen las letras de `query` en orden, aunque no vayan seguidas y sin
+/// distinguir mayúsculas; primero el que mejor encaja. A igual puntuación, el más corto y después el
+/// que sale antes. Sin filtro salen todos, en el orden del archivo.
+pub fn fuzzy_filter_headings(headings: [Heading], query: str) -> Vec<HeadingHit> {
+    let out: Vec<HeadingHit> = Vec.with_capacity(headings.len())
+    let s = Scorer { query: [], title: [], row: [] }
+    lower_into(query.trim(), mut s.query)
+    if s.query.len() == 0 {
+        for index in 0..headings.len() { out.push(HeadingHit { index, score: 0 }) }
+        return out
+    }
+    for index in 0..headings.len() {
+        let score = s.score(headings[index].title)
+        if score > 0 { out.push(HeadingHit { index, score }) }
+    }
+    out.sort_by({ a, b =>
+        if a.score != b.score { return b.score.cmp(a.score) }
+        let by_len = headings[a.index].title.len().cmp(headings[b.index].title.len())
+        if by_len != .Equal { by_len } else { a.index.cmp(b.index) }
+    })
+    out
+}
+
+/// Memoria que se reutiliza de un título al siguiente.
+priv struct Scorer {
+    query: Vec<std.text.Char>
+    title: Vec<std.text.Char>
+    /// `row[j]`: lo mejor que puntúa la consulta leída hasta ahora si su última letra cae en
+    /// `title[j]`; 0 si no puede caer ahí.
+    row: Vec<u32>
+}
+
+/// La mejor puntuación entre todas las formas de repartir la consulta por el título, o 0 si no cabe.
+priv fn Scorer.score(mut s: Scorer, title: str) -> u32 {
+    s.title.clear()
+    lower_into(title, mut s.title)
+    let n = s.title.len()
+    if s.query.len() > n { return 0 }
+    s.row.clear()
+    for _ in 0..n { s.row.push(0) }
+    for q in 0..s.query.len() {
+        // Lo mejor de la letra anterior de la consulta: en cualquier sitio previo y justo detrás.
+        let best: u32 = 0
+        let beside: u32 = 0
+        for j in 0..n {
+            let old = s.row[j]
+            let from = if beside > 0 { std.num.max(best, beside + CONSECUTIVE) } else { best }
+            s.row[j] = if s.title[j] == s.query[q] && (q == 0 || from > 0) {
+                from + HIT + if s.opens_word(j) { WORD_START } else { 0 }
+            } else {
+                0
+            }
+            best = std.num.max(best, old)
+            beside = old
+        }
+    }
+    let top: u32 = 0
+    for x in s.row { top = std.num.max(top, x) }
+    if top > 0 && s.is_prefix() { top += PREFIX * s.query.len().to_u32() }
+    top
+}
+
+priv fn Scorer.is_prefix(s: Scorer) -> bool {
+    for i in 0..s.query.len() { if s.title[i] != s.query[i] { return false } }
+    true
+}
+
+priv fn Scorer.opens_word(s: Scorer, j: u64) -> bool {
+    std.text.is_alphanumeric(s.title[j]) && (j == 0 || !std.text.is_alphanumeric(s.title[j - 1]))
+}
+
+priv fn lower_into(text: str, mut out: Vec<std.text.Char>) {
+    for c in text.chars() { out.push(std.text.lower_char(c)) }
+}
