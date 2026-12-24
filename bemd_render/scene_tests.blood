@@ -194,7 +194,7 @@ test "editar un elemento o una línea solo recompone su hoja" {
 /// Recorre el documento hoja a hoja: las posiciones que da el árbol son las de apilarlas, y cada
 /// altura de la ventana encuentra su hoja.
 priv fn check_stack(v: View) needs { std.test.Asserts } {
-    let y = std.f32.round(TOP * v.scale) - v.placed
+    let y = std.f32.round(TOP * v.ui_scale) - v.placed
     let last: (u64, u64) = (0, 0)
     for i in 0..v.groups.len() {
         let style = block_style(v.groups[i].kind)
@@ -209,7 +209,7 @@ priv fn check_stack(v: View) needs { std.test.Asserts } {
         }
         y += std.f32.round(style.after * v.scale)
     }
-    assert v.content == y + v.placed + std.f32.round(BOTTOM * v.scale)
+    assert v.content == y + v.placed + std.f32.round(BOTTOM * v.ui_scale)
 }
 
 test "el reparto en hojas cubre el bloque exacto tras ediciones al azar" (seed: u64) {
@@ -584,7 +584,7 @@ priv fn click_everywhere(mut v: View, d: bemd_core.Document, desk: Mutex<Desk>) 
             if !active { compose(mut v, SLOT_LEAF, d, g, n, block + v.groups[g].leaves[n].part.from, 0, "") }
             let text: Vec<u8> = desk.with { k => k.sheets[slot.to_u64()].text.clone() }
             let depth = block_style(v.groups[g].kind).indent * v.groups[g].leaves[n].part.depth.to_f32()
-            let x = std.f32.round((v.width - column(v.width, v.scale)) / 2.0) + std.f32.round(depth * v.scale)
+            let x = std.f32.round((v.width - column(v.width, v.ui_scale)) / 2.0) + std.f32.round(depth * v.scale)
             let y = leaf_y(v, g, n)
             for i in 0..text.len() {
                 if text[i] == '\n' { continue }
@@ -1132,5 +1132,108 @@ test "el tamaño del cuerpo va aparte del zoom" {
         let other = View.new(1840.0, 900.0, 2.0)
         other.copy_prefs(v)
         assert other.scale == 3.0 && other.zoom == 1.0
+    }
+}
+
+/// Cada letra mide la mitad de su tamaño, y el texto se parte por donde toque al llenar el ancho.
+priv layer SizedShaper: Shaper {
+    fn shape(slot: u32, text: [u8], runs: [Run], para: Para) -> Extent {
+        let letter = para.size / 2.0
+        let most = if para.width > 0.0 { std.num.max((para.width / letter).to_u64(), 1) } else { std.u64.MAX }
+        let lines: u32 = 1
+        let longest: u64 = 0
+        let used: u64 = 0
+        for c in text {
+            if c == '\n' || used == most {
+                lines += 1
+                used = 0
+            }
+            if c != '\n' { used += 1 }
+            longest = std.num.max(longest, used)
+        }
+        Extent { width: std.f32.ceil(longest.to_f32() * letter).to_u32(), height: lines * para.line.to_u32(), lines }
+    }
+    fn caret(slot: u32, at: u32) -> Rect { Rect { h: 20.0 } }
+    fn hit(slot: u32, x: f32, y: f32) -> u32 { 0 }
+    fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>) {}
+    fn lines(slot: u32, count: u32, mut out: Vec<u32>) {
+        out.clear()
+        for _ in 0..count { out.push(0) }
+    }
+    fn image(path: str) -> ImageInfo { fake_image(path) }
+}
+
+/// Donde empieza la columna de texto. `View.left` es privado de su archivo.
+priv fn text_left(v: View) -> f32 { v.pane_x + std.f32.round((v.pane_width - v.column) / 2.0) }
+
+test "cambiar la letra refluye el texto y no mueve la columna" {
+    provide { SizedShaper, NoPainter } {
+        let text = repeated("x", 1000)
+        let d = bemd_core.Document.from_bytes("$text\n\nFin.")
+        for mode in [ViewMode.Live, .Read, .Split] {
+            for (width, ui) in [(1920.0f32, 1.25f32), (1000.0, 1.0), (500.0, 1.0)] {
+                let v = View.new(width, 900.0, ui)
+                v.set_mode(mode)
+                v.set_font_size(18.0)
+                v.render(d, 1003, "")
+                let column = v.column
+                let twin = v.twin.column
+                let left = text_left(v)
+                if mode != .Split { assert column == frame_of(v).page.w }
+                let before: u32 = 0
+                for size in [12.0f32, 18.0, 28.0, 44.0] {
+                    v.set_font_size(size)
+                    v.render(d, 1003, "")
+                    assert v.font_size() == size
+                    assert v.column == column && v.twin.column == twin && text_left(v) == left
+                    let leaf = v.groups[0].leaves[0]
+                    let lines = leaf.height / leaf.line
+                    assert lines > before
+                    before = lines
+                    // Las líneas llenan la columna con cualquier tamaño: solo sobra menos de una letra.
+                    let letter = (if v.raw { raw_style() } else { block_style(.Paragraph) }).para.size * v.scale / 2.0
+                    assert leaf.width.to_f32() <= column + 1.0 && leaf.width.to_f32() > column - letter
+                }
+            }
+        }
+        // En cifras, a escala 1: 720 px son 120 letras a 12 px, 80 a 18 y 51 a 28.
+        let v = view_of(d, 1003, 900.0)
+        for (size, lines) in [(12.0f32, 9u32), (18.0, 13), (28.0, 20)] {
+            v.set_font_size(size)
+            v.render(d, 1003, "")
+            assert v.column == 720.0 && v.groups[0].leaves[0].height / v.groups[0].leaves[0].line == lines
+        }
+    }
+}
+
+test "con cualquier letra, nada se sale de la columna ni del atlas" {
+    provide { SizedShaper, NoPainter } {
+        let cells = repeated("| celda larga ", 16)
+        let table = "$cells|\n${repeated("|---", 16)}|\n$cells|\n"
+        let text = "# ${repeated("Título ", 20)}\n\n$table\n```\n${repeated("x", 300)}\n```\n\n> [!NOTE]\n> ${repeated("nota ", 80)}\n\n![](foto.png)\n\n---\n\nFin."
+        let d = bemd_core.Document.from_bytes(text)
+        for (width, ui) in [(1920.0f32, 1.25f32), (920.0, 1.0), (460.0, 1.0)] {
+            let v = View.new(width, 9000.0, ui)
+            for size in [10.0f32, 12.0, 18.0, 28.0, 44.0] {
+                v.set_font_size(size)
+                v.render(d, text.len(), "")
+                let side = 20.0 * ui
+                let pad = std.f32.round(PAD * v.scale)
+                assert v.atlas.width.to_f32() >= v.column + 2.0 * pad
+                for g in 0..v.groups.len() {
+                    for leaf in v.groups[g].leaves {
+                        for s in leaf.strips { if s is .Some(strip) { assert strip.w <= v.atlas.width } }
+                        for p in leaf.pictures { assert p.area.w > 0.0 && p.area.x + p.area.w <= v.column }
+                    }
+                    if v.groups[g].grid.len() == 1 {
+                        assert v.groups[g].grid[0].layout.width() <= v.column
+                        assert v.groups[g].grid[0].layout.width() + 2.0 * pad <= v.atlas.width.to_f32()
+                    }
+                }
+                for color in [SUPERFICIE, callout_bg(.Note), COAGULO] {
+                    for b in page_boxes(v, color) { assert b.x >= text_left(v) - side - 1.0 && b.x + b.w <= text_left(v) + v.column + side + 1.0 }
+                }
+            }
+        }
     }
 }

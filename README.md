@@ -199,6 +199,7 @@ En el centro de la barra inferior está el control `−  18 px  +`, con el tama�
 
 - `−` y `+` cambian la letra 1 px.
 - El número vuelve al tamaño normal.
+- La columna conserva su ancho: con letra pequeña cabe más texto por línea, y con letra grande, menos.
 
 `bemd` recuerda el tamaño elegido y lo usa la próxima vez, por encima de `font_size` y `zoom`.
 Al volver al tamaño de tu configuración, `bemd` deja de recordarlo y manda otra vez `config.toml`.

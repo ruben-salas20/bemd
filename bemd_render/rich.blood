@@ -413,6 +413,9 @@ const TABLE_GAP: f32 = 24.0
 /// Sitio mínimo para el texto de una columna.
 const TABLE_MIN: f32 = 24.0
 
+/// La escala de los huecos: la del texto, o menos si ni con todas las columnas al mínimo cabe la tabla.
+priv fn table_squeeze(columns: u64, width: f32, scale: f32) -> f32 { std.num.min(scale, width / ((TABLE_GAP + TABLE_MIN) * columns.to_f32())) }
+
 /// Una tabla GFM y su reparto en píxeles físicos, desde su esquina superior izquierda. La fila 0 es
 /// la cabecera. Primero `parse`, después `layout`, y entonces se puede dibujar.
 pub struct TableLayout {
@@ -431,6 +434,8 @@ pub struct TableLayout {
     /// Fondos del código en línea.
     priv fills: Vec<Rect>
     priv scale: f32
+    /// Entre el texto de dos columnas, ya en píxeles físicos.
+    priv gap: f32
     // Memoria reutilizada.
     priv cell: CellText
 }
@@ -460,7 +465,7 @@ priv struct CellText {
 pub fn TableLayout.new() -> TableLayout {
     TableLayout {
         aligns: [], cells: [], lines: [], focus: TableFocus { preedit: std.bytes.Bytes.new() }
-        lefts: [], widths: [], tops: [], texts: [], fills: [], scale: 1.0
+        lefts: [], widths: [], tops: [], texts: [], fills: [], scale: 1.0, gap: TABLE_GAP
         cell: CellText {
             text: std.bytes.Bytes.new(), scanner: bemd_core.InlineScanner.new(), spans: [], notes: [], fragments: Fragments.new()
             hide: [], bars: [], runs: [], rects: [], starts: [], shifts: [], look: Look {}, extra_at: 0, extra_len: 0
@@ -695,8 +700,10 @@ pub fn TableLayout.layout(mut t: TableLayout, source: [u8], width: f32, scale: f
         natural.push(w)
         t.widths[i % columns] = std.num.max(t.widths[i % columns], w)
     }
-    let gap = std.f32.round(TABLE_GAP * scale)
-    share_width(mut t.widths, width - gap * (columns - 1).to_f32(), std.f32.round(TABLE_MIN * scale))
+    let tight = table_squeeze(columns, width, scale)
+    let gap = std.f32.floor(TABLE_GAP * tight)
+    t.gap = gap
+    share_width(mut t.widths, width - gap * (columns - 1).to_f32(), std.f32.floor(TABLE_MIN * tight))
     let x: f32 = 0.0
     for w in t.widths {
         t.lefts.push(x)
@@ -819,7 +826,7 @@ pub fn TableLayout.cell_rect(t: TableLayout, row: u64, col: u64) -> Rect {
 pub fn TableLayout.cell_text_x(t: TableLayout, row: u64, col: u64) -> f32 { if t.texts.len() == 0 { 0.0 } else { t.texts[row * t.columns() + col] } }
 
 /// A mitad de camino entre el texto de una columna y el de la anterior.
-priv fn TableLayout.border(t: TableLayout, column: u64) -> f32 { t.lefts[column] - std.f32.round(TABLE_GAP * t.scale / 2.0) }
+priv fn TableLayout.border(t: TableLayout, column: u64) -> f32 { t.lefts[column] - std.f32.round(t.gap / 2.0) }
 
 /// El fondo de la celda del cursor, las líneas y los fondos de código, que van debajo del texto. `(x, y)` es la esquina de la tabla.
 pub fn TableLayout.emit(t: TableLayout, x: f32, y: f32, mut out: Vec<Draw>) {
@@ -836,7 +843,7 @@ pub fn TableLayout.emit_row(t: TableLayout, row: u64, x: f32, y: f32, mut out: V
     let box = Rect {}
     if lit {
         // Llega a mitad de camino de las columnas vecinas.
-        let side = std.f32.round(TABLE_GAP * k / 2.0)
+        let side = std.f32.round(t.gap / 2.0)
         let column = t.focus.index % t.columns()
         box = Rect { x: x + t.lefts[column] - side, y, w: t.widths[column] + side * 2.0, h: end - top }
         out.push(Draw { color: SUPERFICIE, x: box.x, y: box.y, w: box.w, h: box.h })

@@ -198,7 +198,7 @@ pub fn View.toolbar_at(v: View, x: f32, y: f32) -> ChromeAction { if v.palette.o
 pub fn View.hit_help(v: View, x: f32, y: f32) -> bool { v.chrome.hit_help(x, y) }
 
 /// Deja el cursor, que acaba de moverse a un título, en lo alto de la ventana.
-pub fn View.pin_to_top(mut v: View) { v.pin = .Some(std.f32.round(TOP * v.scale)) }
+pub fn View.pin_to_top(mut v: View) { v.pin = .Some(std.f32.round(TOP * v.ui_scale)) }
 
 /// Si el cursor no se ve, el próximo fotograma lo deja hacia el centro y no pegado al borde.
 pub fn View.center_caret(mut v: View) { v.centered = true }

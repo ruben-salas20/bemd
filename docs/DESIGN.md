@@ -106,7 +106,8 @@ El error lleva siempre texto, para no confundirlo con el acento.
 ### 2.2 Tipografía
 
 Las medidas son píxeles lógicos: se multiplican por la escala de la pantalla (1.25 en el portátil).
-La columna mide 720 px.
+La columna mide 720 px con cualquier tamaño de letra: al cambiarlo, el texto se reparte otra vez dentro de ella.
+Tampoco cambian los márgenes de la página.
 
 | Elemento | Fuente | Tamaño / línea | Antes / después | Detalle |
 |---|---|---|---|---|

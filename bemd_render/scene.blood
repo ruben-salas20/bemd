@@ -377,8 +377,9 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
     }
 }
 
-/// Los textos de los paneles, que no siguen al zoom, también tienen que caber.
-priv fn strip_width(scale: f32, ui_scale: f32) -> u32 { std.f32.ceil((COLUMN + 2.0 * PAD) * std.num.max(scale, ui_scale)).to_u32() }
+/// La columna no sigue al tamaño del texto, pero sí `PAD`, el sitio para lo que sobresale de una letra. Los
+/// textos de los paneles, que van a `ui_scale`, también tienen que caber.
+priv fn strip_width(scale: f32, ui_scale: f32) -> u32 { (std.f32.ceil(COLUMN * ui_scale) + 2.0 * std.f32.round(PAD * std.num.max(scale, ui_scale))).to_u32() }
 
 /// La ventana cambió de tamaño o de escala.
 pub fn View.resize(mut v: View, width: f32, height: f32, scale: f32) {
@@ -402,12 +403,12 @@ priv fn View.reflow(mut v: View) {
 priv fn refit(mut v: View, force: bool) -> bool {
     if v.view_mode != .Split {
         let body = frame_of(v).body
-        return v.fit_pane(body.x, body.w, column(body.w, v.scale), force)
+        return v.fit_pane(body.x, body.w, column(body.w, v.ui_scale), force)
     }
     let split = split_layout(v)
-    let left = v.fit_pane(split.left.x, split.left.w, pane_column(split.left.w, v.scale), force)
+    let left = v.fit_pane(split.left.x, split.left.w, pane_column(split.left.w, v.ui_scale), force)
     flip(mut v)
-    let right = v.fit_pane(split.right.x, split.right.w, pane_column(split.right.w, v.scale), force)
+    let right = v.fit_pane(split.right.x, split.right.w, pane_column(split.right.w, v.ui_scale), force)
     flip(mut v)
     left || right
 }
@@ -456,7 +457,7 @@ priv fn has_twin(v: View) -> bool { v.view_mode == .Split && v.twin.width > 0.0 
 
 pub fn View.mode(v: View) -> ViewMode { v.view_mode }
 
-/// Antes de cambiar el reparto de la ventana: apunta qué tiene que seguir a la misma altura.
+/// Antes de cambiar el reparto de la ventana o el tamaño del texto: apunta qué tiene que seguir a la misma altura.
 priv fn keep_place(mut v: View) {
     // Con una edición sin dibujar, las posiciones aún no valen; al dibujarla se busca el cursor.
     if v.active.is_none() || v.stale || v.restack || v.pin.is_some() { return }
@@ -515,7 +516,7 @@ pub fn View.copy_prefs(mut v: View, from: View) {
 /// El sitio del documento que hay a `y` píxeles de su principio, para encontrarlo en otro panel.
 priv fn sync_at(v: View, y: f32) -> SyncScroll {
     let skip = v.pixels(v.style(0).before).to_f32()
-    let down = y - TOP * v.scale + skip
+    let down = y - TOP * v.ui_scale + skip
     let s = SyncScroll.at(v.blocks, v.groups.len(), skip, down)
     let i = s.block.index
     let leaves = v.groups[i].leaves.len()
@@ -533,7 +534,7 @@ priv fn sync_y(v: View, s: SyncScroll) -> f32 {
     } else {
         std.num.max(v.blocks.before(i).to_f32() + v.sync_rows(i).y(v.groups[i].rows, s.leaf), skip)
     }
-    down + TOP * v.scale - skip
+    down + TOP * v.ui_scale - skip
 }
 
 priv fn View.sync_rows(v: View, i: u64) -> SyncRows {
@@ -570,12 +571,10 @@ priv fn View.set_text_size(mut v: View, zoom: f32, body: f32) {
     let next = std.num.clamp(zoom, ZOOM_MIN / std.num.max(body, 1.0), ZOOM_MAX / body)
     if next == v.zoom && body == v.body { return }
     let ratio = next * body / (v.zoom * v.body)
-    let caret = v.caret_rect()
-    if v.active.is_some() && caret.y >= 0.0 && caret.y + caret.h <= v.height { v.pin = .Some(caret.y) }
+    keep_place(mut v)
     v.zoom = next
     v.body = body
     v.scale = v.ui_scale * next * body
-    v.scroll = (v.scroll + v.height / 2.0) * ratio - v.height / 2.0
     // Hasta que se compongan, las hojas miden lo de antes en proporción.
     stretch(mut v.groups, ratio)
     stretch(mut v.twin.groups, ratio)
@@ -772,7 +771,7 @@ priv fn View.pixels(v: View, logical: f32) -> i64 { std.f32.round(logical * v.sc
 priv fn View.group_top(v: View, index: u64) -> f32 {
     // El primer bloque no lleva margen encima.
     let margins = v.pixels(v.style(index).before) - v.pixels(v.style(0).before)
-    TOP * v.scale + (v.blocks.before(index) + margins).to_f32()
+    TOP * v.ui_scale + (v.blocks.before(index) + margins).to_f32()
 }
 
 /// Posición en pantalla de una hoja con el desplazamiento del último fotograma.
@@ -782,7 +781,7 @@ priv fn leaf_y(v: View, group: u64, leaf: u64) -> f32 { v.group_top(group) + v.g
 priv fn leaf_above(v: View, y: f32) -> (u64, u64) {
     let down = y + v.placed
     let first = v.pixels(v.style(0).before)
-    let group = v.blocks.find(std.f32.floor(down - TOP * v.scale).to_i64() + first)
+    let group = v.blocks.find(std.f32.floor(down - TOP * v.ui_scale).to_i64() + first)
     let inside = down - v.group_top(group)
     // En el margen de encima de un bloque aún manda el anterior.
     if inside < 0.0 && group > 0 { return (group - 1, v.groups[group - 1].leaves.len() - 1) }
@@ -1395,7 +1394,9 @@ priv fn wants_strip(mut v: View, group: u64, index: u64, n: u64, y: f32, reach: 
 priv fn leaf_height(v: View, leaf: Leaf, style: BlockStyle) -> i64 {
     if leaf.height > 0 { return (leaf.height + leaf.extra).to_i64() }
     if leaf.guess > 0.0 { return v.pixels(leaf.guess) }
-    let lines = std.num.max(leaf.part.lines.to_u64(), leaf.part.body / 80 + 1)
+    // Con el texto a su tamaño normal caben unas 80 letras por línea.
+    let most = std.num.max((80.0 * v.ui_scale / v.scale).to_u64(), 1)
+    let lines = std.num.max(leaf.part.lines.to_u64(), leaf.part.body / most + 1)
     v.pixels(style.para.line) * lines.to_i64()
 }
 
@@ -1407,16 +1408,16 @@ priv fn frame_of(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, 
 priv fn place(mut v: View, line: Option<f32>) {
     let frame = frame_of(v)
     if v.active is .Some(a) {
-        let margin = 60.0 * v.scale
+        let margin = 60.0 * v.ui_scale
         let top = leaf_y(v, a.group, a.leaf) + v.placed + a.caret.y
         let bottom = top + a.caret.h
         if line is .Some(here) { v.scroll = top - here } else if v.anchor is .Some((spot, y)) { v.scroll = sync_y(v, spot) - y }
         if v.follow && v.zen && !v.held {
             v.scroll = frame.zen_scroll(top, a.caret.h)
-        } else if v.follow && v.centered && (top - v.scroll < TOP * v.scale || bottom - v.scroll > v.height - margin) {
+        } else if v.follow && v.centered && (top - v.scroll < TOP * v.ui_scale || bottom - v.scroll > v.height - margin) {
             v.scroll = top - v.height * 0.4
         } else if v.follow {
-            if top - v.scroll < TOP * v.scale { v.scroll = top - TOP * v.scale }
+            if top - v.scroll < TOP * v.ui_scale { v.scroll = top - TOP * v.ui_scale }
             if bottom - v.scroll > v.height - margin { v.scroll = bottom - v.height + margin }
         }
     }
@@ -1428,7 +1429,7 @@ priv fn place(mut v: View, line: Option<f32>) {
 }
 
 priv fn content_height(v: View) -> f32 {
-    v.group_top(0) + (v.blocks.before(v.groups.len()) - v.pixels(v.style(0).before)).to_f32() + BOTTOM * v.scale
+    v.group_top(0) + (v.blocks.before(v.groups.len()) - v.pixels(v.style(0).before)).to_f32() + BOTTOM * v.ui_scale
 }
 
 /// Una hoja que empieza por encima de la ventana crece hacia arriba: lo que se ve no se mueve.
@@ -1493,8 +1494,8 @@ priv fn View.twin_scroll(mut v: View, frame: ChromeLayout, spot: SyncScroll, piv
     let scroll = sync_y(v, spot) - pivot
     if caret is .Some(at) {
         let y = sync_y(v, at)
-        scroll = std.num.min(scroll, y - TOP * v.scale)
-        scroll = std.num.max(scroll, y + 90.0 * v.scale - v.height)
+        scroll = std.num.min(scroll, y - TOP * v.ui_scale)
+        scroll = std.num.max(scroll, y + 30.0 * v.scale + 60.0 * v.ui_scale - v.height)
     }
     v.content = content_height(v)
     let (top, end) = frame.scroll_range(v.content)
@@ -1690,6 +1691,8 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
     let k = v.scale
     let left = v.left()
     let col = v.column
+    // Lo que una caja sobresale de la columna. Tiene que caber en el margen, que no crece con el texto.
+    let side = 20.0 * v.ui_scale
     // Recortado a la pantalla: un bloque de miles de líneas no necesita un rectángulo igual.
     let top = std.num.max(leaf_y(v, i, 0), -100.0 * k)
     let h = bottom - top
@@ -1701,18 +1704,19 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
             emit_blood_droplet(left + 65.0 * k, bottom + 11.5 * k, 11.0 * k, CARMESI, mut v.draws)
         }
         .Panel => {
-            v.draws[panel] = v.rect(left - 20.0 * k, top - 16.0 * k, col + 40.0 * k, h + 32.0 * k, SUPERFICIE)
-            v.draws[panel + 1] = v.rect(left - 20.0 * k, top - 16.0 * k, 2.0 * k, h + 32.0 * k, COAGULO)
+            v.draws[panel] = v.rect(left - side, top - 16.0 * k, col + 2.0 * side, h + 32.0 * k, SUPERFICIE)
+            v.draws[panel + 1] = v.rect(left - side, top - 16.0 * k, 2.0 * k, h + 32.0 * k, COAGULO)
         }
         .Card { tone } => {
             let pad = CALLOUT_PAD * k
-            v.draws[panel] = v.rect(left, top - pad, col + 20.0 * k, h + 2.0 * pad, callout_bg(tone))
+            v.draws[panel] = v.rect(left, top - pad, col + side, h + 2.0 * pad, callout_bg(tone))
             v.draws[panel + 1] = v.rect(left, top - pad, 3.0 * k, h + 2.0 * pad, callout_color(tone))
         }
         .Bar { color } => { v.fill(left, top + k, 2.0 * k, h - 2.0 * k, color) }
         .Divider => {
             let open = v.focus is .Some(f) && f.group == i
-            if !open { v.fill(left + (col - 120.0 * k) / 2.0, top + h / 2.0, 120.0 * k, k, COAGULO) }
+            let w = std.num.min(120.0 * k, col)
+            if !open { v.fill(left + (col - w) / 2.0, top + h / 2.0, w, k, COAGULO) }
         }
     }
 }
@@ -1841,10 +1845,12 @@ priv fn View.push_strip(mut v: View, s: Strip, x: f32, y: f32) {
 priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
     let left = v.left()
     let hanging = v.view_mode == .Live
-    if hanging && !paint_label(mut v.gutter, mut v.atlas, mut v.cost, v.scale) { return false }
+    // El margen no crece con el texto: con letra grande, el marcador se queda en su tamaño normal.
+    let k = std.num.min(v.scale, v.ui_scale)
+    if hanging && !paint_label(mut v.gutter, mut v.atlas, mut v.cost, k) { return false }
     if hanging && v.gutter.strip is .Some(s) && v.active is .Some(a) {
         let y = leaf_y(v, a.group, a.leaf) + a.caret.y + std.f32.round((a.caret.h - s.h.to_f32()) / 2.0)
-        v.push_strip(s, left - std.f32.round(14.0 * v.scale) + std.f32.round(PAD * v.scale) - s.w.to_f32(), y)
+        v.push_strip(s, left - std.f32.round(14.0 * k) + std.f32.round(PAD * k) - s.w.to_f32(), y)
     }
     if !v.emit_table_bar() { return false }
     // Encima del documento: primero los fondos de las barras y después sus textos.
@@ -2205,7 +2211,7 @@ pub fn View.page(mut v: View, d: bemd_core.Document, caret: u64, down: bool) -> 
     let goal = v.goal_x ?? (v.indent(a.group, a.leaf) + a.caret.x)
     v.goal_x = .Some(goal)
     // Quedan a la vista dos líneas de la página anterior.
-    let step = std.num.max(v.height - TOP * v.scale - 60.0 * v.scale, 60.0 * v.scale)
+    let step = std.num.max(v.height - TOP * v.ui_scale - 60.0 * v.scale, 60.0 * v.scale)
     let dy = if down { step } else { 0.0 - step }
     let y = leaf_y(v, a.group, a.leaf) + a.caret.y + a.caret.h / 2.0 + dy
     let at = bemd_core.floor_boundary(d.buffer, v.locate(d, v.left() + goal, y))

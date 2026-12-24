@@ -73,10 +73,8 @@ test "la ventana se reparte a medias, y si es muy estrecha queda un panel" {
         assert s.divider.w == 1.0 && s.divider.y == 36.0 && s.divider.h == 700.0
         assert s.left.x == 0.0 && s.left.x + s.left.w == s.divider.x && s.divider.x + 1.0 == s.right.x && s.right.x + s.right.w == width
         assert std.f32.abs(s.left.w - s.right.w) <= 1.0
-        for zoom in [0.5f32, 1.0, 3.0] {
-            let col = pane_column(s.right.w, scale * zoom)
-            assert col > s.right.w * 0.7 - 1.0 && col <= s.right.w || col == std.f32.round(COLUMN * scale * zoom)
-        }
+        let col = pane_column(s.right.w, scale)
+        assert col > s.right.w * 0.7 - 1.0 && col <= s.right.w || col == std.f32.round(COLUMN * scale)
     }
     let one = SplitLayout.new(Rect { w: 399.0, h: 700.0 }, 1.0)
     assert one.left.w == 399.0 && one.right.w == 0.0 && one.divider.w == 0.0
@@ -480,6 +478,24 @@ test "cambiar de modo deja quieta la línea del cursor o, si no se ve, el centro
         assert w.groups.len() == d.blocks.len()
     }
     let _ = desk.into_inner()
+}
+
+test "cambiar la letra con el cursor lejos deja en el centro lo que se está leyendo" {
+    provide { SizedShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes(uneven())
+        for mode in [ViewMode.Live, .Split] {
+            let v = in_mode(d, 0, 1400.0, 900.0, mode)
+            v.scroll_by(6000.0)
+            v.render(d, 0, "")
+            for size in [12.0f32, 28.0, 18.0, 44.0, 10.0] {
+                let here = crossing(v, 450.0)
+                v.set_font_size(size)
+                v.render(d, 0, "")
+                let now = crossing(v, 450.0)
+                assert now.0 == here.0 && now.1 <= here.1 + 1 && here.1 <= now.1 + 1
+            }
+        }
+    }
 }
 
 test "otra vista hereda el tamaño, el zen y el modo" {
