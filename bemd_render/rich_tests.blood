@@ -341,3 +341,477 @@ test "la cabecera y las celdas usan sus fuentes" {
     assert table_para(true) == Para { font: SANS, size: 12.5, line: 26.0, flags: BOLD }
     assert table_para(false) == Para { font: SERIF, size: 16.0, line: 26.0 }
 }
+
+// ---- Editar una tabla ----
+
+/// Lo último que compuso `Typeset`.
+priv struct Page {
+    text: Vec<u8>
+    starts: Vec<u32>
+    line: f32
+}
+
+priv fn Page.new() -> Page { Page { text: [], starts: [0], line: 1.0 } }
+
+/// Bytes de la letra que empieza en `at`.
+priv fn letter(text: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    while at + n < text.len() && (text[at + n] & 0xc0) == 0x80 { n += 1 }
+    n
+}
+
+priv fn letters(text: [u8]) -> u32 {
+    let n: u32 = 0
+    for c in text { if (c & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn Page.end_of(p: Page, i: u64) -> u32 { if i + 1 < p.starts.len() { p.starts[i + 1] } else { p.text.len().to_u32() } }
+
+priv fn Page.line_of(p: Page, at: u32) -> u64 {
+    let i = p.starts.len() - 1
+    while i > 0 && p.starts[i] > at { i -= 1 }
+    i
+}
+
+/// Como `LetterShaper`, pero recuerda el texto y responde por letras, no por bytes.
+priv layer Typeset(page: view Mutex<Page>): Shaper {
+    fn image(path: str) -> ImageInfo { ImageInfo {} }
+    fn shape(slot: u32, text: [u8], runs: [Run], para: Para) -> Extent {
+        let fit = if para.width > 0.0 { std.num.max((para.width / 10.0).to_u32(), 1) } else { std.u32.MAX }
+        page.with { p =>
+            p.text.clear()
+            p.text.push_bytes(text)
+            p.line = para.line
+            p.starts.clear()
+            p.starts.push(0)
+            let used: u32 = 0
+            for i in 0..text.len() {
+                if (text[i] & 0xc0) == 0x80 { continue }
+                if used == fit {
+                    p.starts.push(i.to_u32())
+                    used = 0
+                }
+                used += 1
+            }
+        }
+        let lines: u32 = page.with { p => p.starts.len().to_u32() }
+        Extent { width: std.num.min(letters(text), fit) * 10, height: lines * para.line.to_u32(), lines }
+    }
+    fn caret(slot: u32, at: u32) -> Rect {
+        page.with { p =>
+            let i = p.line_of(at)
+            Rect { x: letters(p.text.view_range(p.starts[i].to_u64(), at.to_u64())).to_f32() * 10.0, y: i.to_f32() * p.line, w: 0.0, h: p.line }
+        }
+    }
+    fn hit(slot: u32, x: f32, y: f32) -> u32 {
+        page.with { p =>
+            let i = std.num.min((std.num.max(y, 0.0) / p.line).to_u64(), p.starts.len() - 1)
+            let at = p.starts[i]
+            let left = x
+            while at < p.end_of(i) && left >= 5.0 {
+                at += letter(p.text, at.to_u64()).to_u32()
+                left -= 10.0
+            }
+            at
+        }
+    }
+    fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>) {
+        let found: Vec<Rect> = page.with { p =>
+            let rects: Vec<Rect> = []
+            for i in 0..p.starts.len() {
+                let a = std.num.max(from, p.starts[i])
+                let b = std.num.min(to, p.end_of(i))
+                if a >= b { continue }
+                let x = letters(p.text.view_range(p.starts[i].to_u64(), a.to_u64())).to_f32() * 10.0
+                rects.push(Rect { x, y: i.to_f32() * p.line, w: letters(p.text.view_range(a.to_u64(), b.to_u64())).to_f32() * 10.0, h: p.line })
+            }
+            rects
+        }
+        out.append_copy(found)
+    }
+    fn lines(slot: u32, count: u32, mut out: Vec<u32>) {
+        let starts: Vec<u32> = page.with { p => p.starts.clone() }
+        out.clear()
+        out.append_copy(starts)
+    }
+}
+
+/// Lo que se lee en una celda tal como se dibuja.
+priv fn cell_seen(mut t: TableLayout, source: [u8], row: u64, col: u64) -> str needs { Shaper } {
+    let _ = t.caret(source, row, t.cell(row, col).from)
+    std.text.from_utf8_lossy(t.cell.text)
+}
+
+/// `fila,columna+bytes`.
+priv fn at_text(t: TableLayout, offset: u64) -> str {
+    let .Some(p) = t.cell_at_offset(offset) else { return "no" }
+    "${p.row},${p.col}+${p.local_offset}"
+}
+
+/// El offset de `mark` en `text`.
+priv fn byte_at(text: str, mark: str) -> u64 { text.find(mark) ?? std.u64.MAX }
+
+const MIXED: str = "| Ñandú | Café **sí** | Tres |\n|:------|:-------------:|----:|\n| áéíóú | uno | señal |\n| x | *niño* y `a\\|b` | [é](u) |\n"
+
+test "cada celda conserva sus bytes exactos y el hueco entre sus barras" {
+    let text = "|  año | b|\n|---|---|\n||  |\n| \t| ñ  |\n|1|\n|\n"
+    let t = TableLayout.new()
+    assert t.parse(text)
+    let bytes: [u8] = text
+    for row in 0..t.rows() {
+        for col in 0..t.columns() {
+            let c = t.cell(row, col)
+            assert c.start <= c.from && c.from <= c.to && c.to <= c.end
+            if c.missing { continue }
+            assert c.start == 0 || bytes[c.start - 1] == '|'
+            assert bytes[c.end] == '|' || bytes[c.end] == '\n'
+            for i in c.start..c.end { assert bytes[i] != '|' }
+        }
+    }
+    let year = t.cell(0, 0)
+    assert text[year.from..year.to] == "año" && text[year.start..year.end] == "  año "
+    // Vacías: se escribe detrás del primer espacio, si lo hay.
+    let (none, two) = (t.cell(1, 0), t.cell(1, 1))
+    assert none.from == none.start && none.to == none.end
+    assert two.from == two.start + 1 && two.to == two.from && two.end == two.start + 2
+    assert t.cell(3, 1).missing && !t.cell(3, 0).missing
+    // De una fila sin celdas se puede escribir la primera.
+    assert !t.cell(4, 0).missing && t.cell(4, 1).missing && t.cell(4, 0).from == text.len() - 1
+}
+
+test "todo offset de la tabla tiene su celda" {
+    //          0         1           2          3          4
+    //          0123456789 01234567890123 45678901234567 8
+    let text = "| ab | ñ |\n|:--|--:|\n| 1 |  | 9 |\n| z |\n\n"
+    let t = TableLayout.new()
+    assert t.cell_at_offset(0) == .None && t.next_cell(0) == .None && t.prev_cell(0) == .None && t.vertical_cell(0, true) == .None
+    assert t.parse(text)
+    // La primera barra y su espacio van al principio de la celda.
+    assert [at_text(t, i) for i in [0u64, 1, 2, 3, 4]] == ["0,0+0", "0,0+0", "0,0+0", "0,0+1", "0,0+2"]
+    // El espacio del final cuenta; detrás de la barra ya es la celda siguiente.
+    assert [at_text(t, i) for i in [5u64, 6, 7, 9, 10]] == ["0,0+3", "0,1+0", "0,1+0", "0,1+2", "0,1+3"]
+    // Al final de la fila, y en la primera mitad de la línea de guiones, la última de la cabecera.
+    assert at_text(t, 11) == "0,1+2" && at_text(t, 13) == "0,1+2"
+    // En la segunda mitad, la primera de debajo.
+    let first = byte_at(text, "| 1")
+    assert at_text(t, first - 1) == "1,0+0" && at_text(t, first - 4) == "1,0+0" && at_text(t, first) == "1,0+0"
+    // Lo que sobra en una fila larga se queda en su última celda.
+    assert t.cell_at_offset(byte_at(text, "9")) is .Some(extra) && extra.row == 1 && extra.col == 1
+    // Una fila corta no tiene más celdas, y debajo de la tabla vale la última.
+    let last = byte_at(text, "| z |")
+    assert at_text(t, last + 5) == "2,0+1" && at_text(t, text.len()) == "2,0+1" && at_text(t, 9999) == "2,0+1"
+
+    for sample in [text, MIXED, MIXED.replace("\n", "\r\n"), "a | b\n-|-\n1 | 2", "|a|\n|-|"] {
+        assert t.parse(sample)
+        for row in 0..t.rows() {
+            for col in 0..t.columns() {
+                let c = t.cell(row, col)
+                if c.missing { continue }
+                for i in c.from..c.to + 1 {
+                    assert t.cell_at_offset(i) == .Some(CellPos { row, col, local_offset: i - c.from })
+                    assert t.snap(i) == i
+                }
+            }
+        }
+        for i in 0..sample.len() + 3 {
+            // Encajar dos veces no se mueve más, y nunca deja el cursor en una barra que separa.
+            assert t.snap(t.snap(i)) == t.snap(i)
+            let p = t.cell_at_offset(i) ?? CellPos { row: 99, col: 99, local_offset: 0 }
+            assert !t.cell(p.row, p.col).missing
+            assert t.snap(i) >= t.cell(p.row, p.col).from && t.snap(i) <= t.cell(p.row, p.col).end
+        }
+    }
+}
+
+test "el cursor y el clic van y vuelven en cada letra, con las tres alineaciones y acentos" {
+    let page = Mutex.new(Page.new())
+    provide { Typeset(page) } {
+        let t = TableLayout.new()
+        for width in [900.0f32, 200.0] {
+            for scale in [1.0f32, 1.25] {
+                for text in [MIXED, MIXED.replace("\n", "\r\n")] {
+                    assert t.parse(text)
+                    let bytes: [u8] = text
+                    let tried: u64 = 0
+                    for row in 0..t.rows() {
+                        for col in 0..t.columns() {
+                            let c = t.cell(row, col)
+                            for at in c.from..c.to + 1 {
+                                if (bytes[at] & 0xc0) == 0x80 { continue }
+                                let _ = t.set_focus(text, at, at, at, "")
+                                t.layout(text, width, scale)
+                                let r = t.caret_rect(text, at, "")
+                                let cell = t.cell_rect(row, col)
+                                assert r.x >= cell.x && r.x <= cell.x + cell.w && r.y >= cell.y && r.y + r.h <= cell.y + cell.h
+                                assert t.hit_offset(text, r.x, r.y + r.h / 2.0) == at
+                                assert t.hit_offset(text, r.x + 4.0, r.y + 1.0) == at || r.x + 4.0 >= cell.x + cell.w
+                                tried += 1
+                            }
+                        }
+                    }
+                    assert tried > 60
+                }
+            }
+        }
+    }
+    let _ = page.into_inner()
+}
+
+test "la alineación decide dónde empieza el texto de cada celda" {
+    let page = Mutex.new(Page.new())
+    provide { Typeset(page) } {
+        let text = "| Cabecera | Cabecera | Cabecera |\n|:--|:-:|--:|\n| ñé | ñé | ñé |\n"
+        let t = TableLayout.new()
+        assert t.parse(text) && t.cell_rect(0, 0) == Rect {} && t.cell_text_x(0, 0) == 0.0
+        t.layout(text, 720.0, 1.0)
+        assert t.cell_rect(0, 1) == Rect { x: 104.0, y: 0.0, w: 80.0, h: 42.0 }
+        assert t.cell_rect(1, 2) == Rect { x: 208.0, y: 42.0, w: 80.0, h: 34.0 }
+        assert [t.cell_text_x(1, k) for k in 0..3u64] == [0.0f32, 134.0, 268.0]
+        assert [t.cell_text_x(0, k) for k in 0..3u64] == [0.0f32, 104.0, 208.0]
+        for k in 0..3u64 {
+            let c = t.cell(1, k)
+            // `ñ` son dos bytes y una letra.
+            assert t.caret_rect(text, c.from, "") == Rect { x: t.cell_text_x(1, k), y: 46.0, w: 0.0, h: 26.0 }
+            assert t.caret_rect(text, c.from + 2, "").x == t.cell_text_x(1, k) + 10.0
+            assert t.hit_offset(text, t.cell_text_x(1, k) + 6.0, 50.0) == c.from + 2
+            // Fuera del texto, el extremo más cercano; fuera de la tabla, la celda más cercana.
+            assert t.hit_offset(text, t.lefts[k] + 79.0, 9000.0) == c.to
+            assert t.hit_offset(text, t.lefts[k], 9000.0) == c.from
+        }
+        assert t.hit_offset(text, -500.0, -500.0) == 2 && t.hit_offset(text, 9000.0, 9000.0) == t.cell(1, 2).to
+
+        // Partida en líneas, manda la primera.
+        let long = "| a |\n|:-:|\n| ${std.text.repeat("x", 15)} |\n"
+        assert t.parse(long)
+        t.layout(long, 100.0, 1.0)
+        assert t.cell_text_x(1, 0) == 0.0 && t.caret_rect(long, t.cell(1, 0).to, "").x == 75.0 && t.caret_rect(long, t.cell(1, 0).to, "").y == 72.0
+    }
+    let _ = page.into_inner()
+}
+
+test "solo la celda del cursor enseña marcadores, y solo los que toca" {
+    let page = Mutex.new(Page.new())
+    provide { Typeset(page) } {
+        let text = "| **a** | **b** y *c* |\n|---|---|\n| `d\\|e` | f\\|g |\n"
+        let t = TableLayout.new()
+        assert t.parse(text)
+        t.layout(text, 720.0, 1.0)
+        let still = [t.row_sum(text, r) for r in 0..2u64]
+        assert cell_seen(mut t, text, 0, 0) == "a" && cell_seen(mut t, text, 0, 1) == "b y c" && cell_seen(mut t, text, 1, 0) == "d|e" && cell_seen(mut t, text, 1, 1) == "f|g"
+
+        let b = byte_at(text, "b**")
+        assert t.set_focus(text, b, b, b, "")
+        assert cell_seen(mut t, text, 0, 0) == "a" && cell_seen(mut t, text, 0, 1) == "**b** y c" && cell_seen(mut t, text, 1, 0) == "d|e"
+        assert t.row_sum(text, 0) != still[0] && t.row_sum(text, 1) == still[1]
+        // Mover el cursor dentro del mismo tramo no cambia nada; en el texto llano se esconden.
+        assert !t.set_focus(text, b + 1, b + 1, b + 1, "")
+        let y = byte_at(text, " y ")
+        assert t.set_focus(text, y + 1, y + 1, y + 1, "") && cell_seen(mut t, text, 0, 1) == "b y c"
+        assert t.row_sum(text, 0) == still[0]
+        // Entre dos celdas sin nada que enseñar solo se mueve el resalte.
+        let g = byte_at(text, "g |")
+        assert !t.set_focus(text, g + 1, g + 1, g + 1, "")
+        // La selección también enseña.
+        assert t.set_focus(text, y, y, byte_at(text, "c*"), "") && cell_seen(mut t, text, 0, 1) == "**b** y *c*"
+        // Junto a una barra escapada se ve su `\`.
+        let bar = byte_at(text, "\\|g")
+        assert t.set_focus(text, bar, bar, bar, "") && cell_seen(mut t, text, 1, 1) == "f\\|g" && cell_seen(mut t, text, 0, 1) == "b y c"
+        assert t.clear_focus() && !t.clear_focus() && cell_seen(mut t, text, 1, 1) == "f|g"
+        assert [t.row_sum(text, r) for r in 0..2u64] == still
+
+        // Una celda ancha por sus marcadores ensancha su columna, y al salir vuelve.
+        let narrow = t.width()
+        let a = byte_at(text, "a**")
+        assert t.set_focus(text, a, a, a, "")
+        t.layout(text, 720.0, 1.0)
+        assert t.width() == narrow + 20.0
+    }
+    let _ = page.into_inner()
+}
+
+test "los espacios que se escriben al final de una celda mueven el cursor" {
+    let page = Mutex.new(Page.new())
+    provide { Typeset(page) } {
+        let text = "| a |\n|---|\n| b   |\n|   |\n"
+        let t = TableLayout.new()
+        assert t.parse(text)
+        let b = byte_at(text, "b")
+        for typed in 0..3u64 {
+            let at = b + 1 + typed
+            let _ = t.set_focus(text, at, at, at, "")
+            t.layout(text, 720.0, 1.0)
+            assert t.snap(at) == at && t.caret_rect(text, at, "").x == 10.0 + typed.to_f32() * 10.0
+            assert t.hit_offset(text, 500.0, 50.0) == at
+        }
+        let empty = t.cell(2, 0)
+        assert t.set_focus(text, empty.from + 1, empty.from + 1, empty.from + 1, "")
+        t.layout(text, 720.0, 1.0)
+        assert t.caret_rect(text, empty.from + 1, "").x == 10.0
+    }
+    let _ = page.into_inner()
+}
+
+test "la composición en curso se ve en su celda y no está en el archivo" {
+    let page = Mutex.new(Page.new())
+    provide { Typeset(page) } {
+        let text = "| a | b |\n|---|--:|\n| uno | ñu |\n"
+        let t = TableLayout.new()
+        assert t.parse(text)
+        let u = byte_at(text, "u |")
+        assert t.set_focus(text, u, u, u, "´é")
+        t.layout(text, 720.0, 1.0)
+        assert cell_seen(mut t, text, 1, 1) == "ñ´éu" && cell_seen(mut t, text, 1, 0) == "uno"
+        // El cursor va detrás de la composición, y pulsar en ella lleva a donde está.
+        let left = t.cell_text_x(1, 1)
+        assert t.caret_rect(text, u, "´é").x == left + 30.0
+        assert t.hit_offset(text, left + 20.0, 50.0) == u && t.hit_offset(text, left + 40.0, 50.0) == u + 1
+        let marked = [r for r in t.cell.runs if r.line_color == ARTERIAL && (r.flags & UNDERLINE) != 0]
+        assert marked.len() == 1 && marked[0].from == 2 && marked[0].to == 6
+        assert t.set_focus(text, u, u, u, "") && cell_seen(mut t, text, 1, 1) == "ñu"
+    }
+    let _ = page.into_inner()
+}
+
+test "la selección cubre parte de una celda o varias" {
+    let page = Mutex.new(Page.new())
+    provide { Typeset(page) } {
+        let text = "| aá | bb |\n|---|--:|\n| cccc | dñ |\n| e | f |\n"
+        let t = TableLayout.new()
+        assert t.parse(text)
+        let out: Vec<Rect> = []
+        t.selection_rects(text, 0, text.len(), mut out)
+        assert out.len() == 0
+        t.layout(text, 720.0, 1.0)
+        t.selection_rects(text, 3, 5, mut out)
+        assert out == [Rect { x: 10.0, y: 8.0, w: 10.0, h: 26.0 }]
+        out.clear()
+        // Desde la segunda celda de la cabecera hasta la `d`: cruza la línea de guiones sin dibujarla.
+        t.selection_rects(text, byte_at(text, "bb"), byte_at(text, "ñ |"), mut out)
+        assert out == [Rect { x: 64.0, y: 8.0, w: 20.0, h: 26.0 }, Rect { x: 0.0, y: 46.0, w: 40.0, h: 26.0 }, Rect { x: 64.0, y: 46.0, w: 10.0, h: 26.0 }]
+        out.clear()
+        t.selection_rects(text, 0, text.len(), mut out)
+        assert out.len() == 6
+        out.clear()
+        for (a, b) in [(4u64, 4u64), (5, 8), (13, 20)] { t.selection_rects(text, a, b, mut out) }
+        assert out.len() == 0
+    }
+    let _ = page.into_inner()
+}
+
+test "la celda activa lleva fondo de superficie y borde de coágulo de un píxel" {
+    provide { LetterShaper } {
+        let text = "|a|b|\n|-|-:|\n|1|22|\n|3|4|\n"
+        let t = TableLayout.new()
+        assert t.parse(text)
+        t.layout(text, 720.0, 1.0)
+        let plain: Vec<Draw> = []
+        t.emit(100.0, 200.0, mut plain)
+        assert [d for d in plain if d.color == 0x141312ff].len() == 0
+
+        let at = byte_at(text, "22")
+        assert !t.set_focus(text, at, at, at, "")
+        let draws: Vec<Draw> = []
+        t.emit_row(1, 100.0, 242.0, mut draws)
+        // La columna `b` empieza en 34 y mide 20; el resalte llega 12 px más allá por cada lado.
+        let box = Rect { x: 122.0, y: 242.0, w: 44.0, h: 34.0 }
+        assert draws[0].color == 0x141312ff && bounds(draws, 0x141312ff) == box
+        let edge = [d for d in draws if d.color == 0x7a1020ff]
+        assert edge.len() == 4 && bounds(edge, 0x7a1020ff) == box
+        for d in edge { assert d.w == 1.0 || d.h == 1.0 }
+        assert !covers(edge, 0x7a1020ff, 140.0, 260.0)
+        // Las demás filas quedan como estaban, y al salir también esta.
+        let other: Vec<Draw> = []
+        t.emit_row(2, 100.0, 276.0, mut other)
+        assert other.len() == 0
+        let _ = t.clear_focus()
+        let after: Vec<Draw> = []
+        t.emit(100.0, 200.0, mut after)
+        assert after.len() == plain.len()
+    }
+}
+
+test "Tab, Mayús+Tab y las flechas recorren las celdas" {
+    let t = TableLayout.new()
+    for text in [MIXED, MIXED.replace("\n", "\r\n"), "a | b\n-|-\n | 2\n3 | "] {
+        assert t.parse(text)
+        // De la primera a la última y vuelta, pasando por todas.
+        let stops: Vec<u64> = [t.cell(0, 0).from]
+        while t.next_cell(stops[stops.len() - 1]) is .Some(n) { stops.push(n) }
+        assert stops == [c.from for c in t.cells if !c.missing]
+        for i in 0..stops.len() { assert t.prev_cell(stops[i]) == (if i == 0 { .None } else { .Some(stops[i - 1]) }) }
+    }
+    assert t.parse(MIXED)
+    let last = t.cell(2, 2)
+    for i in last.from..MIXED.len() + 1 { assert t.next_cell(i) == .None }
+    // Desde cualquier sitio de una celda se va al mismo.
+    let mid = t.cell(1, 1)
+    for i in mid.from..mid.to + 1 {
+        assert t.next_cell(i) == .Some(t.cell(1, 2).from) && t.prev_cell(i) == .Some(t.cell(1, 0).from)
+        assert t.vertical_cell(i, false) == .Some(t.cell(0, 1).from) && t.vertical_cell(i, true) == .Some(t.cell(2, 1).from)
+    }
+    for col in 0..3u64 {
+        assert t.vertical_cell(t.cell(0, col).from, false) == .None && t.vertical_cell(t.cell(2, col).to, true) == .None
+    }
+    // Las celdas que faltan se saltan.
+    let short = "|a|b|c|\n|-|-|-|\n|1|\n|2|3|4|\n"
+    assert t.parse(short)
+    assert t.next_cell(byte_at(short, "1")) == .Some(byte_at(short, "2")) && t.prev_cell(byte_at(short, "2")) == .Some(byte_at(short, "1"))
+    assert t.vertical_cell(byte_at(short, "4"), false) == .Some(byte_at(short, "1"))
+}
+
+test "una fila vacía tiene las columnas justas y se puede escribir en ella" {
+    assert TableLayout.empty_row_markdown(0, false) == ""
+    assert TableLayout.empty_row_markdown(1, false) == "|  |\n"
+    assert TableLayout.empty_row_markdown(3, true) == "|  |  |  |\r\n"
+    let t = TableLayout.new()
+    for crlf in [false, true] {
+        let text = if crlf { MIXED.replace("\n", "\r\n") } else { MIXED.clone() }
+        assert t.parse(text)
+        let (rows, columns) = (t.rows(), t.columns())
+        let grown = "$text${TableLayout.empty_row_markdown(columns, crlf)}"
+        assert t.parse(grown) && t.rows() == rows + 1 && t.columns() == columns
+        for k in 0..columns { assert !t.cell(rows, k).missing && t.cell(rows, k).from == t.cell(rows, k).to }
+        // Lo que se teclea queda con un espacio a cada lado.
+        let at = t.cell(rows, 0).from
+        assert at == text.len() + 2
+        assert "${grown[0..at]}ñ${grown[at..grown.len()]}"[text.len()..].starts_with("| ñ |  |  |")
+    }
+}
+
+test "lo que se escribe en una celda no rompe las columnas" {
+    for (text, danger) in [("a", false), ("ñ é", false), ("", false), ("|", true), ("a|b", true), ("\\", true), ("a\nb", true), ("a\r", true)] {
+        assert TableLayout.guard_pipe(text) == danger
+    }
+    let out = std.bytes.Bytes.new()
+    for (source, at, text, want) in [
+        ("| a |", 3u64, "|", "\\|"), ("| a |", 3, "x|y", "x\\|y"), ("| a |", 3, "x\\|y", "x\\|y"), ("| a |", 3, "x\\\\|y", "x\\\\\\|y")
+        ("| a |", 3, "b\r\nc\nd", "b c d"), ("| a |", 3, "\\", "\\"), ("|a|", 2, "\\", "\\\\"), ("|a\\|b|", 3, "x", "x\\"), ("|a\\|b|", 2, "\\", "\\\\")
+        ("| a\\ |", 4, "|", "|"),
+    ] {
+        TableLayout.escape_into(source, at, text, mut out)
+        assert std.text.from_utf8_lossy(out) == want
+    }
+
+    // En cualquier sitio de cualquier celda, las demás quedan como estaban.
+    let t = TableLayout.new()
+    let after = TableLayout.new()
+    for base in ["|a|\\||c\\|d|\n|-|-|-|\n|| \\\\ |ñ\\|\\\\\\||\n|  | x | `p\\|q` |\n", MIXED.clone()] {
+        assert t.parse(base)
+        let bytes: [u8] = base
+        for typed in ["|", "\\", "||", "\\|", "\\\\|", "a\\", "\n", "x\r\n|", "ñ", "\\\\\\"] {
+            for at in 0..base.len() {
+                if (bytes[at] & 0xc0) == 0x80 || t.snap(at) != at { continue }
+                let p = t.cell_at_offset(at) ?? CellPos { row: 99, col: 99, local_offset: 0 }
+                TableLayout.escape_into(base, at, typed, mut out)
+                let now = "${base[0..at]}${std.text.from_utf8_lossy(out)}${base[at..base.len()]}"
+                assert after.parse(now) && after.rows() == t.rows() && after.columns() == t.columns()
+                for i in 0..t.cells.len() {
+                    if i == p.row * t.columns() + p.col { continue }
+                    let (was, is_now) = (t.cells[i], after.cells[i])
+                    assert !is_now.missing && base[was.start..was.end] == now[is_now.start..is_now.end]
+                }
+            }
+        }
+    }
+}
