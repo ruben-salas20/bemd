@@ -1,0 +1,608 @@
+/// Tablas, casillas, notas al pie, imágenes y colores del código. Son piezas sueltas: `scene` decide
+/// cuándo se usan.
+///
+/// Los offsets cuentan desde el principio del texto que recibe cada función.
+namespace bemd_render
+
+// ---- Código ----
+
+pub fn syntax_color(tone: bemd_core.SyntaxTone) -> u32 {
+    match tone {
+        .Plain => CODIGO
+        .Keyword => TONO_PALABRA_CLAVE
+        .TypeConst => TONO_TIPO
+        .String => TONO_CADENA
+        .Number => TONO_NUMERO
+        .Function => TONO_FUNCION
+        .Comment => TONO_COMENTARIO
+        .Added => TONO_ANADIDO
+        .Removed => TONO_QUITADO
+    }
+}
+
+/// Lo que no cubre ningún tramo se queda en el color de `para`: el del código o, en el
+/// frontmatter, el de los valores.
+pub fn syntax_runs(para: Para, spans: Vec<bemd_core.SyntaxSpan>, mut out: Vec<Run>) {
+    for s in spans {
+        let r = plain_run(para, s.start.to_u64(), s.end.to_u64(), if s.marker { MARCADOR } else { syntax_color(s.tone) })
+        if s.tone == .Comment { r.flags |= ITALIC }
+        out.push(r)
+    }
+}
+
+// ---- Notas al pie ----
+
+/// `Run.flags`: superíndice. Espejo de `BP_SUPER`.
+pub const SUPERSCRIPT: u32 = 16
+/// `InlineSpan.style`: el identificador de una nota. Va aparte de los bits de `bemd_core`.
+pub const FOOTNOTE: u32 = 64
+
+/// Una llamada `[^id]`, o el `[^id]:` que abre una definición.
+@derive(Copy, Eq, Show)
+pub struct FootnoteSpan {
+    pub from: u64
+    pub to: u64
+    pub id_from: u64
+    pub id_to: u64
+    pub definition: bool
+}
+
+/// La definición de una nota: más pequeña que el cuerpo.
+pub fn footnote_style() -> BlockStyle {
+    BlockStyle { para: Para { font: SERIF, size: 14.0, line: 22.0 }, before: 4.0, after: 4.0 }
+}
+
+/// La definición que abre `text`, con hasta tres espacios delante. `bemd_core` la da como párrafo o
+/// como referencia, según lo que lleve detrás.
+pub fn footnote_definition(text: [u8]) -> Option<FootnoteSpan> {
+    let i: u64 = 0
+    while i < text.len() && i < 3 && text[i] == ' ' { i += 1 }
+    if i + 1 >= text.len() || text[i] != '[' || text[i + 1] != '^' { return .None }
+    let to = i + 2
+    while to < text.len() && text[to] > ' ' && text[to] != '[' && text[to] != ']' { to += 1 }
+    if to == i + 2 || to + 1 >= text.len() || text[to] != ']' || text[to + 1] != ':' { return .None }
+    .Some(FootnoteSpan { from: i, to: to + 2, id_from: i + 2, id_to: to, definition: true })
+}
+
+/// Las notas de `text` en orden. `spans` son sus tramos según `InlineScanner`, que ya descarta lo que
+/// está dentro de código o escapado.
+pub fn footnotes(text: [u8], spans: Vec<bemd_core.InlineSpan>, mut out: Vec<FootnoteSpan>) {
+    out.clear()
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let _ = std.bytes.next_line(text, mut at)
+        let calls_from = start
+        if footnote_definition(text[start..at]) is .Some(d) {
+            out.push(FootnoteSpan { from: start + d.from, to: start + d.to, id_from: start + d.id_from, id_to: start + d.id_to, definition: true })
+            calls_from = start + d.to
+        }
+        while next < spans.len() && spans[next].start.to_u64() < at {
+            let open = spans[next]
+            next += 1
+            let from = open.start.to_u64()
+            let id = open.end.to_u64()
+            if from < calls_from || (open.style & bemd_core.MARKER) == 0 || id - from != 2 || text[from] != '[' || text[from + 1] != '^' { continue }
+            let to = std.bytes.find_byte(text, id, text.len(), ']')
+            if to < text.len() { out.push(FootnoteSpan { from, to: to + 1, id_from: id, id_to: to, definition: false }) }
+        }
+    }
+}
+
+/// Señala en `spans` los identificadores de `notes`, para que `rich_runs` los reconozca aunque
+/// después se quiten los corchetes.
+pub fn mark_footnotes(notes: Vec<FootnoteSpan>, mut spans: Vec<bemd_core.InlineSpan>) {
+    let n: u64 = 0
+    for s in mut spans {
+        while n < notes.len() && notes[n].id_to <= s.start.to_u64() { n += 1 }
+        if n == notes.len() { return }
+        if s.start.to_u64() >= notes[n].id_from && (s.style & bemd_core.MARKER) == 0 { s.style |= FOOTNOTE }
+    }
+}
+
+/// Como `inline_runs`, con los identificadores de nota en superíndice y sin subrayar.
+pub fn rich_runs(para: Para, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Run>) {
+    let base = out.len()
+    inline_runs(para, spans, mut out)
+    for i in 0..spans.len() {
+        if (spans[i].style & FOOTNOTE) == 0 { continue }
+        let r = plain_run(para, spans[i].start.to_u64(), spans[i].end.to_u64(), ENLACE)
+        out[base + i] = Run { size: para.size * 0.7, flags: r.flags | SUPERSCRIPT, ..r }
+    }
+}
+
+// ---- Casillas ----
+
+pub const CHECKBOX: f32 = 14.0
+const CHECKBOX_RADIUS: f32 = 2.0
+/// Distancia del texto del elemento al borde izquierdo de la casilla.
+const CHECKBOX_HANG: f32 = 24.0
+/// Un clic que se queda corto por poco también vale.
+const CHECKBOX_SLOP: f32 = 4.0
+
+/// `[ ]` o `[x]` al principio de un elemento de lista.
+@derive(Copy, Eq, Show)
+pub struct TaskCheckbox {
+    /// El byte entre corchetes, que es el único que cambia al alternar.
+    pub at: u64
+    /// Donde empieza el texto de la tarea.
+    pub text: u64
+    pub checked: bool
+}
+
+/// La casilla del elemento de lista que empieza en `item`, con su marcador: `- [ ] `, `1. [x] `.
+pub fn task_checkbox(item: [u8]) -> Option<TaskCheckbox> {
+    let end = std.bytes.find_byte(item, 0, item.len(), '\n')
+    let i = skip_spaces(item, 0, end)
+    if i == end { return .None }
+    let .Some(o) = opener_at(item, i, end) else { return .None }
+    let (gap, open) = indentation(item, i + o.len, end, 0)
+    // Con cinco espacios es código.
+    if gap > 4 || open + 3 >= end || item[open] != '[' || item[open + 2] != ']' || !is_blank(item[open + 3]) { return .None }
+    let c = item[open + 1]
+    if c != ' ' && c != 'x' && c != 'X' { return .None }
+    .Some(TaskCheckbox { at: open + 1, text: skip_spaces(item, open + 3, end), checked: c != ' ' })
+}
+
+/// Las casillas de un bloque de lista entero, también las de sus sublistas.
+pub fn task_checkboxes(list: [u8], mut out: Vec<TaskCheckbox>) {
+    out.clear()
+    let levels: Vec<u64> = []
+    let parts: Vec<Part> = []
+    split_list(list, list.len(), mut levels, mut parts)
+    for p in parts {
+        if p.mark == .None { continue }
+        if task_checkbox(list[p.from..p.from + p.len]) is .Some(t) {
+            out.push(TaskCheckbox { at: p.from + t.at, text: p.from + t.text, checked: t.checked })
+        }
+    }
+}
+
+/// El byte que hay que escribir en `at` para alternarla: `Document.splice(at, 1, [toggled])`.
+pub fn TaskCheckbox.toggled(t: TaskCheckbox) -> u8 { if t.checked { ' ' } else { 'x' } }
+
+/// El estilo del texto de la tarea.
+pub fn TaskCheckbox.para(t: TaskCheckbox, para: Para) -> Para { if t.checked { Para { color: CENIZA, ..para } } else { para } }
+
+/// Una casilla en pantalla.
+@derive(Copy)
+pub struct PlacedCheckbox {
+    pub task: TaskCheckbox
+    pub rect: Rect
+}
+
+/// `x` es donde empieza el texto del elemento e `y`, lo alto de su primera línea.
+pub fn TaskCheckbox.place(t: TaskCheckbox, x: f32, y: f32, scale: f32) -> PlacedCheckbox {
+    let side = std.f32.round(CHECKBOX * scale)
+    // Centrada, como la viñeta, en las letras minúsculas de una línea de 30.
+    PlacedCheckbox { task: t, rect: Rect { x: std.f32.round(x - CHECKBOX_HANG * scale), y: std.f32.round(y + 10.0 * scale), w: side, h: side } }
+}
+
+pub fn PlacedCheckbox.hit_checkbox(p: PlacedCheckbox, x: f32, y: f32) -> bool {
+    let slop = CHECKBOX_SLOP * p.rect.w / CHECKBOX
+    x >= p.rect.x - slop && x < p.rect.x + p.rect.w + slop && y >= p.rect.y - slop && y < p.rect.y + p.rect.h + slop
+}
+
+/// Vacía, solo el borde; hecha, llena y con la marca.
+pub fn PlacedCheckbox.emit(p: PlacedCheckbox, mut out: Vec<Draw>) {
+    let r = p.rect
+    let k = r.w / CHECKBOX
+    let side = r.w.to_u32()
+    let radius = std.f32.round(CHECKBOX_RADIUS * k).to_u32()
+    let border = std.num.max(std.f32.round(1.5 * k), 1.0).to_u32()
+    // Fila a fila, juntando las iguales: los rectángulos no tienen esquinas redondas.
+    let row: u32 = 0
+    while row < side {
+        let (outer, inner) = checkbox_row(row, side, radius, border, p.task.checked)
+        let end = row + 1
+        while end < side && checkbox_row(end, side, radius, border, p.task.checked) == (outer, inner) { end += 1 }
+        let y = r.y + row.to_f32()
+        let h = (end - row).to_f32()
+        if inner * 2 >= side {
+            out.push(Draw { color: CARMESI, x: r.x + outer.to_f32(), y, w: (side - outer * 2).to_f32(), h })
+        } else {
+            let w = (inner - outer).to_f32()
+            out.push(Draw { color: CARMESI, x: r.x + outer.to_f32(), y, w, h })
+            out.push(Draw { color: CARMESI, x: r.x + (side - inner).to_f32(), y, w, h })
+        }
+        row = end
+    }
+    if !p.task.checked { return }
+    // La marca baja hasta un punto y sube hasta otro: una columna por píxel.
+    let thick = std.num.max(std.f32.round(2.0 * k), 1.0)
+    let from = std.f32.round(3.0 * k)
+    let to = std.f32.round(11.0 * k)
+    while from < to {
+        let x = (from + 0.5) / k
+        let mid = if x < 6.0 { 7.0 + (x - 3.0) } else { 10.0 - (x - 6.0) * 1.2 }
+        out.push(Draw { color: HUESO_VIVO, x: r.x + from, y: r.y + std.f32.round(mid * k - thick / 2.0), w: 1.0, h: thick })
+        from += 1.0
+    }
+}
+
+/// Píxeles que se dejan a cada lado en la fila `row`: por fuera de la casilla y por fuera de su
+/// hueco. Sin hueco, el segundo es la mitad del lado.
+priv fn checkbox_row(row: u32, side: u32, radius: u32, border: u32, full: bool) -> (u32, u32) {
+    let near = std.num.min(row, side - 1 - row)
+    let outer = corner_inset(near, radius)
+    if full || near < border { return (outer, (side + 1) / 2) }
+    (outer, border + corner_inset(near - border, radius.saturating_sub(border)))
+}
+
+/// Lo que una esquina de radio `radius` quita a la fila `row`, contada desde el borde.
+priv fn corner_inset(row: u32, radius: u32) -> u32 {
+    if row >= radius { return 0 }
+    let r = radius.to_f32()
+    let d = r - row.to_f32() - 0.5
+    std.f32.round(r - std.f32.sqrt(r * r - d * d)).to_u32()
+}
+
+// ---- Imágenes ----
+
+/// `Draw.page` desde aquí en adelante es la imagen `page - IMAGE_PAGE`. Espejo de `BP_IMAGE_PAGE`.
+pub const IMAGE_PAGE: i32 = 1000
+
+/// Lo que ocupa una imagen en píxeles físicos: un píxel suyo es uno lógico, y si pasa de `width`
+/// (físico) se reduce entera.
+pub fn image_size(pixels_w: u32, pixels_h: u32, width: f32, scale: f32) -> (f32, f32) {
+    if pixels_w == 0 || pixels_h == 0 { return (0.0, 0.0) }
+    let w = std.num.min(pixels_w.to_f32() * scale, width)
+    (std.num.max(std.f32.round(w), 1.0), std.num.max(std.f32.round(w * pixels_h.to_f32() / pixels_w.to_f32()), 1.0))
+}
+
+pub fn image_draw(id: i32, x: f32, y: f32, w: f32, h: f32) -> Draw {
+    Draw { page: IMAGE_PAGE + id, x: std.f32.round(x), y: std.f32.round(y), w, h }
+}
+
+// ---- Tablas ----
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+/// Los bytes de una celda, sin los espacios de alrededor. Vacía si `from == to`.
+@derive(Copy, Eq, Show)
+pub struct TableCell {
+    pub from: u64
+    pub to: u64
+}
+
+/// Entre el texto de dos columnas.
+const TABLE_GAP: f32 = 24.0
+/// Sitio mínimo para el texto de una columna.
+const TABLE_MIN: f32 = 24.0
+
+/// Una tabla GFM y su reparto en píxeles físicos, desde su esquina superior izquierda. La fila 0 es
+/// la cabecera. Primero `parse`, después `layout`, y entonces se puede dibujar.
+pub struct TableLayout {
+    pub aligns: Vec<Align>
+    /// Por filas, todas con `aligns.len()` celdas.
+    pub cells: Vec<TableCell>
+    /// Donde empieza el texto de cada columna y lo que mide.
+    priv lefts: Vec<f32>
+    priv widths: Vec<f32>
+    /// Lo alto de cada fila, y al final el alto de la tabla.
+    priv tops: Vec<f32>
+    /// Fondos del código en línea.
+    priv fills: Vec<Rect>
+    priv scale: f32
+    // Memoria reutilizada.
+    priv cell: CellText
+}
+
+/// Lo que hace falta para componer una celda.
+priv struct CellText {
+    text: std.bytes.Bytes
+    scanner: bemd_core.InlineScanner
+    spans: Vec<bemd_core.InlineSpan>
+    notes: Vec<FootnoteSpan>
+    fragments: Fragments
+    hide: Vec<Cut>
+    runs: Vec<Run>
+    rects: Vec<Rect>
+    starts: Vec<u32>
+    /// Por línea, lo que la separa de la izquierda de su columna.
+    shifts: Vec<f32>
+}
+
+pub fn TableLayout.new() -> TableLayout {
+    TableLayout {
+        aligns: [], cells: [], lefts: [], widths: [], tops: [], fills: [], scale: 1.0
+        cell: CellText {
+            text: std.bytes.Bytes.new(), scanner: bemd_core.InlineScanner.new(), spans: [], notes: [], fragments: Fragments.new()
+            hide: [], runs: [], rects: [], starts: [], shifts: []
+        }
+    }
+}
+
+pub fn TableLayout.columns(t: TableLayout) -> u64 { t.aligns.len() }
+pub fn TableLayout.rows(t: TableLayout) -> u64 { if t.aligns.len() == 0 { 0 } else { t.cells.len() / t.aligns.len() } }
+pub fn TableLayout.cell(t: TableLayout, row: u64, column: u64) -> TableCell { t.cells[row * t.aligns.len() + column] }
+
+/// Lee un bloque `Table` de `bemd_core`. Falso, y vacía, si no es una tabla. Como manda GFM, a una fila
+/// corta le faltan celdas vacías y a una larga le sobran.
+pub fn TableLayout.parse(mut t: TableLayout, text: [u8]) -> bool {
+    t.aligns.clear()
+    t.cells.clear()
+    t.lefts.clear()
+    t.widths.clear()
+    t.tops.clear()
+    t.fills.clear()
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if skip_spaces(text, start, end) == end { break }
+        let first = t.cells.len()
+        split_row(text, start, end, mut t.cells)
+        if line == 1 {
+            for i in first..t.cells.len() {
+                let mark = t.cells[i]
+                let left = mark.from < mark.to && text[mark.from] == ':'
+                let right = mark.to > mark.from + 1 && text[mark.to - 1] == ':'
+                let from = if left { mark.from + 1 } else { mark.from }
+                let to = if right { mark.to - 1 } else { mark.to }
+                let dashes = from < to
+                for k in from..to { if text[k] != '-' { dashes = false } }
+                if !dashes { break }
+                t.aligns.push(if left && right { .Center } else if right { .Right } else { .Left })
+            }
+            let same = t.aligns.len() == first && t.cells.len() == first * 2
+            t.cells.truncate(first)
+            if !same || first == 0 { break }
+        } else if line > 1 {
+            let want = first + t.aligns.len()
+            t.cells.truncate(want)
+            while t.cells.len() < want { t.cells.push(TableCell { from: end, to: end }) }
+        }
+        line += 1
+    }
+    if line >= 2 { return true }
+    t.aligns.clear()
+    t.cells.clear()
+    false
+}
+
+/// Añade las celdas de una línea. Un `\|` no separa, tampoco dentro de código.
+priv fn split_row(text: [u8], start: u64, end: u64, mut out: Vec<TableCell>) {
+    let from = skip_spaces(text, start, end)
+    if from < end && text[from] == '|' { from += 1 }
+    let i = from
+    while i < end {
+        if text[i] == '\\' {
+            i = std.num.min(i + 2, end)
+            continue
+        }
+        if text[i] == '|' {
+            out.push(trimmed(text, from, i))
+            from = i + 1
+        }
+        i += 1
+    }
+    let last = trimmed(text, from, end)
+    if last.from < last.to { out.push(last) }
+}
+
+priv fn trimmed(text: [u8], from: u64, to: u64) -> TableCell {
+    let start = skip_spaces(text, from, to)
+    let end = to
+    while end > start && is_blank(text[end - 1]) { end -= 1 }
+    TableCell { from: start, to: end }
+}
+
+/// Deja en `out` lo que se lee en una celda, sin la barra de `\|`.
+pub fn TableCell.copy_into(c: TableCell, text: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    for i in c.from..c.to {
+        if text[i] == '\\' && i + 1 < c.to && text[i + 1] == '|' { continue }
+        out.push_byte(text[i])
+    }
+    normalize(mut out.slice_mut(0, out.len()), false)
+}
+
+/// El estilo de la cabecera y el de las demás filas.
+pub fn table_para(header: bool) -> Para {
+    if header { Para { font: SANS, size: 12.5, line: 26.0, flags: BOLD } } else { Para { font: SERIF, size: 16.0, line: 26.0 } }
+}
+
+/// Lo que separa el texto de una fila de sus bordes, arriba y abajo.
+priv fn table_pad(header: bool) -> f32 { if header { 8.0 } else { 4.0 } }
+
+/// Compone una celda en `SLOT_LEAF`, con los marcadores ocultos. `width` 0 no parte líneas.
+priv fn CellText.shape(mut c: CellText, source: [u8], cell: TableCell, header: bool, scale: f32, width: f32) -> Extent needs { Shaper } {
+    let para = table_para(header).scaled(scale, width)
+    cell.copy_into(source, mut c.text)
+    c.scanner.scan_leaf(c.text, mut c.spans)
+    footnotes(c.text, c.spans, mut c.notes)
+    // Al principio de una celda, `[^1]:` es una llamada y dos puntos.
+    for n in mut c.notes { n.definition = false }
+    mark_footnotes(c.notes, mut c.spans)
+    c.fragments.read(c.text, c.spans)
+    c.hide.clear()
+    c.fragments.hidden(c.spans, mut c.hide)
+    fold_spans(c.hide, mut c.spans)
+    fold_text(c.hide, mut c.text)
+    c.runs.clear()
+    rich_runs(para, c.spans, mut c.runs)
+    Shaper.shape(SLOT_LEAF, c.text, c.runs, para)
+}
+
+/// Mide lo que hay que mover cada línea de la celda recién compuesta para alinearla en `width`.
+priv fn CellText.align(mut c: CellText, extent: Extent, align: Align, width: f32) needs { Shaper } {
+    c.shifts.clear()
+    if align != .Left && extent.lines > 1 { Shaper.lines(SLOT_LEAF, extent.lines, mut c.starts) }
+    for i in 0..extent.lines.to_u64() {
+        let used = extent.width.to_f32()
+        if align != .Left && extent.lines > 1 && i < c.starts.len() {
+            let from = c.starts[i].to_u64()
+            let to = if i + 1 < c.starts.len() { c.starts[i + 1].to_u64() } else { c.text.len() }
+            while to > from && is_blank(c.text.byte(to - 1)) { to -= 1 }
+            c.rects.clear()
+            if from < to { Shaper.range_rects(SLOT_LEAF, from.to_u32(), to.to_u32(), mut c.rects) }
+            used = 0.0
+            for r in c.rects { used = std.num.max(used, r.x + r.w) }
+        }
+        let room = std.num.max(width - used, 0.0)
+        c.shifts.push(match align {
+            .Left => 0.0
+            .Center => std.f32.round(room / 2.0)
+            .Right => std.f32.round(room)
+        })
+    }
+}
+
+/// Reparte `width` píxeles físicos entre las columnas y mide las filas. Si todo cabe, cada columna
+/// mide lo que su celda más ancha; si no, ceden las que pasan de su parte. `source` es el texto que
+/// leyó `parse`. Compone cada celda una vez, y otra si no cabe en su columna.
+pub fn TableLayout.layout(mut t: TableLayout, source: [u8], width: f32, scale: f32) needs { Shaper } {
+    t.scale = scale
+    t.lefts.clear()
+    t.widths.clear()
+    t.tops.clear()
+    t.fills.clear()
+    let columns = t.columns()
+    if columns == 0 { return }
+    let natural: Vec<f32> = []
+    for _ in 0..columns { t.widths.push(0.0) }
+    for i in 0..t.cells.len() {
+        let w = t.cell.shape(source, t.cells[i], i < columns, scale, 0.0).width.to_f32()
+        natural.push(w)
+        t.widths[i % columns] = std.num.max(t.widths[i % columns], w)
+    }
+    let gap = std.f32.round(TABLE_GAP * scale)
+    share_width(mut t.widths, width - gap * (columns - 1).to_f32(), std.f32.round(TABLE_MIN * scale))
+    let x: f32 = 0.0
+    for w in t.widths {
+        t.lefts.push(x)
+        x += w + gap
+    }
+
+    let y: f32 = 0.0
+    for row in 0..t.rows() {
+        t.tops.push(y)
+        let header = row == 0
+        let pad = std.f32.round(table_pad(header) * scale)
+        let line = std.f32.round(table_para(header).line * scale)
+        let height = line
+        for k in 0..columns {
+            let i = row * columns + k
+            let wraps = natural[i] > t.widths[k]
+            if wraps || t.has_code(source, i) {
+                let extent = t.cell.shape(source, t.cells[i], header, scale, if wraps { t.widths[k] } else { 0.0 })
+                height = std.num.max(height, extent.height.to_f32())
+                t.collect_fills(extent, k, y + pad, line)
+            }
+        }
+        y += height + pad * 2.0
+    }
+    t.tops.push(y)
+}
+
+priv fn TableLayout.has_code(t: TableLayout, source: [u8], index: u64) -> bool {
+    let c = t.cells[index]
+    std.bytes.find_byte(source, c.from, c.to, '`') < c.to
+}
+
+/// Los fondos del código de la celda que está en `SLOT_LEAF`.
+priv fn TableLayout.collect_fills(mut t: TableLayout, extent: Extent, column: u64, top: f32, line: f32) needs { Shaper } {
+    t.cell.align(extent, t.aligns[column], t.widths[column])
+    for n in 0..t.cell.spans.len() {
+        let s = t.cell.spans[n]
+        if (s.style & bemd_core.CODE) == 0 { continue }
+        t.cell.rects.clear()
+        Shaper.range_rects(SLOT_LEAF, s.start, s.end, mut t.cell.rects)
+        for r in t.cell.rects {
+            let row = std.num.min((r.y / line).to_u64(), t.cell.shifts.len() - 1)
+            t.fills.push(Rect { x: t.lefts[column] + t.cell.shifts[row] + r.x, y: top + r.y, w: r.w, h: r.h })
+        }
+    }
+}
+
+/// Recorta `widths` para que sumen `room` como mucho. Las que piden menos que su parte se quedan
+/// como están y las demás se reparten lo que sobra. Ninguna baja de `least`, aunque no quepan.
+priv fn share_width(mut widths: Vec<f32>, room: f32, least: f32) {
+    let total: f32 = 0.0
+    for w in widths { total += w }
+    if total <= room { return }
+    let open = widths.len()
+    let share = std.f32.floor(room / open.to_f32())
+    loop {
+        let rest = room
+        let wide: u64 = 0
+        for w in widths { if w <= share { rest -= w } else { wide += 1 } }
+        if wide == open || wide == 0 { break }
+        open = wide
+        share = std.f32.floor(rest / open.to_f32())
+    }
+    for w in mut widths { if w > share { w = std.num.max(share, std.num.min(w, least)) } }
+}
+
+pub fn TableLayout.height(t: TableLayout) -> f32 { if t.tops.len() == 0 { 0.0 } else { t.tops[t.tops.len() - 1] } }
+
+/// Ancho del dibujo: el de sus columnas, no el de la página.
+pub fn TableLayout.width(t: TableLayout) -> f32 {
+    let n = t.lefts.len()
+    if n == 0 { 0.0 } else { t.lefts[n - 1] + t.widths[n - 1] }
+}
+
+pub fn TableLayout.row_top(t: TableLayout, row: u64) -> f32 { t.tops[row] }
+pub fn TableLayout.row_height(t: TableLayout, row: u64) -> f32 { t.tops[row + 1] - t.tops[row] }
+
+/// La celda que hay bajo el punto, o la más cercana.
+pub fn TableLayout.cell_at(t: TableLayout, x: f32, y: f32) -> Option<TableCell> {
+    if t.tops.len() == 0 { return .None }
+    let row: u64 = 0
+    while row + 1 < t.rows() && y >= t.tops[row + 1] { row += 1 }
+    let column: u64 = 0
+    while column + 1 < t.columns() && x >= t.border(column + 1) { column += 1 }
+    .Some(t.cell(row, column))
+}
+
+/// A mitad de camino entre el texto de una columna y el de la anterior.
+priv fn TableLayout.border(t: TableLayout, column: u64) -> f32 { t.lefts[column] - std.f32.round(TABLE_GAP * t.scale / 2.0) }
+
+/// Las líneas y los fondos de código, que van debajo del texto. `(x, y)` es la esquina de la tabla.
+pub fn TableLayout.emit(t: TableLayout, x: f32, y: f32, mut out: Vec<Draw>) {
+    let k = t.scale
+    let thick = std.num.max(std.f32.round(k), 1.0)
+    // Debajo de la cabecera y entre filas; la última no lleva.
+    for row in 0..t.rows().saturating_sub(1) {
+        out.push(Draw { color: if row == 0 { COAGULO } else { LINEA }, x, y: y + t.tops[row + 1] - thick, w: t.width(), h: thick })
+    }
+    if t.rows() == 1 { out.push(Draw { color: COAGULO, x, y: y + t.height() - thick, w: t.width(), h: thick }) }
+    for f in t.fills {
+        out.push(Draw {
+            color: SUPERFICIE_ALTA, x: std.f32.round(x + f.x - 3.0 * k), y: std.f32.round(y + f.y + 4.0 * k)
+            w: std.f32.round(f.w + 6.0 * k), h: std.f32.round(f.h - 7.0 * k)
+        })
+    }
+}
+
+/// Pinta el texto de una fila en una franja del atlas de `row_height` de alto y `width` de ancho, la
+/// del atlas. Se dibuja `PAD` a la izquierda de la tabla, como las demás franjas. Usa `SLOT_LEAF`.
+pub fn TableLayout.paint_row(mut t: TableLayout, source: [u8], row: u64, page: u32, y: u32, width: u32) needs { Shaper, Painter } {
+    let header = row == 0
+    let pad = std.f32.round(PAD * t.scale)
+    let inset = std.f32.round(table_pad(header) * t.scale).to_u32()
+    let line = std.f32.round(table_para(header).line * t.scale).to_u32()
+    let height = t.row_height(row).to_u32()
+    let columns = t.columns()
+    for k in 0..columns {
+        // Las celdas cubren la franja entera, para no dejar restos de lo que hubiera antes.
+        let from = if k == 0 { 0 } else { (pad + t.border(k)).to_u32() }
+        let to = if k + 1 == columns { width } else { std.num.min((pad + t.border(k + 1)).to_u32(), width) }
+        if from >= to { return }
+        let extent = t.cell.shape(source, t.cell(row, k), header, t.scale, 0.0)
+        if extent.width.to_f32() > t.widths[k] { extent = t.cell.shape(source, t.cell(row, k), header, t.scale, t.widths[k]) }
+        t.cell.align(extent, t.aligns[k], t.widths[k])
+        // Más allá del texto no hay nada que pintar: borra.
+        Painter.paint(SLOT_LEAF, 0.0, extent.height + line * 2, to - from, height)
+        Painter.upload(page, from, y, to - from, height)
+        for i in 0..extent.lines {
+            let shift = t.cell.shifts[i.to_u64()]
+            Painter.paint(SLOT_LEAF, pad + t.lefts[k] - from.to_f32() + shift, i * line, to - from, line)
+            Painter.upload(page, from, y + inset + i * line, to - from, line)
+        }
+    }
+}
