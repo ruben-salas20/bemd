@@ -357,11 +357,55 @@ pub fn image_draw(id: i32, x: f32, y: f32, w: f32, h: f32) -> Draw {
 @derive(Copy, Eq, Show)
 pub enum Align { Left, Center, Right }
 
-/// Los bytes de una celda, sin los espacios de alrededor. Vacía si `from == to`.
+/// Los bytes de una celda, sin los espacios de alrededor. Vacía si `from == to`: entonces `from` es
+/// donde se escribe, detrás del primer espacio si lo hay.
 @derive(Copy, Eq, Show)
 pub struct TableCell {
     pub from: u64
     pub to: u64
+    /// Todo lo que hay entre sus dos barras, con los espacios.
+    pub start: u64
+    pub end: u64
+    /// No está en el archivo: su fila es corta. Se dibuja vacía y el cursor no entra en ella.
+    pub missing: bool = false
+}
+
+/// Un sitio de la tabla: la celda y los bytes desde su `from`.
+@derive(Copy, Eq, Show)
+pub struct CellPos {
+    pub row: u64
+    pub col: u64
+    pub local_offset: u64
+}
+
+/// Los bytes de una fila, sin su salto de línea.
+@derive(Copy)
+priv struct RowSpan {
+    from: u64
+    to: u64
+}
+
+/// Qué enseña una celda: los marcadores que toca `[lo, hi]`, si está abierta. La composición en curso
+/// va en `caret`.
+@derive(Copy)
+priv struct Look {
+    open: bool = false
+    lo: u64 = 0
+    hi: u64 = 0
+    caret: u64 = 0
+}
+
+/// La celda del cursor.
+priv struct TableFocus {
+    on: bool = false
+    /// En `cells`.
+    index: u64 = 0
+    /// Hasta donde se ve: los espacios del final cuentan si el cursor está detrás.
+    to: u64 = 0
+    look: Look = Look {}
+    preedit: std.bytes.Bytes
+    /// Huella de lo que se ve, o 0 si es lo mismo que sin el cursor.
+    sum: u64 = 0
 }
 
 /// Entre el texto de dos columnas.
@@ -375,11 +419,15 @@ pub struct TableLayout {
     pub aligns: Vec<Align>
     /// Por filas, todas con `aligns.len()` celdas.
     pub cells: Vec<TableCell>
+    priv lines: Vec<RowSpan>
+    priv focus: TableFocus
     /// Donde empieza el texto de cada columna y lo que mide.
     priv lefts: Vec<f32>
     priv widths: Vec<f32>
     /// Lo alto de cada fila, y al final el alto de la tabla.
     priv tops: Vec<f32>
+    /// Por celda, donde empieza su primera línea ya alineada.
+    priv texts: Vec<f32>
     /// Fondos del código en línea.
     priv fills: Vec<Rect>
     priv scale: f32
@@ -402,14 +450,20 @@ priv struct CellText {
     starts: Vec<u32>
     /// Por línea, lo que la separa de la izquierda de su columna.
     shifts: Vec<f32>
+    /// Cómo se leyó.
+    look: Look
+    /// La composición en curso, dentro de `text`.
+    extra_at: u64
+    extra_len: u64
 }
 
 pub fn TableLayout.new() -> TableLayout {
     TableLayout {
-        aligns: [], cells: [], lefts: [], widths: [], tops: [], fills: [], scale: 1.0
+        aligns: [], cells: [], lines: [], focus: TableFocus { preedit: std.bytes.Bytes.new() }
+        lefts: [], widths: [], tops: [], texts: [], fills: [], scale: 1.0
         cell: CellText {
             text: std.bytes.Bytes.new(), scanner: bemd_core.InlineScanner.new(), spans: [], notes: [], fragments: Fragments.new()
-            hide: [], bars: [], runs: [], rects: [], starts: [], shifts: []
+            hide: [], bars: [], runs: [], rects: [], starts: [], shifts: [], look: Look {}, extra_at: 0, extra_len: 0
         }
     }
 }
@@ -419,14 +473,17 @@ pub fn TableLayout.rows(t: TableLayout) -> u64 { if t.aligns.len() == 0 { 0 } el
 pub fn TableLayout.cell(t: TableLayout, row: u64, column: u64) -> TableCell { t.cells[row * t.aligns.len() + column] }
 
 /// Lee un bloque `Table` de `bemd_core`. Falso, y vacía, si no es una tabla. Como manda GFM, a una fila
-/// corta le faltan celdas vacías y a una larga le sobran.
+/// corta le faltan celdas vacías y a una larga le sobran. Quita el foco de `set_focus`.
 pub fn TableLayout.parse(mut t: TableLayout, text: [u8]) -> bool {
     t.aligns.clear()
     t.cells.clear()
+    t.lines.clear()
     t.lefts.clear()
     t.widths.clear()
     t.tops.clear()
+    t.texts.clear()
     t.fills.clear()
+    let _ = t.clear_focus()
     let at: u64 = 0
     let line: u64 = 0
     while at < text.len() {
@@ -435,6 +492,7 @@ pub fn TableLayout.parse(mut t: TableLayout, text: [u8]) -> bool {
         if skip_spaces(text, start, end) == end { break }
         let first = t.cells.len()
         split_row(text, start, end, mut t.cells)
+        if line != 1 { t.lines.push(RowSpan { from: start, to: end }) }
         if line == 1 {
             for i in first..t.cells.len() {
                 let mark = t.cells[i]
@@ -453,13 +511,15 @@ pub fn TableLayout.parse(mut t: TableLayout, text: [u8]) -> bool {
         } else if line > 1 {
             let want = first + t.aligns.len()
             t.cells.truncate(want)
-            while t.cells.len() < want { t.cells.push(TableCell { from: end, to: end }) }
+            // En una fila sin ninguna celda se puede escribir la primera.
+            while t.cells.len() < want { t.cells.push(TableCell { from: end, to: end, start: end, end, missing: t.cells.len() > first }) }
         }
         line += 1
     }
     if line >= 2 { return true }
     t.aligns.clear()
     t.cells.clear()
+    t.lines.clear()
     false
 }
 
@@ -485,9 +545,13 @@ priv fn split_row(text: [u8], start: u64, end: u64, mut out: Vec<TableCell>) {
 
 priv fn trimmed(text: [u8], from: u64, to: u64) -> TableCell {
     let start = skip_spaces(text, from, to)
+    if start == to {
+        let at = std.num.min(from + 1, to)
+        return TableCell { from: at, to: at, start: from, end: to }
+    }
     let end = to
     while end > start && is_blank(text[end - 1]) { end -= 1 }
-    TableCell { from: start, to: end }
+    TableCell { from: start, to: end, start: from, end: to }
 }
 
 /// Deja en `out` lo que se lee en una celda, sin la barra de `\|`.
@@ -508,9 +572,14 @@ pub fn table_para(header: bool) -> Para {
 /// Lo que separa el texto de una fila de sus bordes, arriba y abajo.
 priv fn table_pad(header: bool) -> f32 { if header { 8.0 } else { 4.0 } }
 
-/// Lee lo que se ve de una celda, con los marcadores ocultos.
-priv fn read_cell(mut c: CellText, source: [u8], cell: TableCell) {
-    cell.copy_into(source, mut c.text)
+/// Lee lo que se ve de una celda. Fuera de lo que toca `look`, con los marcadores ocultos.
+priv fn read_cell(mut c: CellText, source: [u8], cell: TableCell, look: Look = Look {}, preedit: [u8] = "") {
+    c.look = look
+    c.extra_at = 0
+    c.extra_len = 0
+    c.text.clear()
+    for i in cell.from..cell.to { if !look.hides_bar(source, cell, i) { c.text.push_byte(source[i]) } }
+    normalize(mut c.text.slice_mut(0, c.text.len()), false)
     c.scanner.scan_leaf(c.text, mut c.spans)
     footnotes(c.text, c.spans, mut c.notes)
     // Al principio de una celda, `[^1]:` es una llamada y dos puntos.
@@ -518,28 +587,55 @@ priv fn read_cell(mut c: CellText, source: [u8], cell: TableCell) {
     mark_footnotes(c.notes, mut c.spans)
     c.fragments.read(c.text, c.spans)
     c.hide.clear()
+    if look.open { c.fragments.reveal(map_cell(mut c, source, cell), true, look.lo, look.hi) }
     c.fragments.hidden(c.spans, mut c.hide)
     fold_spans(c.hide, mut c.spans)
     fold_text(c.hide, mut c.text)
+    if preedit.len() > 0 { c.insert(map_cell(mut c, source, cell).to_visible(look.caret), preedit) }
+}
+
+/// En `i` está la `\` de un `\|`, y no se ve.
+priv fn Look.hides_bar(l: Look, source: [u8], cell: TableCell, i: u64) -> bool {
+    source[i] == '\\' && i + 1 < cell.to && source[i + 1] == '|' && !(l.open && l.lo <= i + 2 && l.hi >= i)
+}
+
+/// Mete la composición en curso en `at`, un byte del texto visible.
+priv fn CellText.insert(mut c: CellText, at: u64, preedit: [u8]) {
+    let n = c.text.len()
+    c.text.push_bytes(preedit)
+    c.text.copy_within(at + preedit.len(), at, n - at)
+    c.text.copy_from_slice(at, preedit, 0, preedit.len())
+    normalize(mut c.text.slice_mut(at, at + preedit.len()), false)
+    let extra = preedit.len().to_u32()
+    for s in mut c.spans {
+        if s.start.to_u64() >= at { s.start += extra }
+        if s.end.to_u64() > at { s.end += extra }
+    }
+    c.extra_at = at
+    c.extra_len = preedit.len()
 }
 
 /// Correspondencia entre la celda recién leída y `source`, contando desde el principio de este.
 priv fn map_cell(mut c: CellText, source: [u8], cell: TableCell) -> TextMap {
     c.bars.clear()
     for i in cell.from..cell.to {
-        if source[i] == '\\' && i + 1 < cell.to && source[i + 1] == '|' { c.bars.push(Cut { at: i - cell.from, len: 1, inline: true }) }
+        if c.look.hides_bar(source, cell, i) { c.bars.push(Cut { at: i - cell.from, len: 1, inline: true }) }
     }
-    let map = TextMap { hidden: cell.from, shown: c.text.len() }
+    let map = TextMap { hidden: cell.from, shown: c.text.len() - c.extra_len, extra_at: c.extra_at, extra_len: c.extra_len }
     merge_cuts(c.bars, c.hide, mut map.cuts)
     map
 }
 
 /// Compone una celda en `SLOT_LEAF`. `width` 0 no parte líneas.
-priv fn CellText.shape(mut c: CellText, source: [u8], cell: TableCell, header: bool, scale: f32, width: f32) -> Extent needs { Shaper } {
+priv fn CellText.shape(mut c: CellText, source: [u8], cell: TableCell, look: Look, preedit: [u8], header: bool, scale: f32, width: f32) -> Extent needs { Shaper } {
     let para = table_para(header).scaled(scale, width)
-    read_cell(mut c, source, cell)
+    read_cell(mut c, source, cell, look, preedit)
     c.runs.clear()
     rich_runs(para, c.spans, mut c.runs)
+    if c.extra_len > 0 {
+        let r = plain_run(para, c.extra_at, c.extra_at + c.extra_len, HUESO_VIVO)
+        c.runs.push(Run { flags: r.flags | UNDERLINE, line_color: ARTERIAL, ..r })
+    }
     Shaper.shape(SLOT_LEAF, c.text, c.runs, para)
 }
 
@@ -558,30 +654,44 @@ priv fn CellText.align(mut c: CellText, extent: Extent, align: Align, width: f32
             used = 0.0
             for r in c.rects { used = std.num.max(used, r.x + r.w) }
         }
-        let room = std.num.max(width - used, 0.0)
-        c.shifts.push(match align {
-            .Left => 0.0
-            .Center => std.f32.round(room / 2.0)
-            .Right => std.f32.round(room)
-        })
+        c.shifts.push(align_shift(align, width - used))
     }
+}
+
+/// Lo que se mueve una línea a la que le sobran `room` píxeles.
+priv fn align_shift(align: Align, room: f32) -> f32 {
+    match align {
+        .Left => 0.0
+        .Center => std.f32.round(std.num.max(room, 0.0) / 2.0)
+        .Right => std.f32.round(std.num.max(room, 0.0))
+    }
+}
+
+/// Compone una celda en `SLOT_LEAF`, partida solo si no cabe en `width`, y la alinea.
+priv fn CellText.fit(mut c: CellText, source: [u8], cell: TableCell, look: Look, preedit: [u8], header: bool, scale: f32, align: Align, width: f32) -> Extent needs { Shaper } {
+    let extent = c.shape(source, cell, look, preedit, header, scale, 0.0)
+    if extent.width.to_f32() > width { extent = c.shape(source, cell, look, preedit, header, scale, width) }
+    c.align(extent, align, width)
+    extent
 }
 
 /// Reparte `width` píxeles físicos entre las columnas y mide las filas. Si todo cabe, cada columna
 /// mide lo que su celda más ancha; si no, ceden las que pasan de su parte. `source` es el texto que
-/// leyó `parse`. Compone cada celda una vez, y otra si no cabe en su columna.
+/// leyó `parse`. Compone cada celda una vez, y otra si no cabe en su columna. La celda de `set_focus`
+/// se mide con lo que enseña.
 pub fn TableLayout.layout(mut t: TableLayout, source: [u8], width: f32, scale: f32) needs { Shaper } {
     t.scale = scale
     t.lefts.clear()
     t.widths.clear()
     t.tops.clear()
+    t.texts.clear()
     t.fills.clear()
     let columns = t.columns()
     if columns == 0 { return }
     let natural: Vec<f32> = []
     for _ in 0..columns { t.widths.push(0.0) }
     for i in 0..t.cells.len() {
-        let w = t.cell.shape(source, t.cells[i], i < columns, scale, 0.0).width.to_f32()
+        let w = t.shape_free(source, i, 0.0).width.to_f32()
         natural.push(w)
         t.widths[i % columns] = std.num.max(t.widths[i % columns], w)
     }
@@ -604,14 +714,30 @@ pub fn TableLayout.layout(mut t: TableLayout, source: [u8], width: f32, scale: f
             let i = row * columns + k
             let wraps = natural[i] > t.widths[k]
             if wraps || t.has_code(source, i) {
-                let extent = t.cell.shape(source, t.cells[i], header, scale, if wraps { t.widths[k] } else { 0.0 })
+                let extent = t.shape_free(source, i, if wraps { t.widths[k] } else { 0.0 })
                 height = std.num.max(height, extent.height.to_f32())
                 t.collect_fills(extent, k, y + pad, line)
             }
+            t.texts.push(t.lefts[k] + (if wraps { t.cell.shifts[0] } else { align_shift(t.aligns[k], t.widths[k] - natural[i]) }))
         }
         y += height + pad * 2.0
     }
     t.tops.push(y)
+}
+
+priv fn TableLayout.shape_free(mut t: TableLayout, source: [u8], index: u64, width: f32) -> Extent needs { Shaper } {
+    let cell = t.shown(index)
+    let header = index < t.columns()
+    if t.is_focus(index) { return t.cell.shape(source, cell, t.focus.look, t.focus.preedit, header, t.scale, width) }
+    t.cell.shape(source, cell, Look {}, "", header, t.scale, width)
+}
+
+priv fn TableLayout.is_focus(t: TableLayout, index: u64) -> bool { t.focus.on && t.focus.index == index }
+
+/// La celda con lo que se ve de ella.
+priv fn TableLayout.shown(t: TableLayout, index: u64) -> TableCell {
+    let c = t.cells[index]
+    if t.is_focus(index) { TableCell { to: t.focus.to, ..c } } else { c }
 }
 
 priv fn TableLayout.has_code(t: TableLayout, source: [u8], index: u64) -> bool {
@@ -667,17 +793,35 @@ pub fn TableLayout.row_height(t: TableLayout, row: u64) -> f32 { t.tops[row + 1]
 /// La celda que hay bajo el punto, o la más cercana.
 pub fn TableLayout.cell_at(t: TableLayout, x: f32, y: f32) -> Option<TableCell> {
     if t.tops.len() == 0 { return .None }
+    .Some(t.cell(t.row_at(y), t.column_at(x)))
+}
+
+priv fn TableLayout.row_at(t: TableLayout, y: f32) -> u64 {
     let row: u64 = 0
     while row + 1 < t.rows() && y >= t.tops[row + 1] { row += 1 }
+    row
+}
+
+priv fn TableLayout.column_at(t: TableLayout, x: f32) -> u64 {
     let column: u64 = 0
     while column + 1 < t.columns() && x >= t.border(column + 1) { column += 1 }
-    .Some(t.cell(row, column))
+    column
 }
+
+/// El sitio de una celda, desde la esquina de la tabla: el ancho de su columna y todo el alto de su
+/// fila. Vacío si falta `layout`.
+pub fn TableLayout.cell_rect(t: TableLayout, row: u64, col: u64) -> Rect {
+    if t.tops.len() == 0 { return Rect {} }
+    Rect { x: t.lefts[col], y: t.tops[row], w: t.widths[col], h: t.row_height(row) }
+}
+
+/// Donde empieza la primera línea de una celda, ya alineada.
+pub fn TableLayout.cell_text_x(t: TableLayout, row: u64, col: u64) -> f32 { if t.texts.len() == 0 { 0.0 } else { t.texts[row * t.columns() + col] } }
 
 /// A mitad de camino entre el texto de una columna y el de la anterior.
 priv fn TableLayout.border(t: TableLayout, column: u64) -> f32 { t.lefts[column] - std.f32.round(TABLE_GAP * t.scale / 2.0) }
 
-/// Las líneas y los fondos de código, que van debajo del texto. `(x, y)` es la esquina de la tabla.
+/// El fondo de la celda del cursor, las líneas y los fondos de código, que van debajo del texto. `(x, y)` es la esquina de la tabla.
 pub fn TableLayout.emit(t: TableLayout, x: f32, y: f32, mut out: Vec<Draw>) {
     for row in 0..t.rows() { t.emit_row(row, x, y + t.tops[row], mut out) }
 }
@@ -688,6 +832,15 @@ pub fn TableLayout.emit_row(t: TableLayout, row: u64, x: f32, y: f32, mut out: V
     let thick = std.num.max(std.f32.round(k), 1.0)
     let top = t.tops[row]
     let end = t.tops[row + 1]
+    let lit = t.focus.on && t.focus.index / t.columns() == row
+    let box = Rect {}
+    if lit {
+        // Llega a mitad de camino de las columnas vecinas.
+        let side = std.f32.round(TABLE_GAP * k / 2.0)
+        let column = t.focus.index % t.columns()
+        box = Rect { x: x + t.lefts[column] - side, y, w: t.widths[column] + side * 2.0, h: end - top }
+        out.push(Draw { color: SUPERFICIE, x: box.x, y: box.y, w: box.w, h: box.h })
+    }
     // Debajo de la cabecera y entre filas; la última no lleva.
     if row == 0 || row + 1 < t.rows() {
         out.push(Draw { color: if row == 0 { COAGULO } else { LINEA }, x, y: y + end - top - thick, w: t.width(), h: thick })
@@ -702,6 +855,11 @@ pub fn TableLayout.emit_row(t: TableLayout, row: u64, x: f32, y: f32, mut out: V
             w: std.f32.round(f.w + 6.0 * k), h: std.f32.round(f.h - 7.0 * k)
         })
     }
+    if !lit { return }
+    out.push(Draw { color: COAGULO, x: box.x, y: box.y, w: box.w, h: thick })
+    out.push(Draw { color: COAGULO, x: box.x, y: box.y + box.h - thick, w: box.w, h: thick })
+    out.push(Draw { color: COAGULO, x: box.x, y: box.y + thick, w: thick, h: box.h - thick * 2.0 })
+    out.push(Draw { color: COAGULO, x: box.x + box.w - thick, y: box.y + thick, w: thick, h: box.h - thick * 2.0 })
 }
 
 /// Huella de lo que se pinta en una fila. Nunca es 0.
@@ -716,6 +874,7 @@ pub fn TableLayout.row_sum(t: TableLayout, source: [u8], row: u64) -> u64 {
             .Center => 1
             .Right => 2
         })
+        if t.focus.sum != 0 && t.is_focus(row * t.columns() + k) { h = mix(h, t.focus.sum) }
     }
     std.num.max(h, 1)
 }
@@ -723,10 +882,12 @@ pub fn TableLayout.row_sum(t: TableLayout, source: [u8], row: u64) -> u64 {
 /// Deja en `SLOT_LEAF` una celda con el ancho de su columna, y en `cell.shifts` lo que se mueve cada
 /// línea para alinearla.
 priv fn TableLayout.shape_cell(mut t: TableLayout, source: [u8], row: u64, column: u64) -> Extent needs { Shaper } {
-    let extent = t.cell.shape(source, t.cell(row, column), row == 0, t.scale, 0.0)
-    if extent.width.to_f32() > t.widths[column] { extent = t.cell.shape(source, t.cell(row, column), row == 0, t.scale, t.widths[column]) }
-    t.cell.align(extent, t.aligns[column], t.widths[column])
-    extent
+    let index = row * t.columns() + column
+    let cell = t.shown(index)
+    if t.is_focus(index) {
+        return t.cell.fit(source, cell, t.focus.look, t.focus.preedit, row == 0, t.scale, t.aligns[column], t.widths[column])
+    }
+    t.cell.fit(source, cell, Look {}, "", row == 0, t.scale, t.aligns[column], t.widths[column])
 }
 
 priv fn TableLayout.pad(t: TableLayout, row: u64) -> f32 { std.f32.round(table_pad(row == 0) * t.scale) }
@@ -740,22 +901,28 @@ priv fn TableLayout.line_at(t: TableLayout, row: u64, y: f32) -> u64 {
 /// Offsets de `source` bajo un punto de una fila, a los dos lados de lo oculto. Fuera de las celdas
 /// vale la más cercana. `(x, y)` cuenta desde la esquina de la fila.
 pub fn TableLayout.hit(mut t: TableLayout, source: [u8], row: u64, x: f32, y: f32) -> (u64, u64) needs { Shaper } {
-    let column: u64 = 0
-    while column + 1 < t.columns() && x >= t.border(column + 1) { column += 1 }
+    let column = t.column_at(x)
+    while t.cell(row, column).missing { column -= 1 }
     let _ = t.shape_cell(source, row, column)
     let inside = y - t.pad(row)
     let shift = t.cell.shifts[t.line_at(row, inside)]
     let at = Shaper.hit(SLOT_LEAF, x - t.lefts[column] - shift, inside).to_u64()
-    let map = map_cell(mut t.cell, source, t.cell(row, column))
+    let map = map_cell(mut t.cell, source, t.shown(row * t.columns() + column))
     (map.to_source_start(at), map.to_source(at))
 }
 
 /// Dónde se dibuja el cursor de un offset de `source`, desde la esquina de la fila.
 pub fn TableLayout.caret(mut t: TableLayout, source: [u8], row: u64, offset: u64) -> Rect needs { Shaper } {
     let column: u64 = 0
-    while column + 1 < t.columns() && t.cell(row, column + 1).from <= offset { column += 1 }
+    while column + 1 < t.columns() && !t.cell(row, column + 1).missing && t.cell(row, column + 1).from <= offset { column += 1 }
     let _ = t.shape_cell(source, row, column)
-    let map = map_cell(mut t.cell, source, t.cell(row, column))
+    let cell = t.shown(row * t.columns() + column)
+    t.caret_here(source, row, column, cell, offset)
+}
+
+/// El cursor en la celda recién compuesta, desde la esquina de su fila.
+priv fn TableLayout.caret_here(mut t: TableLayout, source: [u8], row: u64, column: u64, cell: TableCell, offset: u64) -> Rect needs { Shaper } {
+    let map = map_cell(mut t.cell, source, cell)
     let r = Shaper.caret(SLOT_LEAF, map.to_visible(offset).to_u32())
     Rect { x: t.lefts[column] + t.cell.shifts[t.line_at(row, r.y)] + r.x, y: t.pad(row) + r.y, ..r }
 }
@@ -763,7 +930,7 @@ pub fn TableLayout.caret(mut t: TableLayout, source: [u8], row: u64, offset: u64
 /// Añade a `out` los rectángulos del texto de `[from, to)` en una fila, desde la esquina de esta.
 pub fn TableLayout.range_rects(mut t: TableLayout, source: [u8], row: u64, from: u64, to: u64, mut out: Vec<Rect>) needs { Shaper } {
     for k in 0..t.columns() {
-        let c = t.cell(row, k)
+        let c = t.shown(row * t.columns() + k)
         if c.from >= to || c.to <= from { continue }
         let _ = t.shape_cell(source, row, k)
         let map = map_cell(mut t.cell, source, c)
@@ -816,4 +983,172 @@ pub fn TableLayout.paint_row(mut t: TableLayout, source: [u8], row: u64, page: u
             Painter.upload(page, from, y + inset + i * line, to - from, line)
         }
     }
+}
+
+// ---- Editar una tabla ----
+//
+// La tabla se ve siempre dibujada. Tras cada cambio del texto: `parse`, `set_focus` y `layout`. Si solo
+// se mueve el cursor, basta `set_focus`, y `layout` cuando devuelve verdadero. Aquí las posiciones
+// cuentan desde la esquina de la tabla, y las de `hit`, `caret` y `range_rects`, desde la de una fila.
+
+/// La celda de un offset. En una barra, en la línea de guiones o fuera de la tabla, la más cercana. En
+/// los espacios del final de una celda, el sitio exacto: puede que se esté escribiendo ahí.
+pub fn TableLayout.cell_at_offset(t: TableLayout, offset: u64) -> Option<CellPos> {
+    if t.cells.len() == 0 { return .None }
+    let row = t.lines.view_of().partition_point({ r => r.from <= offset }).saturating_sub(1)
+    // Entre la cabecera y la primera fila está la línea de guiones.
+    if row + 1 < t.rows() && offset > t.lines[row].to && t.lines[row + 1].from - offset < offset - t.lines[row].to { row += 1 }
+    let col: u64 = 0
+    while col + 1 < t.columns() && !t.cell(row, col + 1).missing && t.cell(row, col + 1).start <= offset { col += 1 }
+    let c = t.cell(row, col)
+    let at = if offset > c.end { c.to } else { std.num.max(offset, c.from) }
+    .Some(CellPos { row, col, local_offset: at - c.from })
+}
+
+/// El offset de `cell_at_offset`: donde hay que escribir para que el texto caiga en la celda.
+pub fn TableLayout.snap(t: TableLayout, offset: u64) -> u64 {
+    if t.cell_at_offset(offset) is .Some(p) { t.cell(p.row, p.col).from + p.local_offset } else { offset }
+}
+
+/// Pone el cursor en una celda: se resalta, y enseña los marcadores que tocan el cursor o la selección
+/// `[sel_start, sel_end]`, que sin selección es el propio cursor. `preedit` es la composición en curso.
+/// Verdadero si cambia lo que se lee en alguna celda: entonces hay que repetir `layout`.
+pub fn TableLayout.set_focus(mut t: TableLayout, source: [u8], caret: u64, sel_start: u64, sel_end: u64, preedit: [u8]) -> bool {
+    let .Some(p) = t.cell_at_offset(caret) else { return t.clear_focus() }
+    let index = p.row * t.columns() + p.col
+    let c = t.cells[index]
+    let at = c.from + p.local_offset
+    let look = Look { open: true, lo: std.num.min(sel_start, at), hi: std.num.max(sel_end, at), caret: at }
+    let to = std.num.max(c.to, at)
+
+    read_cell(mut t.cell, source, c)
+    let plain = t.cell.sum()
+    read_cell(mut t.cell, source, TableCell { to, ..c }, look, preedit)
+    let sum = t.cell.sum()
+    if sum == plain { sum = 0 }
+
+    let changed = sum != t.focus.sum || sum != 0 && index != t.focus.index
+    t.focus.on = true
+    t.focus.index = index
+    t.focus.to = to
+    t.focus.look = look
+    t.focus.preedit.clear()
+    t.focus.preedit.push_bytes(preedit)
+    t.focus.sum = sum
+    changed
+}
+
+/// El cursor sale de la tabla. Verdadero si hay que repetir `layout`.
+pub fn TableLayout.clear_focus(mut t: TableLayout) -> bool {
+    t.focus.on = false
+    std.mem.replace(mut t.focus.sum, 0) != 0
+}
+
+/// Huella del texto recién leído. Nunca es 0.
+priv fn CellText.sum(c: CellText) -> u64 { std.num.max(std.hash.wyhash(c.text, mix(c.extra_at, c.extra_len)), 1) }
+
+/// Dónde se dibuja el cursor. `preedit` es el mismo de `set_focus`.
+pub fn TableLayout.caret_rect(mut t: TableLayout, source: [u8], caret: u64, preedit: [u8]) -> Rect needs { Shaper } {
+    if t.tops.len() == 0 { return Rect {} }
+    let .Some(p) = t.cell_at_offset(caret) else { return Rect {} }
+    let index = p.row * t.columns() + p.col
+    let c = t.shown(index)
+    let at = c.from + p.local_offset
+    let cell = TableCell { to: std.num.max(c.to, at), ..c }
+    let look = if t.is_focus(index) { Look { caret: at, ..t.focus.look } } else { Look { caret: at } }
+    let _ = t.cell.fit(source, cell, look, preedit, p.row == 0, t.scale, t.aligns[p.col], t.widths[p.col])
+    let r = t.caret_here(source, p.row, p.col, cell, at)
+    Rect { y: t.tops[p.row] + r.y, ..r }
+}
+
+/// El offset bajo un punto. Fuera de la tabla vale la celda más cercana. Es `hit` sin saber la fila.
+pub fn TableLayout.hit_offset(mut t: TableLayout, source: [u8], x: f32, y: f32) -> u64 needs { Shaper } {
+    if t.tops.len() == 0 { return 0 }
+    let row = t.row_at(y)
+    t.hit(source, row, x, y - t.tops[row]).1
+}
+
+/// Añade a `out` los rectángulos del texto de `[from, to)`, en una celda o en varias.
+pub fn TableLayout.selection_rects(mut t: TableLayout, source: [u8], from: u64, to: u64, mut out: Vec<Rect>) needs { Shaper } {
+    if t.tops.len() == 0 { return }
+    for row in 0..t.rows() {
+        if t.lines[row].from >= to { break }
+        if t.lines[row].to <= from { continue }
+        let first = out.len()
+        t.range_rects(source, row, from, to, mut out)
+        for i in first..out.len() { out[i].y += t.tops[row] }
+    }
+}
+
+/// `Tab`: el principio de la celda siguiente. `.None` en la última: toca añadir una fila.
+pub fn TableLayout.next_cell(t: TableLayout, offset: u64) -> Option<u64> {
+    let .Some(p) = t.cell_at_offset(offset) else { return .None }
+    for i in p.row * t.columns() + p.col + 1..t.cells.len() { if !t.cells[i].missing { return .Some(t.cells[i].from) } }
+    .None
+}
+
+/// `Shift+Tab`: el principio de la celda anterior. `.None` en la primera.
+pub fn TableLayout.prev_cell(t: TableLayout, offset: u64) -> Option<u64> {
+    let .Some(p) = t.cell_at_offset(offset) else { return .None }
+    let i = p.row * t.columns() + p.col
+    while i > 0 {
+        i -= 1
+        if !t.cells[i].missing { return .Some(t.cells[i].from) }
+    }
+    .None
+}
+
+/// El principio de la celda de la misma columna en la fila de al lado, o de la última que tenga esa
+/// fila. `.None` si se sale de la tabla.
+pub fn TableLayout.vertical_cell(t: TableLayout, offset: u64, down: bool) -> Option<u64> {
+    let .Some(p) = t.cell_at_offset(offset) else { return .None }
+    if if down { p.row + 1 == t.rows() } else { p.row == 0 } { return .None }
+    let row = if down { p.row + 1 } else { p.row - 1 }
+    let col = p.col
+    while t.cell(row, col).missing { col -= 1 }
+    .Some(t.cell(row, col).from)
+}
+
+/// Una fila vacía, para insertarla al principio de una línea. Su primera celda empieza dos bytes
+/// después. Si la última línea del archivo no acaba en salto, hay que ponerlo antes.
+pub fn TableLayout.empty_row_markdown(cols: u64, crlf: bool) -> str {
+    let out = if cols == 0 { "" } else { "|" }
+    for _ in 0..cols { out.push("  |") }
+    if cols > 0 { out.push(if crlf { "\r\n" } else { "\n" }) }
+    out
+}
+
+/// Si `text` puede romper las columnas al escribirlo en una celda: lleva `|`, `\` o un salto de línea.
+/// Entonces se inserta lo que da `escape_into`.
+pub fn TableLayout.guard_pipe(text: [u8]) -> bool {
+    for c in text { if c == '|' || c == '\\' || c == '\n' || c == '\r' { return true } }
+    false
+}
+
+/// Deja en `out` lo que hay que insertar en el byte `at` de `source` para que `text` se quede en su
+/// celda: `|` pasa a `\|` y un salto de línea, a un espacio. Mira las `\` de alrededor, porque `\\|` sí
+/// separa. `at` tiene que venir de `snap`.
+pub fn TableLayout.escape_into(source: [u8], at: u64, text: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let first = at
+    while first > 0 && source[first - 1] == '\\' { first -= 1 }
+    let was = (at - first) % 2 == 1
+    // El byte que viene está escapado.
+    let escaped = was
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == '\n' && i > 0 && text[i - 1] == '\r' { continue }
+        if c == '\n' || c == '\r' {
+            out.push_byte(' ')
+            escaped = false
+            continue
+        }
+        if c == '|' && !escaped { out.push_byte('\\') }
+        out.push_byte(c)
+        escaped = c == '\\' && !escaped
+    }
+    // La barra que sigue tiene que quedar como estaba: separando, o escapada.
+    let next = at
+    while next < source.len() && source[next] == '\\' { next += 1 }
+    if escaped != was && next < source.len() && source[next] == '|' { out.push_byte('\\') }
 }
