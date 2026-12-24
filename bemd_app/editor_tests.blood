@@ -503,3 +503,225 @@ test "zen, zoom y Ctrl+A no pierden el sitio" {
         Platform.close()
     }
 }
+
+// ---- Modos de vista ----
+
+priv fn copied(mut e: Editor) -> str { std.text.from_utf8_lossy(e.copy_text()) }
+
+test "Ctrl+E va y viene de Lectura, y Ctrl+Shift+E y Ctrl+\\ de Doble" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("atajos", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("# T\n\nuno **d|os**")
+        e.render()
+        assert e.view.mode() == .Live
+        let both = MOD_CTRL | MOD_SHIFT
+        let letter: u32 = 'e'
+        let slash: u32 = '\\'
+        for (key, mods, want) in [
+            (letter, MOD_CTRL, bemd_render.ViewMode.Read), (letter, MOD_CTRL, .Live), (letter, both, .Split), (letter, both, .Live),
+            (slash, MOD_CTRL, .Split), (slash, MOD_CTRL, .Live), (letter, MOD_CTRL, .Read), (letter, both, .Split), (letter, MOD_CTRL, .Read),
+            (slash, MOD_CTRL, .Split), (letter, both, .Live), (letter, 0, .Live), (slash, 0, .Live),
+        ] {
+            tap(mut e, key, mods)
+            assert e.view.mode() == want
+            let label = match want { .Live => "Viva", .Read => "Lectura", .Split => "Doble" }
+            assert (e.view.chrome.label(.Mode).text.to_str() ?? "") == label
+            assert show_marked(e) == "# T\n\nuno **d|os**" && !e.unsaved()
+        }
+        // El mismo atajo por la cola de SDL.
+        send(mut e, EV_KEY, 'e', both, "")
+        assert e.view.mode() == .Split
+        Platform.close()
+    }
+}
+
+test "en Lectura no se edita, pero se navega, se selecciona y se copia sin marcas" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("lectura", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let marked = "# T\n\nuno ^**dos** y [tres](https://a.b)\n\n- c|uatro"
+        let e = load_marked(marked)
+        send(mut e, EV_TEXT, 0, 0, "x")
+        tap(mut e, 'z', MOD_CTRL)
+        let text = text_of(e)
+        assert show_marked(e) == marked
+        tap(mut e, 'e', MOD_CTRL)
+        assert set_clipboard("pegado")
+        let keys: [u32; 12] = ['x', 'v', 'b', 'i', 'k', 'z', KEY_BACKSPACE, KEY_DELETE, KEY_ENTER, KEY_TAB, KEY_BACKSPACE, KEY_DELETE]
+        for key in keys {
+            for mods in [0u32, MOD_CTRL, MOD_SHIFT, MOD_CTRL | MOD_SHIFT] {
+                tap(mut e, key, mods)
+                assert show_marked(e) == marked
+            }
+        }
+        send(mut e, EV_PREEDIT, 0, 0, "´")
+        send(mut e, EV_TEXT, 0, 0, "á")
+        e.paste_text(std.bytes.of_str("pegado"))
+        assert show_marked(e) == marked && e.preedit.len() == 0
+        // Ni siquiera Ctrl+X toca el portapapeles.
+        assert clipboard_text() == .Some("pegado")
+
+        // Copiar da el texto en Lectura y el Markdown en los otros dos modos.
+        assert copied(mut e) == "dos y tres\n\nc"
+        tap(mut e, 'c', MOD_CTRL)
+        assert clipboard_text() == .Some("dos y tres\n\nc") && show_marked(e) == marked
+        for mods in [MOD_CTRL | MOD_SHIFT, MOD_CTRL | MOD_SHIFT] {
+            tap(mut e, 'e', mods)
+            assert copied(mut e) == "**dos** y [tres](https://a.b)\n\n- c"
+        }
+        assert e.view.mode() == .Live
+
+        // Una regla no tiene nada que leer: el portapapeles se queda como estaba.
+        let rule = load_marked("^---|")
+        rule.render()
+        tap(mut rule, 'e', MOD_CTRL)
+        tap(mut rule, 'c', MOD_CTRL)
+        assert clipboard_text() == .Some("dos y tres\n\nc")
+
+        tap(mut e, 'e', MOD_CTRL)
+        tap(mut e, KEY_HOME, MOD_CTRL)
+        tap(mut e, KEY_RIGHT, MOD_SHIFT)
+        assert e.selection == bemd_core.Selection { anchor: 0, head: 1 }
+        tap(mut e, KEY_DOWN, 0)
+        assert e.selection.head > 1 && e.selection.is_empty()
+        tap(mut e, 'a', MOD_CTRL)
+        assert copied(mut e) == "T\n\nuno dos y tres\n\ncuatro"
+        tap(mut e, '+', MOD_CTRL)
+        tap(mut e, KEY_F11, 0)
+        assert e.view.zoom > 1.0 && e.view.zen && e.view.mode() == .Read
+        tap(mut e, KEY_F11, 0)
+        tap(mut e, '0', MOD_CTRL)
+
+        // Doble clic en «dos», sin sus asteriscos.
+        let p = point_of(mut e, 13)
+        click(mut e, p.0, p.1, 1)
+        click(mut e, p.0, p.1, 2)
+        assert show_marked(e) == "# T\n\nuno **^dos|** y [tres](https://a.b)\n\n- cuatro" && copied(mut e) == "dos"
+        assert text_of(e) == text && !e.unsaved()
+
+        // Al volver a la vista viva se vuelve a editar.
+        tap(mut e, 'e', MOD_CTRL)
+        send(mut e, EV_TEXT, 0, 0, "x")
+        assert show_marked(e) == "# T\n\nuno **x|** y [tres](https://a.b)\n\n- cuatro"
+        Platform.close()
+    }
+}
+
+test "en Doble se edita el Markdown, y pulsar a la derecha mueve el cursor" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("doble", 1200, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("# T\n\nuno **dos** t|res\n")
+        e.render()
+        tap(mut e, 'e', MOD_CTRL | MOD_SHIFT)
+        send(mut e, EV_TEXT, 0, 0, "ñ")
+        tap(mut e, KEY_ENTER, 0)
+        assert show_marked(e) == "# T\n\nuno **dos** tñ\n|res\n"
+        tap(mut e, KEY_BACKSPACE, 0)
+        tap(mut e, KEY_HOME, 0)
+        assert show_marked(e) == "# T\n\n|uno **dos** tñres\n"
+        // A la izquierda los marcadores están a la vista: arriba queda la línea vacía.
+        tap(mut e, KEY_UP, 0)
+        assert e.selection.head == 4
+        tap(mut e, KEY_END, MOD_CTRL)
+        assert e.selection.head == e.doc.buffer.len()
+
+        // Recorriendo la derecha se llega a la «o» de «dos», que está detrás de `**`.
+        let found: Option<(f32, f32)> = .None
+        for y in 10..50u64 {
+            for x in 160..260u64 {
+                if found.is_none() && e.view.locate(e.doc, (x * 4).to_f32(), (y * 6).to_f32()) == 12 { found = .Some(((x * 4).to_f32(), (y * 6).to_f32())) }
+            }
+        }
+        let .Some(p) = found else {
+            assert false
+            return
+        }
+        mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, 0)
+        assert e.selection.is_empty() && e.selection.head == 12 && e.view.caret_rect().x < 600.0
+        // El arrastre cruza la divisoria y sigue contando el texto de la derecha.
+        mouse(mut e, EV_MOUSE_MOVE, 20.0, p.1, 0, 0)
+        assert e.selection.anchor == 12 && e.selection.start() <= 5
+        mouse(mut e, EV_MOUSE_UP, 20.0, p.1, 1, 0)
+        tap(mut e, KEY_RIGHT, 0)
+        send(mut e, EV_TEXT, 0, 0, "!")
+        assert text_of(e) == "# T\n\nuno **d!os** tñres\n"
+        Platform.close()
+    }
+}
+
+test "abrir otro archivo conserva el tamaño, el zen y el modo" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("otro", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("a|")
+        e.render()
+        tap(mut e, '+', MOD_CTRL)
+        tap(mut e, KEY_F11, 0)
+        for mode in [bemd_render.ViewMode.Read, .Split, .Live] {
+            e.set_mode(mode)
+            let next = load_marked("# Otro\n\n|b")
+            next.preserve_view_prefs(e)
+            next.render()
+            assert next.view.zoom == e.view.zoom && next.view.zen && next.view.mode() == mode && show_marked(next) == "# Otro\n\n|b"
+        }
+        Platform.close()
+    }
+}
+
+/// Píxeles de un color exacto en las columnas `[from, to)`.
+priv fn pixels_of(p: Picture, color: u32, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for y in 0..p.height {
+        for x in from..to {
+            let at = (y * p.width + x) * 3
+            if p.rgb[at].to_u32() == color >> 24 && p.rgb[at + 1].to_u32() == (color >> 16 & 255) && p.rgb[at + 2].to_u32() == (color >> 8 & 255) { n += 1 }
+        }
+    }
+    n
+}
+
+test "Lectura y Doble, píxel a píxel: sin cursor ni marcadores donde no tocan, y sin restos" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("pixeles", 1200, 800, 1.25, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd-modos")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shot = dir.join("a.png")?
+        let part = "## Uno **dos** ##\n\nTexto con `código`, ~~nada~~ y [enlace](https://ejemplo.com/una/ruta/larga/para/dar/la/vuelta).\n\n> cita\n> > dentro\n\n- a **b**\n  1. c\n\n```c\n${std.text.repeat("let x = 1\n", 20)}```\n\n---\n\n"
+        let e = load_marked("|---\nname: a\n---\n\n# Título\n\n${std.text.repeat(part, 6)}Fin.")
+        let w = window_size().width.to_u64()
+        let half = (w - 1) / 2
+        e.render()
+        for at in [0u64, 20, 28, 40, 60, 130, 170, 200, 260] {
+            e.selection = bemd_core.Selection.at(at)
+            e.view.reveal_caret(false)
+            e.set_mode(.Read)
+            send(mut e, EV_PREEDIT, 0, 0, "´")
+            let read = decode_png(snapshot(shot)?)?
+            assert pixels_of(read, bemd_render.ARTERIAL, 0, w) == 0 && pixels_of(read, bemd_render.MARCADOR, 0, w) == 0
+            assert pixels_of(read, bemd_render.HUESO, 0, w) > 100
+
+            e.set_mode(.Split)
+            e.render()
+            let split = decode_png(snapshot(shot)?)?
+            assert pixels_of(split, bemd_render.ARTERIAL, 0, half) > 20 && pixels_of(split, bemd_render.ARTERIAL, half, w) == 0
+            assert pixels_of(split, bemd_render.MARCADOR, 0, half) > 20 && pixels_of(split, bemd_render.MARCADOR, half, w) == 0
+            // La divisoria va de barra a barra y nada la pisa.
+            assert pixels_of(split, bemd_render.COAGULO, half, half + 1) == split.height - 45 - 35
+            assert pixels_of(split, bemd_render.COAGULO, half - 10, half) == 0 && pixels_of(split, bemd_render.COAGULO, half + 1, half + 10) == 0
+        }
+
+        // Editar, desplazarse y cambiar de modo da lo mismo que pintar de cero.
+        let words = ["g", "**", "á", "\n", "`", "- ", " ", "\n\n", "> "]
+        for i in 0..70u64 {
+            if i % 10 == 0 { e.set_mode(if i % 20 == 0 { .Split } else { .Read }) }
+            if i % 4 == 1 { mouse(mut e, EV_WHEEL, 0.0, if i % 8 == 1 { 0.0 - 5.0 } else { 3.0 }, 0, 0) } else { send(mut e, EV_TEXT, 0, 0, words[i * 7 % 9]) }
+            if i % 9 == 0 { for _ in 0..5 { tap(mut e, KEY_DOWN, 0) } }
+            for _ in 0..i % 3 { let _ = e.prepare() }
+            e.render()
+            let partial = snapshot(shot)?
+            e.view.forget_gpu()
+            e.render()
+            let full = snapshot(shot)?
+            assert std.slice.eq(partial.view_of(), full.view_of())
+        }
+        Platform.close()
+    }
+}

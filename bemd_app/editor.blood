@@ -167,15 +167,45 @@ priv fn Editor.bytes(e: Editor, from: u64, to: u64) -> Vec<u8> {
 
 priv fn Editor.newline(e: Editor) -> str { if e.crlf { "\r\n" } else { "\n" } }
 
-/// El Markdown seleccionado, para el portapapeles. Vacío si no hay selección.
-pub fn Editor.copy_text(e: Editor) -> Vec<u8> { e.bytes(e.selection.start(), e.selection.end()) }
+/// Lo seleccionado, para el portapapeles: Markdown tal cual, o el texto sin marcas en el modo
+/// Lectura. Vacío si no hay selección.
+pub fn Editor.copy_text(mut e: Editor) -> Vec<u8> {
+    let s = e.selection
+    if e.is_reading() { e.view.plain_text(e.doc, s.start(), s.end()) } else { e.bytes(s.start(), s.end()) }
+}
+
+// ---- Modos de vista ----
+
+/// En el modo Lectura nada de lo que se teclee cambia el documento.
+priv fn Editor.is_reading(e: Editor) -> bool { e.view.mode() == .Read }
+
+pub fn Editor.set_mode(mut e: Editor, mode: bemd_render.ViewMode) {
+    e.release()
+    e.preedit.clear()
+    e.history.break_group()
+    e.view.set_mode(mode)
+}
+
+/// Conserva el tamaño del texto, el modo zen y el modo de vista de `from` al abrir otro archivo.
+pub fn Editor.preserve_view_prefs(mut e: Editor, from: Editor) { e.view.copy_prefs(from.view) }
+
+/// Teclas que cambian el documento. Deshacer y rehacer también.
+priv fn edits(key: u32, ctrl: bool) -> bool {
+    match key {
+        'x' | 'v' | 'b' | 'i' | 'k' | 'z' => ctrl
+        KEY_BACKSPACE | KEY_DELETE | KEY_ENTER | KEY_TAB => true
+        _ => false
+    }
+}
 
 const NOT_TEXT: str = "Lo copiado no es texto UTF-8; no lo pego para no dañar el archivo."
 
 /// Copia la selección; sin selección, deja el portapapeles como estaba. Falso si no copió nada.
 priv fn Editor.copy_out(mut e: Editor) -> bool needs { Platform } {
-    if e.selection.is_empty() { return false }
-    if set_clipboard(e.copy_text()) { return true }
+    let text = e.copy_text()
+    // En el modo Lectura puede haber selección y nada que leer, como en una regla.
+    if text.len() == 0 { return false }
+    if set_clipboard(text) { return true }
     e.hint("No pude copiar: ${last_error()}")
     false
 }
@@ -188,6 +218,7 @@ priv fn Editor.paste_in(mut e: Editor) needs { Platform } {
 
 /// Sustituye la selección por `bytes`. Si no son UTF-8 válido, avisa y no toca el documento.
 pub fn Editor.paste_text(mut e: Editor, bytes: [u8]) {
+    if e.is_reading() { return }
     if !std.bytes.is_valid_utf8(bytes) {
         e.hint(NOT_TEXT)
         return
@@ -207,6 +238,7 @@ priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
 
 pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     match ev.kind {
+        EV_TEXT | EV_PREEDIT if e.is_reading() => {}
         EV_TEXT => {
             e.release()
             e.take_text(ev)
@@ -313,7 +345,10 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
     e.release()
     if ctrl && ev.key == 'q' { return e.ask_quit() }
     e.disarm()
+    if e.is_reading() && edits(ev.key, ctrl) { return }
     match ev.key {
+        'e' if ctrl && !shift => { e.set_mode(if e.is_reading() { .Live } else { .Read }) }
+        'e' | '\\' if ctrl => { e.set_mode(if e.view.mode() == .Split { .Live } else { .Split }) }
         's' if ctrl => { e.save() }
         'z' if ctrl => {
             let step = if shift { e.history.redo(mut e.doc) } else { e.history.undo(mut e.doc) }

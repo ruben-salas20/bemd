@@ -1,0 +1,339 @@
+/// Los modos de vista: qué muestra cada uno, el reparto de la ventana en dos paneles y las cuentas
+/// que mantienen los dos a la misma altura del documento.
+///
+/// Como `chrome.blood`, nada de esto llama a `Shaper` ni a `Painter`. Todo va en píxeles físicos
+/// salvo las constantes.
+namespace bemd_render
+
+@derive(Copy, Eq, Show)
+pub enum ViewMode {
+    /// Documento compuesto, con sintaxis solo donde está el cursor.
+    Live
+    /// Sin cursor ni marcadores.
+    Read
+    /// Markdown crudo a la izquierda y la vista de lectura a la derecha.
+    Split
+}
+
+priv fn chrome_mode(m: ViewMode) -> ChromeMode {
+    match m {
+        .Live => .Live
+        .Read => .Read
+        .Split => .Split
+    }
+}
+
+// ---- Paneles ----
+
+/// Aire a cada lado de la columna de un panel. Cabe la caja del código, que sobresale 20 px.
+const PANE_MARGIN: f32 = 32.0
+/// Con una ventana más estrecha no caben dos columnas legibles: queda solo la de la izquierda.
+pub const SPLIT_MIN: f32 = 400.0
+
+/// Reparto del modo Doble. `right.w` es 0 si solo cabe un panel.
+@derive(Copy, Eq)
+pub struct SplitLayout {
+    pub left: Rect
+    pub divider: Rect
+    pub right: Rect
+}
+
+/// `body` es lo que queda entre las barras; `scale`, la escala de la ventana sin el zoom.
+pub fn SplitLayout.new(body: Rect, scale: f32) -> SplitLayout {
+    if body.w / scale < SPLIT_MIN { return SplitLayout { left: body, divider: Rect {}, right: Rect {} } }
+    let line = std.num.max(std.f32.round(scale), 1.0)
+    let half = std.f32.floor((body.w - line) / 2.0)
+    SplitLayout {
+        left: Rect { w: half, ..body }
+        divider: Rect { x: body.x + half, w: line, ..body }
+        right: Rect { x: body.x + half + line, w: body.w - half - line, ..body }
+    }
+}
+
+/// Ancho de la columna de un panel. En uno estrecho, el margen se encoge antes que el texto.
+priv fn pane_column(width: f32, scale: f32) -> f32 {
+    let margin = std.num.min(std.f32.round(PANE_MARGIN * scale), std.f32.round(width / 8.0))
+    std.num.max(std.num.min(width - 2.0 * margin, std.f32.round(COLUMN * scale)), 1.0)
+}
+
+/// Recorta a `[left, right)` los dibujos desde `first`, para que un panel no pise al otro.
+priv fn clip(mut draws: Vec<Draw>, first: u64, left: f32, right: f32) {
+    let n = first
+    for i in first..draws.len() {
+        let d = draws[i]
+        let from = std.num.max(d.x, left)
+        let to = std.num.min(d.x + d.w, right)
+        if from >= to { continue }
+        draws[n] = Draw { x: from, w: to - from, sx: if d.page >= 0 { d.sx + from - d.x } else { d.sx }, ..d }
+        n += 1
+    }
+    draws.truncate(n)
+}
+
+// ---- Scroll sincronizado ----
+
+/// Un punto de una pila de alturas: qué elemento es y qué parte de él queda por encima, de 0 a 1.
+/// Vale para cualquier otra pila con los mismos elementos, midan lo que midan.
+@derive(Copy, Eq, Show)
+pub struct SyncPoint {
+    pub index: u64 = 0
+    pub frac: f32 = 0.0
+}
+
+pub fn SyncPoint.at(h: Heights, y: f32) -> SyncPoint {
+    let index = h.find(std.f32.floor(y).to_i64())
+    SyncPoint { index, frac: part_of(y, h.before(index).to_f32(), h.before(index + 1).to_f32()) }
+}
+
+pub fn SyncPoint.y(p: SyncPoint, h: Heights) -> f32 {
+    let top = h.before(p.index).to_f32()
+    top + (h.before(p.index + 1).to_f32() - top) * p.frac
+}
+
+priv fn part_of(y: f32, top: f32, end: f32) -> f32 {
+    if end <= top { return 0.0 }
+    std.num.clamp((y - top) / (end - top), 0.0, 1.0)
+}
+
+/// Un bloque partido en hojas. Sus márgenes cuentan como parte de la primera y de la última hoja:
+/// así no hay saltos al pasar de un bloque a otro.
+@derive(Copy)
+pub struct SyncRows {
+    pub count: u64
+    /// Margen por encima de la primera hoja.
+    pub before: f32
+    /// Lo que ocupa el bloque con sus márgenes.
+    pub total: f32
+}
+
+priv fn SyncRows.span(r: SyncRows, rows: Heights, i: u64) -> (f32, f32) {
+    let top = if i == 0 { 0.0 } else { r.before + rows.before(i).to_f32() }
+    let end = if i + 1 >= r.count { r.total } else { r.before + rows.before(i + 1).to_f32() }
+    (top, end)
+}
+
+/// La hoja que hay a la altura `y` del bloque.
+pub fn SyncRows.point(r: SyncRows, rows: Heights, y: f32) -> SyncPoint {
+    let index = rows.find(std.f32.floor(y - r.before).to_i64())
+    let (top, end) = r.span(rows, index)
+    SyncPoint { index, frac: part_of(y, top, end) }
+}
+
+pub fn SyncRows.y(r: SyncRows, rows: Heights, p: SyncPoint) -> f32 {
+    let (top, end) = r.span(rows, p.index)
+    top + (end - top) * p.frac
+}
+
+/// Un sitio del documento que los dos paneles entienden: `(bloque, parte del bloque)`, y la hoja si
+/// el bloque tiene varias. Una lista larga no se desajusta aunque sus elementos crezcan distinto.
+@derive(Copy, Eq)
+pub struct SyncScroll {
+    pub block: SyncPoint = SyncPoint {}
+    pub leaf: SyncPoint = SyncPoint {}
+    /// Hojas del bloque. Si el otro panel lo partió de otra forma, `leaf` no vale.
+    pub leaves: u64 = 1
+    /// Píxeles por encima del primer bloque (negativo) o por debajo del último: ahí los dos paneles
+    /// tienen el mismo hueco.
+    pub slack: f32 = 0.0
+}
+
+/// El sitio que hay a la altura `y` de una pila de bloques. `skip` es el margen del primero, que no
+/// se dibuja.
+pub fn SyncScroll.at(blocks: Heights, count: u64, skip: f32, y: f32) -> SyncScroll {
+    let total = blocks.before(count).to_f32()
+    if y < skip { return SyncScroll { slack: y - skip } }
+    if y >= total { return SyncScroll { block: SyncPoint { index: count.saturating_sub(1), frac: 1.0 }, slack: y - total } }
+    SyncScroll { block: SyncPoint.at(blocks, y) }
+}
+
+/// La altura de ese sitio en otra pila con los mismos bloques.
+pub fn SyncScroll.y(s: SyncScroll, blocks: Heights, count: u64, skip: f32) -> f32 {
+    if s.slack < 0.0 { return skip + s.slack }
+    if s.block.frac == 1.0 && s.block.index + 1 >= count { return blocks.before(count).to_f32() + s.slack }
+    std.num.max(s.block.y(blocks), skip)
+}
+
+/// A qué altura de la ventana se comparan los dos paneles: arriba al principio del documento,
+/// abajo al final y en proporción entre medias. Así los dos llegan a la vez a los dos extremos.
+pub fn sync_pivot(scroll: f32, first: f32, last: f32, height: f32) -> f32 { std.f32.round(height * part_of(scroll, first, last)) }
+
+// ---- Markdown crudo ----
+
+/// Todo el texto del panel izquierdo lleva la misma letra, y las líneas van seguidas.
+priv fn raw_style() -> BlockStyle {
+    BlockStyle { para: Para { font: MONO, size: 14.5, line: 22.0, color: CODIGO }, before: 0.0, after: 0.0, inline: false, keep_breaks: true }
+}
+
+/// La misma hoja con todas sus líneas, también las vacías del final. Solo le falta el salto que la
+/// separa de la siguiente. `block` es donde empieza su bloque.
+priv fn raw_part(p: Part, b: bemd_core.Buffer, block: u64) -> Part {
+    let start = block + p.from
+    let end = start + p.len
+    let body = p.len
+    if end < b.len() && body > 0 && b.byte(end - 1) == '\n' {
+        body -= 1
+        if body > 0 && b.byte(end - 2) == '\r' { body -= 1 }
+    }
+    Part { body, lines: newlines_between(b, start, start + body).to_u32() + 1, ..p }
+}
+
+/// Colorea los marcadores de una hoja cruda. `spans` son los marcadores en línea de `text`.
+priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Run>) {
+    if kind is .Code | .Frontmatter { return line_runs(kind, para, text, part.first, mut out) }
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let i = skip_spaces(text, start, end)
+        if i == end { continue }
+        match kind {
+            .Rule => { out.push(plain_run(para, i, end, MARCADOR)) }
+            .Heading(_) => {
+                if start == 0 {
+                    let from = i
+                    while i < end && text[i] == '#' { i += 1 }
+                    if i > from { out.push(plain_run(para, from, i, MARCADOR)) }
+                }
+            }
+            .Quote | .Callout { .. } => {
+                while i < end && (text[i] == '>' || text[i] == ' ') { i += 1 }
+                if i > start { out.push(plain_run(para, start, i, MARCADOR)) }
+                if part.first && start == 0 && kind is .Callout { .. } { out.push(plain_run(para, i, end, MARCADOR)) }
+            }
+            .List => {
+                if start > 0 || part.mark == .None { continue }
+                let from = i
+                while i < end && text[i] != ' ' && text[i] != '\t' { i += 1 }
+                let box = skip_spaces(text, i, end)
+                if is_box(text, box, end) { i = box + 3 }
+                out.push(plain_run(para, from, i, MARCADOR))
+            }
+            .Table => {
+                let row = i
+                while row < end && (text[row] == '|' || text[row] == '-' || text[row] == ':' || text[row] == ' ') { row += 1 }
+                if row == end {
+                    out.push(plain_run(para, i, end, MARCADOR))
+                    continue
+                }
+                for k in i..end {
+                    if text[k] == '|' && (k == 0 || text[k - 1] != '\\') { out.push(plain_run(para, k, k + 1, MARCADOR)) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind is .Heading(_) && closing_mark(text, part.prefix == 0) is .Some(from) { out.push(plain_run(para, from, text.len(), MARCADOR)) }
+    for s in spans {
+        if (s.style & bemd_core.MARKER) != 0 { out.push(plain_run(para, s.start.to_u64(), s.end.to_u64(), MARCADOR)) }
+    }
+}
+
+/// `[ ]` o `[x]` al principio de un elemento.
+priv fn is_box(text: [u8], at: u64, end: u64) -> bool {
+    at + 3 <= end && text[at] == '[' && text[at + 2] == ']' && (text[at + 1] == ' ' || text[at + 1] == 'x' || text[at + 1] == 'X')
+}
+
+// ---- Lectura ----
+
+/// Dónde empieza lo que cierra un título: los `##` del final, o la línea de `===` o `---` que lo
+/// subraya. `underlined` dice que no lleva `#` delante, así que tiene que ser lo segundo.
+priv fn closing_mark(text: [u8], underlined: bool) -> Option<u64> {
+    let end = text.len()
+    while end > 0 && text[end - 1] <= ' ' { end -= 1 }
+    if end == 0 { return .None }
+    let glyph = text[end - 1]
+    if underlined != (glyph == '=' || glyph == '-') || !underlined && glyph != '#' { return .None }
+    let from = end
+    while from > 0 && text[from - 1] == glyph { from -= 1 }
+    // En la vista de lectura el salto de línea ya es un espacio.
+    if from > 0 && text[from - 1] <= ' ' { .Some(from) } else { .None }
+}
+
+/// Bloques que la vista de lectura muestra distintos que la viva con el cursor fuera.
+priv fn reads_apart(kind: bemd_core.BlockKind) -> bool { kind is .Heading(_) | .Frontmatter | .Quote | .Callout { .. } }
+
+/// Los marcadores de bloque que la vista viva deja a la vista y la de lectura no: los `>` de una
+/// cita anidada, los corchetes de `[!NOTE]`, lo que cierra un título y las rayas del frontmatter.
+/// `text` ya no lleva los principios de línea, y `spans` son sus tramos.
+priv fn reading_cuts(kind: bemd_core.BlockKind, part: Part, last: bool, text: [u8], spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Cut>) {
+    out.clear()
+    match kind {
+        .Heading(_) => {
+            let .Some(from) = closing_mark(text, part.prefix == 0) else { return }
+            while from > 0 && text[from - 1] <= ' ' { from -= 1 }
+            out.push(Cut { at: from, len: text.len() - from, inline: true })
+        }
+        .Frontmatter => {
+            let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+            if part.first { out.push(Cut { at: 0, len: end, inline: true }) }
+            if !last { return }
+            let start = text.len()
+            while start > 0 && text[start - 1] != '\n' { start -= 1 }
+            if start < text.len() && (start > end || !part.first) && (text[start] == '-' || text[start] == '.') {
+                out.push(Cut { at: start, len: text.len() - start, inline: true })
+            }
+        }
+        .Quote | .Callout { .. } => {
+            let at: u64 = 0
+            let next: u64 = 0
+            while at < text.len() {
+                let start = at
+                let end = std.bytes.next_line(text, mut at)
+                if part.first && start == 0 && kind is .Callout { .. } {
+                    let close = std.bytes.find_byte(text, 0, end, ']')
+                    if end > 2 && close < end {
+                        out.push(Cut { at: 0, len: 2, inline: true })
+                        out.push(Cut { at: close, len: 1, inline: true })
+                    }
+                    continue
+                }
+                // Dentro de un bloque de código un `>` es texto.
+                while next < spans.len() && spans[next].end.to_u64() <= start { next += 1 }
+                if next < spans.len() && spans[next].start.to_u64() <= start && (spans[next].style & bemd_core.CODE) != 0 { continue }
+                let stop = start
+                let i = start
+                while i < end && (text[i] == '>' || text[i] == ' ') {
+                    i += 1
+                    if text[i - 1] == '>' { stop = if i < end && text[i] == ' ' { i + 1 } else { i } }
+                }
+                if stop > start { out.push(Cut { at: start, len: stop - start, inline: true }) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Une dos listas de cortes ordenadas. Donde se pisan, cada byte se oculta una sola vez.
+priv fn join_cuts(a: Vec<Cut>, b: Vec<Cut>, mut out: Vec<Cut>) {
+    out.clear()
+    let i: u64 = 0
+    let k: u64 = 0
+    let done: u64 = 0
+    while i < a.len() || k < b.len() {
+        let c = if k == b.len() || i < a.len() && a[i].at <= b[k].at { a[i] } else { b[k] }
+        if i < a.len() && c == a[i] { i += 1 } else { k += 1 }
+        let from = std.num.max(c.at, done)
+        if from >= c.at + c.len { continue }
+        done = c.at + c.len
+        out.push(Cut { at: from, len: done - from, ..c })
+    }
+}
+
+/// Añade a `out` los bytes visibles `[from, to)` de una hoja compuesta en `text`, con los saltos de
+/// línea del documento y sin los retornos de carro. `start` es donde empieza la hoja.
+priv fn push_plain(text: [u8], map: TextMap, b: bemd_core.Buffer, start: u64, from: u64, to: u64, trim: bool, mut out: Vec<u8>) {
+    let s = start + map.hidden
+    let k: u64 = 0
+    for i in 0..to {
+        while k < map.cuts.len() && start + map.hidden + map.cuts[k].at <= s {
+            s += map.cuts[k].len
+            k += 1
+        }
+        let at = s
+        s += 1
+        if i < from || b.byte(at) == '\r' && at + 1 < b.len() && b.byte(at + 1) == '\n' { continue }
+        // Los dos espacios de un salto duro son marcador.
+        if trim && text[i] == '\n' { while out.len() > 0 && out[out.len() - 1] == ' ' { let _ = out.try_pop() } }
+        out.push(text[i])
+    }
+}
