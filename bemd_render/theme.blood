@@ -31,6 +31,20 @@ pub const IMPORTANTE: u32 = 0xc46b88ff
 pub const ADVERTENCIA: u32 = AVISO
 pub const PRECAUCION: u32 = ARTERIAL
 
+// Fondo de la tarjeta de cada callout. HUESO encima da siempre más de 13:1.
+pub const CALLOUT_BG_NOTE: u32 = 0x101419ff
+pub const CALLOUT_BG_TIP: u32 = 0x101712ff
+pub const CALLOUT_BG_IMPORTANT: u32 = 0x181016ff
+pub const CALLOUT_BG_WARNING: u32 = 0x191610ff
+pub const CALLOUT_BG_CAUTION: u32 = 0x1c0e11ff
+
+// Efectos de `blood_fx.blood`. El resplandor es translúcido: se pinta encima de lo que haya.
+pub const SANGRE_BRILLO: u32 = 0xff4258ff
+pub const SANGRE_FRESCA: u32 = 0xdc1f3aff
+pub const SANGRE_VENA: u32 = 0x9e1328ff
+pub const SANGRE_SECA: u32 = 0x4a0913ff
+pub const SANGRE_RESPLANDOR: u32 = 0xdc1f3a26
+
 // Código y frontmatter. Los tonos por lenguaje los usará `pkg/syntax` en la fase 3.
 pub const CODIGO: u32 = 0xd8d5cfff
 pub const CODIGO_EN_LINEA: u32 = 0xf0b8b0ff

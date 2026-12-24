@@ -1,0 +1,328 @@
+/// Sangre: gotas al escribir, pulso al guardar y adornos fijos.
+///
+/// Todo son rectángulos `Draw` en píxeles físicos. Las gotas no guardan su posición: se calcula a
+/// partir de la edad, así que el recorrido es el mismo a 60 que a 240 fotogramas por segundo.
+/// Con `is_active()` falso no hay nada que animar y el bucle puede dormir.
+namespace bemd_render
+
+pub const MAX_DROPS: u64 = 64
+/// Lo que suelta como mucho una salpicadura.
+const MAX_BURST: u32 = 8
+const PULSE_NS: u64 = 260_000_000
+const MS: u64 = 1_000_000
+/// Píxeles lógicos por segundo al cuadrado.
+const GRAVITY: f32 = 460.0
+/// Freno del aire, por segundo.
+const AIR: f32 = 2.5
+/// Trozos de la estela del pulso, cada uno más tenue que el anterior.
+const PULSE_STEPS: u64 = 32
+
+/// Una gota en el aire. El origen va en píxeles físicos; velocidad y tamaño, en lógicos.
+@derive(Copy)
+struct FlyingDrop {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    size: f32
+    color: u32
+    born_ns: u64
+    life_ns: u64
+}
+
+pub struct BloodFx {
+    priv drops: Vec<FlyingDrop>
+    /// Cuándo empezó el pulso de guardado.
+    priv pulse: Option<u64>
+    priv now_ns: u64
+    priv seed: u64
+}
+
+/// Reserva aquí toda la memoria que usarán las gotas.
+pub fn BloodFx.new() -> BloodFx {
+    BloodFx { drops: Vec.with_capacity(MAX_DROPS), pulse: .None, now_ns: 0, seed: 0x5a9 }
+}
+
+/// Una o dos gotas desde la punta inferior del cursor, que está en `(x, y)` y mide `h` de alto.
+pub fn BloodFx.on_type(mut fx: BloodFx, x: f32, y: f32, h: f32, now_ns: u64) {
+    fx.advance(now_ns)
+    let count: u64 = if fx.random(0.0, 1.0) < 0.35 { 2 } else { 1 }
+    for _ in 0..count {
+        let vx = fx.random(-26.0, 26.0)
+        let vy = fx.random(6.0, 34.0)
+        fx.release(x, y + h, vx, vy, fx.random(1.8, 2.8), 260, 340)
+    }
+}
+
+/// Salpicadura de `count` gotas, 8 como mucho, al saltar de línea, marcar una casilla o borrar.
+pub fn BloodFx.on_burst(mut fx: BloodFx, x: f32, y: f32, count: u32, now_ns: u64) {
+    fx.advance(now_ns)
+    for _ in 0..std.num.min(count, MAX_BURST) {
+        let vx = fx.random(-170.0, 170.0)
+        let vy = fx.random(-130.0, -20.0)
+        fx.release(x, y, vx, vy, fx.random(1.8, 3.6), 290, 340)
+    }
+}
+
+/// Un pulso recorre el borde de la barra superior. Guardar otra vez lo empieza de nuevo.
+pub fn BloodFx.on_save(mut fx: BloodFx, now_ns: u64) {
+    fx.advance(now_ns)
+    fx.pulse = .Some(now_ns)
+}
+
+/// Lleva los efectos a `now_ns` y quita los que acabaron. Verdadero si queda alguno.
+pub fn BloodFx.step(mut fx: BloodFx, now_ns: u64) -> bool {
+    fx.advance(now_ns)
+    let kept: u64 = 0
+    for i in 0..fx.drops.len() {
+        let d = fx.drops[i]
+        if elapsed(d.born_ns, fx.now_ns) >= d.life_ns { continue }
+        fx.drops[kept] = d
+        kept += 1
+    }
+    fx.drops.truncate(kept)
+    if fx.pulse is .Some(start) && elapsed(start, fx.now_ns) >= PULSE_NS { fx.pulse = .None }
+    fx.is_active()
+}
+
+pub fn BloodFx.is_active(fx: BloodFx) -> bool { fx.drops.len() > 0 || fx.pulse.is_some() }
+
+/// Dibuja lo que está vivo. `top_bar_h` es el alto de la barra superior en píxeles físicos; 0 en
+/// modo zen, y entonces el pulso va pegado al borde de la ventana.
+pub fn BloodFx.emit(fx: BloodFx, width: f32, top_bar_h: f32, scale: f32, mut draws: Vec<Draw>) {
+    for d in fx.drops { emit_flying(d, fx.now_ns, scale, mut draws) }
+    if fx.pulse is .Some(start) {
+        let t = elapsed(start, fx.now_ns).to_f32() / PULSE_NS.to_f32()
+        if t < 1.0 { emit_pulse(t, width, top_bar_h, scale, mut draws) }
+    }
+}
+
+/// El reloj no retrocede aunque los avisos lleguen desordenados.
+priv fn BloodFx.advance(mut fx: BloodFx, now_ns: u64) { fx.now_ns = std.num.max(fx.now_ns, now_ns) }
+
+priv fn BloodFx.random(mut fx: BloodFx, low: f32, high: f32) -> f32 {
+    fx.seed = (fx.seed * 1_664_525 + 1_013_904_223) & 0xffff_ffff
+    low + (high - low) * ((fx.seed >> 8).to_f32() / 16_777_216.0)
+}
+
+/// Con el cupo lleno no sale otra: se teclea más deprisa de lo que caen.
+priv fn BloodFx.release(mut fx: BloodFx, x: f32, y: f32, vx: f32, vy: f32, size: f32, min_ms: u64, max_ms: u64) {
+    if fx.drops.len() >= MAX_DROPS { return }
+    let color = if fx.random(0.0, 1.0) < 0.5 { SANGRE_BRILLO } else { SANGRE_FRESCA }
+    let life = fx.random(min_ms.to_f32(), max_ms.to_f32()).to_u64()
+    fx.drops.push(FlyingDrop { x, y, vx, vy, size, color, born_ns: fx.now_ns, life_ns: life * MS })
+}
+
+priv fn elapsed(from_ns: u64, now_ns: u64) -> u64 { if now_ns > from_ns { now_ns - from_ns } else { 0 } }
+
+/// Cuerpo redondeado y, encima, una estela más fina que se alarga con la velocidad de caída.
+priv fn emit_flying(d: FlyingDrop, now_ns: u64, scale: f32, mut draws: Vec<Draw>) {
+    let age = elapsed(d.born_ns, now_ns)
+    if age >= d.life_ns { return }
+    let t = age.to_f32() / 1_000_000_000.0
+    // Caída con freno proporcional a la velocidad: tiende a `limit`.
+    let limit = GRAVITY / AIR
+    let brake = std.f32.exp(0.0 - AIR * t)
+    let glide = (1.0 - brake) / AIR
+    let speed = limit + (d.vy - limit) * brake
+    let x = d.x + d.vx * glide * scale
+    let bottom = std.f32.round(d.y + (limit * t + (d.vy - limit) * glide) * scale)
+
+    let left = 1.0 - age.to_f32() / d.life_ns.to_f32()
+    let alpha = std.f32.min(left * 1.8, 1.0)
+    let stretch = std.f32.clamp(speed / limit, 0.0, 1.0)
+    let w = pixels(d.size * scale)
+    let h = pixels(d.size * (1.0 + 0.7 * stretch) * scale)
+    let x0 = std.f32.round(x - w / 2.0)
+    // Las piezas no se solapan: con transparencia se notaría la junta.
+    let tip = if w >= 3.0 && h >= 3.0 { 1.0 } else { 0.0 }
+    let trail_w = pixels(w * 0.4)
+    let trail_h = pixels(d.size * (0.6 + 2.2 * stretch) * scale)
+    push_quad(x0 + std.f32.floor((w - trail_w) / 2.0), bottom - h - trail_h, trail_w, trail_h, faded(SANGRE_VENA, alpha * 0.75), mut draws)
+    push_quad(x0, bottom - h, w, h - tip, faded(d.color, alpha), mut draws)
+    if tip > 0.0 { push_quad(x0 + 1.0, bottom - tip, w - 2.0, tip, faded(d.color, alpha), mut draws) }
+}
+
+/// `t` va de 0 a 1. La cabeza sale por la derecha y arrastra la estela entera.
+priv fn emit_pulse(t: f32, width: f32, y: f32, scale: f32, mut draws: Vec<Draw>) {
+    let tail = width * 0.45
+    let head = (width + tail) * t
+    let fade = std.f32.min((1.0 - t) * 3.0, 1.0)
+    let line = pixels(2.0 * scale)
+    let halo = pixels(4.0 * scale)
+    let step = tail / PULSE_STEPS.to_f32()
+    for i in 0..PULSE_STEPS {
+        let far = i.to_f32() / (PULSE_STEPS - 1).to_f32()
+        let x1 = std.f32.clamp(std.f32.round(head - i.to_f32() * step), 0.0, width)
+        let x0 = std.f32.clamp(std.f32.round(head - (i + 1).to_f32() * step), 0.0, width)
+        let alpha = fade * (1.0 - far) * (1.0 - far)
+        push_quad(x0, y, x1 - x0, line, faded(blend(SANGRE_BRILLO, SANGRE_FRESCA, far), alpha), mut draws)
+        push_quad(x0, y + line, x1 - x0, halo, faded(SANGRE_RESPLANDOR, alpha), mut draws)
+    }
+}
+
+/// Borde inferior de la barra superior, que acaba en `y`: línea de 1 px, resplandor de 3 px y unos
+/// hilos de sangre en las esquinas, lejos de la columna de texto. En una barra estrecha no hay hilos.
+pub fn emit_blood_bar_edge(x: f32, y: f32, w: f32, scale: f32, mut draws: Vec<Draw>) {
+    let px = pixels(scale)
+    push_quad(x, y, w, px, SANGRE_FRESCA, mut draws)
+    for i in 0..3u64 { push_quad(x, y + (i + 1).to_f32() * px, w, px, faded(SANGRE_RESPLANDOR, 1.0 - i.to_f32() / 3.0), mut draws) }
+    if w < 160.0 * scale { return }
+    for (from_left, at, length) in [(true, 14.0f32, 5.0f32), (true, 25.0, 2.0), (false, 30.0, 3.0), (false, 17.0, 7.0)] {
+        let center = std.f32.round(if from_left { x + at * scale } else { x + w - at * scale })
+        emit_drip(center, y + px, std.f32.round(length * scale), px, mut draws)
+    }
+}
+
+/// Un hilo que cuelga de `y`: arranque ancho, cuello fino y gota en la punta.
+priv fn emit_drip(center: f32, y: f32, length: f32, px: f32, mut draws: Vec<Draw>) {
+    push_quad(center - 2.0 * px, y, 5.0 * px, px, SANGRE_FRESCA, mut draws)
+    push_quad(center, y + px, px, length, SANGRE_VENA, mut draws)
+    push_quad(center - px, y + px + length, 3.0 * px, 2.0 * px, SANGRE_FRESCA, mut draws)
+    push_quad(center, y + 3.0 * px + length, px, px, SANGRE_FRESCA, mut draws)
+}
+
+/// Gota centrada en `(cx, cy)`, de `size` píxeles físicos de alto: punta arriba, base redonda y un
+/// brillo dentro si cabe.
+pub fn emit_blood_droplet(cx: f32, cy: f32, size: f32, color: u32, mut draws: Vec<Draw>) {
+    if !(size >= 1.0) { return }
+    let n = std.f32.round(size)
+    let top = std.f32.round(cy - n / 2.0)
+    let axis = std.f32.floor(cx)
+    let radius = n * 0.34
+    let middle = n - radius
+    // Los lados son las tangentes al círculo trazadas desde la punta.
+    let slope = radius / std.f32.sqrt(middle * middle - radius * radius)
+    let shoulder = middle - radius * radius / middle
+    let from = draws.len()
+    for row in 0..n.to_u64() {
+        let down = row.to_f32() + 0.5
+        let off = down - middle
+        let half = if down < shoulder { down * slope } else { std.f32.sqrt(std.f32.max(radius * radius - off * off, 0.0)) }
+        push_row(from, axis, top + row.to_f32(), half, color, mut draws)
+    }
+    if n < 8.0 { return }
+    let shine = pixels(n * 0.1)
+    push_quad(axis - std.f32.round(radius * 0.35), top + std.f32.round(middle - radius * 0.3), shine, std.f32.round(shine * 1.6), blend(color, HUESO_VIVO, 0.6), mut draws)
+}
+
+/// Icono de la cabecera de un callout, en la caja de lado `size` que empieza en `(x, y)`.
+pub fn emit_callout_icon(tone: bemd_core.CalloutTone, x: f32, y: f32, size: f32, color: u32, mut draws: Vec<Draw>) {
+    if !(size >= 1.0) { return }
+    let n = std.f32.round(size)
+    let left = std.f32.round(x)
+    let top = std.f32.round(y)
+    let axis = left + std.f32.floor(n / 2.0)
+    // De ancho impar, para que quede centrado en `axis`.
+    let side = std.f32.round((n * 0.16 - 1.0) / 2.0)
+    let stem = 2.0 * side + 1.0
+    match tone {
+        // Una `i` con remates.
+        .Note => {
+            push_quad(axis - side, top + std.f32.round(n * 0.08), stem, stem, color, mut draws)
+            let head = std.f32.round(n * 0.36)
+            let foot = std.f32.round(n * 0.92)
+            let serif = pixels(n * 0.09)
+            push_quad(axis - side - stem, top + head, 2.0 * stem, serif, color, mut draws)
+            push_quad(axis - side, top + head + serif, stem, foot - head - 2.0 * serif, color, mut draws)
+            push_quad(axis - side - stem, top + foot - serif, 3.0 * stem, serif, color, mut draws)
+        }
+        // Una chispa: diamante de lados hundidos.
+        .Tip => {
+            let from = draws.len()
+            let radius = n / 2.0
+            for row in 0..n.to_u64() {
+                let off = std.f32.abs(row.to_f32() + 0.5 - radius) / radius
+                push_row(from, axis, top + row.to_f32(), radius * std.f32.pow(1.0 - std.f32.pow(off, 0.75), 1.35), color, mut draws)
+            }
+        }
+        .Important => {
+            let start = std.f32.round(n * 0.06)
+            let waist = std.f32.round(n * 0.38)
+            let end = std.f32.round(n * 0.66)
+            push_quad(axis - side - 1.0, top + start, stem + 2.0, waist - start, color, mut draws)
+            push_quad(axis - side, top + waist, stem, end - waist, color, mut draws)
+            push_quad(axis - side, top + std.f32.round(n * 0.92) - stem, stem, stem, color, mut draws)
+        }
+        // Triángulo lleno con la admiración calada.
+        .Warning => {
+            let from = draws.len()
+            let start = std.f32.round(n * 0.06)
+            let end = std.f32.round(n * 0.92)
+            for row in start.to_u64()..end.to_u64() {
+                let at = (row.to_f32() + 0.5) / n
+                let half = (row.to_f32() + 1.0 - start) / (end - start) * n / 2.0
+                let hole = (at > 0.36 && at < 0.64) || (at > 0.71 && at < 0.82)
+                if hole {
+                    let reach = row_reach(half)
+                    push_quad(axis - reach, top + row.to_f32(), reach - side, 1.0, color, mut draws)
+                    push_quad(axis + side + 1.0, top + row.to_f32(), reach - side, 1.0, color, mut draws)
+                } else {
+                    push_row(from, axis, top + row.to_f32(), half, color, mut draws)
+                }
+            }
+        }
+        .Caution => { emit_blood_droplet(axis, top + n / 2.0, n, color, mut draws) }
+    }
+}
+
+pub fn callout_title(tone: bemd_core.CalloutTone) -> str {
+    match tone {
+        .Note => "NOTA"
+        .Tip => "CONSEJO"
+        .Important => "IMPORTANTE"
+        .Warning => "AVISO"
+        .Caution => "PRECAUCIÓN"
+    }
+}
+
+/// Fondo de la tarjeta. La barra y la etiqueta llevan `callout_color`.
+pub fn callout_bg(tone: bemd_core.CalloutTone) -> u32 {
+    match tone {
+        .Note => CALLOUT_BG_NOTE
+        .Tip => CALLOUT_BG_TIP
+        .Important => CALLOUT_BG_IMPORTANT
+        .Warning => CALLOUT_BG_WARNING
+        .Caution => CALLOUT_BG_CAUTION
+    }
+}
+
+priv fn pixels(size: f32) -> f32 { std.f32.max(std.f32.round(size), 1.0) }
+
+/// Lo vacío y lo invisible no se dibuja.
+priv fn push_quad(x: f32, y: f32, w: f32, h: f32, color: u32, mut draws: Vec<Draw>) {
+    if w <= 0.0 || h <= 0.0 || (color & 0xff) == 0 { return }
+    draws.push(Draw { color, x, y, w, h })
+}
+
+/// Píxeles a cada lado del eje para una fila de semiancho `half`.
+priv fn row_reach(half: f32) -> f32 { std.f32.max(std.f32.round(half - 0.5), 0.0) }
+
+/// Fila de 1 px de una figura simétrica. Alarga la anterior si es igual; `from` es la primera pieza
+/// de la figura en `draws`.
+priv fn push_row(from: u64, axis: f32, y: f32, half: f32, color: u32, mut draws: Vec<Draw>) {
+    let reach = row_reach(half)
+    let w = 2.0 * reach + 1.0
+    let n = draws.len()
+    if n > from && draws[n - 1].x == axis - reach && draws[n - 1].w == w && draws[n - 1].y + draws[n - 1].h == y {
+        draws[n - 1].h += 1.0
+        return
+    }
+    push_quad(axis - reach, y, w, 1.0, color, mut draws)
+}
+
+/// El mismo color con su opacidad multiplicada por `amount`, entre 0 y 1.
+priv fn faded(color: u32, amount: f32) -> u32 {
+    (color & 0xffff_ff00) | std.f32.round((color & 0xff).to_f32() * std.f32.clamp(amount, 0.0, 1.0)).to_u32()
+}
+
+/// De `a` (0) a `b` (1), canal a canal.
+priv fn blend(a: u32, b: u32, amount: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [24u32, 16, 8, 0] {
+        let from = ((a >> shift) & 0xff).to_f32()
+        let to = ((b >> shift) & 0xff).to_f32()
+        out |= std.f32.round(from + (to - from) * amount).to_u32() << shift
+    }
+    out
+}
