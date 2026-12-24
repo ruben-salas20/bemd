@@ -1,0 +1,196 @@
+namespace bemd_render
+
+priv fn help_frame(width: f32, height: f32, scale: f32) -> ChromeLayout { ChromeLayout.new(width, height, scale, ChromeParts {}) }
+
+/// El panel abierto y puesto al día.
+priv fn help_at(width: f32, height: f32, scale: f32) -> HelpModal {
+    let h = HelpModal.new()
+    h.toggle()
+    h.update(help_frame(width, height, scale))
+    h
+}
+
+priv fn help_texts(h: HelpModal) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in h.paint.labels() { out.push(x.text.to_str() ?? "<utf-8 inválido>") }
+    out
+}
+
+/// Sitio del texto que dice exactamente `text`. Vacío si no está.
+priv fn help_band(h: HelpModal, text: str) -> Rect {
+    for x in h.paint.labels() { if (x.text.to_str() ?? "") == text { return x.band } }
+    Rect {}
+}
+
+priv fn inside_of(r: Rect, outer: Rect) -> bool {
+    r.x >= outer.x && r.y >= outer.y && r.x + r.w <= outer.x + outer.w && r.y + r.h <= outer.y + outer.h
+}
+
+test "la ayuda se centra a 1536×960 en dos columnas, sobre un velo" {
+    let h = help_at(1536.0, 960.0, 1.0)
+    // 88 de cabecera, 13 filas de 26, dos títulos de 30, 18 entre grupos y 28 abajo.
+    assert h.area == Rect { x: 408.0, y: 214.0, w: 720.0, h: 532.0 }
+    let d = h.paint.draws
+    assert d.len() == 4
+    // El velo cubre también las barras y deja ver el documento.
+    assert d[0].x == 0.0 && d[0].y == 0.0 && d[0].w == 1536.0 && d[0].h == 960.0
+    assert d[0].color == 0x0a0a0ab8
+    assert d[1].color == COAGULO && d[1].x == 408.0 && d[1].w == 720.0 && d[1].h == 532.0
+    assert d[2].color == SUPERFICIE && d[2].x == 409.0 && d[2].y == 215.0 && d[2].w == 718.0 && d[2].h == 530.0
+    assert d[3].color == CARMESI && d[3].x == 436.0 && d[3].w == 56.0 && d[3].h == 3.0
+
+    let files = help_band(h, "Archivos y carpetas")
+    let views = help_band(h, "Vistas y navegación")
+    let edit = help_band(h, "Edición y tablas")
+    assert files.x == views.x && views.y > files.y
+    assert edit.y == files.y && edit.x >= files.x + files.w + 32.0
+}
+
+test "por debajo de 860 px lógicos hay una columna" {
+    for (width, scale, columns) in [(860.0f32, 1.0f32, 2u32), (859.0, 1.0, 1), (1075.0, 1.25, 2), (1074.0, 1.25, 1)] {
+        let h = help_at(width, 1200.0, scale)
+        let files = help_band(h, "Archivos y carpetas")
+        let edit = help_band(h, "Edición y tablas")
+        assert (edit.x == files.x) == (columns == 1)
+        assert (edit.y == files.y) == (columns == 2)
+    }
+    let h = help_at(768.0, 960.0, 1.0)
+    assert h.area == Rect { x: 174.0, y: 73.0, w: 420.0, h: 814.0 }
+    assert h.paint.labels().len() == 1 + 3 + 2 * 22
+}
+
+test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
+    let expected = [
+        ("Ctrl+P", "Abrir archivo"), ("Ctrl+Shift+P", "Abrir carpeta"), ("Ctrl+N", "Nuevo"), ("Ctrl+S", "Guardar")
+        ("Ctrl+Shift+S", "Guardar como"), ("Ctrl+Q", "Cerrar"), ("Ctrl+E", "Lectura"), ("Ctrl+Shift+E", "Doble")
+        ("F11", "Modo zen"), ("Ctrl+F", "Buscar"), ("Ctrl+O", "Ir a título"), ("Ctrl+Shift+O", "Índice / Archivos")
+        ("F1 / Ctrl+/", "Esta ayuda"), ("Ctrl+B", "Negrita"), ("Ctrl+I", "Cursiva"), ("Ctrl+K", "Enlace")
+        ("Ctrl+Z", "Deshacer"), ("Ctrl+Shift+Z", "Rehacer"), ("Tab", "Siguiente celda o más sangría")
+        ("Shift+Tab", "Anterior celda o menos sangría"), ("Ctrl+rueda", "Zoom"), ("Ctrl+0", "Zoom al 100 %"),
+    ]
+    for width in [1536.0f32, 768.0] {
+        let h = help_at(width, 960.0, 1.0)
+        let texts = help_texts(h)
+        assert texts[0] == "Atajos de bemd" && h.paint.labels()[0].para.color == HUESO_VIVO
+        for group in ["Archivos y carpetas", "Vistas y navegación", "Edición y tablas"] { assert texts.contains(group) }
+        assert texts.len() == 1 + 3 + 2 * expected.len()
+        for (keys, action) in expected {
+            let k = help_band(h, keys)
+            let a = help_band(h, action)
+            assert k.w > 0.0 && k.y == a.y && k.x + k.w == a.x
+        }
+        for x in h.paint.labels() {
+            assert inside_of(x.band, h.area) && inside_of(x.clip, h.area)
+            if x.para.font == MONO { assert x.para.color == ARTERIAL }
+        }
+    }
+}
+
+test "la ayuda se abre, se cierra y cerrada no dibuja nada" {
+    let l = help_frame(1536.0, 960.0, 1.0)
+    let h = HelpModal.new()
+    h.update(l)
+    assert !h.open && h.paint.draws.len() == 0 && h.paint.labels().len() == 0 && h.area.w == 0.0
+    h.toggle()
+    h.update(l)
+    assert h.open && h.paint.draws.len() > 0
+    h.toggle()
+    assert !h.open
+    h.toggle()
+    h.update(l)
+    h.close()
+    // Cerrada no recibe clics, aunque aún no se haya vuelto a dibujar.
+    assert !h.open && !h.hit_inside(768.0, 480.0)
+    h.close()
+    assert !h.open
+    h.update(l)
+    assert h.paint.draws.len() == 0 && h.paint.labels().len() == 0 && h.area.w == 0.0
+}
+
+test "un clic dentro de la ayuda se distingue de uno fuera" {
+    let h = help_at(1536.0, 960.0, 1.0)
+    assert h.hit_inside(768.0, 480.0) && h.hit_inside(408.0, 214.0) && h.hit_inside(1127.0, 745.0)
+    assert !h.hit_inside(407.0, 480.0) && !h.hit_inside(1128.0, 480.0)
+    assert !h.hit_inside(768.0, 213.0) && !h.hit_inside(768.0, 746.0)
+}
+
+test "en una ventana baja la ayuda no se sale y se desplaza hasta el final" {
+    let h = help_at(768.0, 460.0, 1.0)
+    let l = help_frame(768.0, 460.0, 1.0)
+    assert h.area.y == 12.0 && h.area.h == 436.0
+    assert help_texts(h).contains("Abrir archivo") && !help_texts(h).contains("Zoom al 100 %")
+    h.scroll_by(99_999.0)
+    h.update(l)
+    // El título se queda, y la última fila se ve entera.
+    let texts = help_texts(h)
+    assert texts[0] == "Atajos de bemd" && !texts.contains("Abrir archivo")
+    let last = help_band(h, "Zoom al 100 %")
+    assert last.h == 26.0 && inside_of(last, h.area)
+    // Si la ventana crece, vuelve a su sitio.
+    h.update(help_frame(768.0, 960.0, 1.0))
+    assert help_texts(h).contains("Abrir archivo")
+    // Y al abrirla de nuevo empieza por el principio.
+    h.update(l)
+    h.scroll_by(200.0)
+    h.close()
+    h.toggle()
+    h.update(l)
+    assert help_texts(h).contains("Abrir archivo")
+}
+
+test "la ayuda aguanta ventanas diminutas y cae en píxeles enteros" {
+    for (width, height) in [(300.0f32, 200.0f32), (90.0, 90.0), (10.0, 10.0), (0.0, 0.0)] {
+        let h = help_at(width, height, 1.0)
+        assert h.area.w >= 0.0 && h.area.h >= 0.0
+        for d in h.paint.draws { assert d.x >= 0.0 && d.y >= 0.0 && d.x + d.w <= width && d.y + d.h <= height }
+        for x in h.paint.labels() { assert x.band.w >= 0.0 && x.clip.w >= 0.0 && x.clip.h >= 0.0 }
+    }
+    let h = help_at(1920.0, 1200.0, 1.25)
+    for d in h.paint.draws { assert std.f32.round(d.x) == d.x && std.f32.round(d.y) == d.y && std.f32.round(d.h) == d.h }
+    for x in h.paint.labels() { assert std.f32.round(x.band.x) == x.band.x && std.f32.round(x.band.y) == x.band.y }
+}
+
+test "volver a dibujar la ayuda no pide memoria" {
+    let l = help_frame(1536.0, 960.0, 1.0)
+    let h = help_at(1536.0, 960.0, 1.0)
+    let before = std.perf.heap_allocs()
+    for _ in 0..20u32 { h.update(l) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "la barra inferior enseña F1 atajos y un clic en la pista se reconoce" {
+    let c = Chrome.new()
+    assert !c.hit_help(0.0, 0.0)
+    c.update(help_frame(1536.0, 960.0, 1.0), DocStats.new())
+    let hint = c.label(.Help)
+    assert (hint.text.to_str() ?? "") == "F1 atajos" && hint.para.color == CENIZA
+    assert hint.band == Rect { x: 1468.0, y: 932.0, w: 56.0, h: 28.0 }
+    assert c.hit_help(1468.0, 932.0) && c.hit_help(1523.0, 959.0)
+    assert !c.hit_help(1467.0, 940.0) && !c.hit_help(1524.0, 940.0) && !c.hit_help(1500.0, 931.0)
+    // Pegada a la derecha, como las cifras.
+    let d = hint.draw(Strip { page: 1, y: 64, w: 61, h: 18, id: 1 }, 1.0)
+    assert d.x + d.w - 6.0 == 1524.0
+    // En modo zen no hay barra, ni pista donde pulsar.
+    c.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts { zen: true }), DocStats.new())
+    assert c.label(.Help).text.len() == 0 && !c.hit_help(1500.0, 940.0)
+}
+
+test "la pista nunca se acerca a las cifras y se esconde si no cabe" {
+    let c = Chrome.new()
+    for scale in [1.0f32, 1.25] {
+        for index in [false, true] {
+            for step in 0..200u64 {
+                let width = (1600.0 - step.to_f32() * 7.0) * scale
+                c.update(ChromeLayout.new(width, 600.0, scale, ChromeParts { index }), DocStats.new())
+                if c.label(.Help).text.len() == 0 { continue }
+                let stats = c.label(.Stats).band
+                let hint = c.label(.Help).band
+                assert stats.x + stats.w + 24.0 * scale <= hint.x + 1.0 && hint.x + hint.w < width
+            }
+        }
+    }
+    c.update(help_frame(1000.0, 600.0, 1.0), DocStats.new())
+    assert c.label(.Help).text.len() > 0
+    c.update(help_frame(768.0, 600.0, 1.0), DocStats.new())
+    assert c.label(.Help).text.len() == 0 && !c.hit_help(740.0, 590.0)
+}
