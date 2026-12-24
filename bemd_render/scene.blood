@@ -100,6 +100,27 @@ priv struct Label {
 
 priv fn Label.new(para: Para) -> Label { Label { text: "", para, strip: .None, dirty: false } }
 
+/// El otro panel del modo Doble: lo que `View` tiene por separado para cada uno. Ver `flip`.
+priv struct Pane {
+    groups: Vec<Group>
+    stale: bool
+    blocks: Heights
+    restack: bool
+    scroll: f32
+    placed: f32
+    content: f32
+    active: Option<Active>
+    focus: Option<Focus>
+    x: f32
+    width: f32
+    column: f32
+    raw: bool
+}
+
+priv fn Pane.raw() -> Pane {
+    Pane { groups: [], stale: true, blocks: Heights.new(), restack: true, scroll: 0.0, placed: 0.0, content: 0.0, active: .None, focus: .None, x: 0.0, width: 0.0, column: 0.0, raw: true }
+}
+
 /// Lo que ve el usuario de un documento: hojas, desplazamiento y cursor.
 pub struct View {
     pub width: f32
@@ -139,6 +160,19 @@ pub struct View {
     /// Alturas de los grupos. Si cambió cuántos hay, `restack` pide rehacerla.
     priv blocks: Heights
     priv restack: bool
+    /// Zona de la ventana que ocupa el panel, y ancho de su columna de texto.
+    priv pane_x: f32
+    priv pane_width: f32
+    priv column: f32
+    /// El panel enseña el Markdown tal cual.
+    priv raw: bool
+    priv view_mode: ViewMode
+    /// La vista de lectura en el modo Doble. En los demás, un panel crudo vacío.
+    priv twin: Pane
+    /// Lo último que señaló el puntero estaba en `twin`.
+    priv over_twin: bool
+    /// Tras cambiar de modo, el sitio del documento que tiene que seguir a esa altura.
+    priv anchor: Option<(SyncScroll, f32)>
     priv atlas: Atlas
     priv active: Option<Active>
     priv goal_x: Option<f32>
@@ -177,6 +211,9 @@ pub struct View {
     priv active_fragments: Fragments
     priv line_cuts: Vec<Cut>
     priv hide: Vec<Cut>
+    /// Lo que además oculta la vista de lectura, y dónde se une con `hide`.
+    priv reading: Vec<Cut>
+    priv joined: Vec<Cut>
     priv piece: Vec<bemd_core.InlineSpan>
 }
 
@@ -219,6 +256,7 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         cost: StageCost {}, scroll: 0.0, placed: 0.0, content: 0.0, downward: true, scrolling: false
         pin: .None, follow: true, groups: [], stale: true, blocks: Heights.new(), restack: true
         selection: bemd_core.Selection.at(0), lit_from: 0, lit_to: 0, held: false, focus: .None, edited: false
+        pane_x: 0.0, pane_width: width, column: column(width, scale), raw: false, view_mode: .Live, twin: Pane.raw(), over_twin: false, anchor: .None
         atlas: Atlas.new(strip_width(scale)), active: .None, goal_x: .None
         gutter: Label.new(Para { font: MONO, size: 15.0, line: 40.0, color: MARCADOR })
         chrome, bars, figures, words: [], pieces: [], stats: DocStats.new(), recount: true
@@ -226,7 +264,7 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         plan: PrefetchPlan.new(), near: [], near_ids: []
         text: std.bytes.Bytes.new(), scanner: bemd_core.InlineScanner.new(), spans: [], runs: [], sums: LineSums.new(), rects: [], draws: []
         block_text: std.bytes.Bytes.new(), parts: [], levels: [], active_map: TextMap {}, leaf_map: TextMap {}
-        fragments: Fragments.new(), active_fragments: Fragments.new(), line_cuts: [], hide: [], piece: []
+        fragments: Fragments.new(), active_fragments: Fragments.new(), line_cuts: [], hide: [], reading: [], joined: [], piece: []
     }
 }
 
@@ -235,18 +273,37 @@ priv fn strip_width(scale: f32) -> u32 { std.f32.ceil((COLUMN + 2.0 * PAD) * sca
 /// La ventana cambió de tamaño o de escala.
 pub fn View.resize(mut v: View, width: f32, height: f32, scale: f32) {
     if v.width == width && v.height == height && v.ui_scale == scale { return }
-    let before = column(v.width, v.scale)
-    let reflow = v.ui_scale != scale
+    let rescaled = v.ui_scale != scale
     v.width = width
     v.height = height
     v.ui_scale = scale
     v.scale = scale * v.zoom
-    if reflow || column(width, v.scale) != before { v.reflow() }
+    if v.refit(rescaled) { v.forget_gpu() }
 }
 
 /// Hay que volver a componerlo todo.
 priv fn View.reflow(mut v: View) {
     v.forget_gpu()
+    let _ = v.refit(true)
+}
+
+/// Reparte la ventana entre los paneles. Verdadero si alguno tiene que volver a componerse: cambió
+/// su columna, o lo pide `force`.
+priv fn View.refit(mut v: View, force: bool) -> bool {
+    if v.view_mode != .Split { return v.fit_pane(0.0, v.width, column(v.width, v.scale), force) }
+    let split = split_layout(v)
+    let left = v.fit_pane(split.left.x, split.left.w, pane_column(split.left.w, v.scale), force)
+    flip(mut v)
+    let right = v.fit_pane(split.right.x, split.right.w, pane_column(split.right.w, v.scale), force)
+    flip(mut v)
+    left || right
+}
+
+priv fn View.fit_pane(mut v: View, x: f32, width: f32, column: f32, force: bool) -> bool {
+    v.pane_x = x
+    v.pane_width = width
+    if v.column == column && !force { return false }
+    v.column = column
     for g in mut v.groups {
         for leaf in mut g.leaves { leaf.dirty = true }
     }
@@ -254,7 +311,110 @@ priv fn View.reflow(mut v: View) {
     // Las alturas estimadas y los márgenes dependen de la escala.
     for i in 0..v.groups.len() { v.measure(i) }
     v.restack = true
+    true
 }
+
+priv fn split_layout(v: View) -> SplitLayout { SplitLayout.new(frame_of(v).body, v.ui_scale) }
+
+/// Intercambia los dos paneles: lo que se haga hasta el siguiente `flip` vale para el otro. Es lo
+/// que permite que los dos se compongan, pinten y pulsen con el mismo código.
+priv fn flip(mut v: View) {
+    std.mem.swap(mut v.groups, mut v.twin.groups)
+    std.mem.swap(mut v.stale, mut v.twin.stale)
+    std.mem.swap(mut v.blocks, mut v.twin.blocks)
+    std.mem.swap(mut v.restack, mut v.twin.restack)
+    std.mem.swap(mut v.scroll, mut v.twin.scroll)
+    std.mem.swap(mut v.placed, mut v.twin.placed)
+    std.mem.swap(mut v.content, mut v.twin.content)
+    std.mem.swap(mut v.active, mut v.twin.active)
+    std.mem.swap(mut v.focus, mut v.twin.focus)
+    std.mem.swap(mut v.pane_x, mut v.twin.x)
+    std.mem.swap(mut v.pane_width, mut v.twin.width)
+    std.mem.swap(mut v.column, mut v.twin.column)
+    std.mem.swap(mut v.raw, mut v.twin.raw)
+}
+
+/// El modo Doble tiene los dos paneles a la vista. En una ventana muy estrecha solo cabe el crudo.
+priv fn has_twin(v: View) -> bool { v.view_mode == .Split && v.twin.width > 0.0 }
+
+pub fn View.mode(v: View) -> ViewMode { v.view_mode }
+
+/// Cambia de modo sin perder el sitio: deja quieta la línea del cursor o, si no se ve, lo que haya
+/// en el centro de la ventana.
+pub fn View.set_mode(mut v: View, mode: ViewMode) {
+    if mode == v.view_mode { return }
+    // Con una edición sin dibujar, las posiciones aún no valen; al dibujarla se busca el cursor.
+    if v.active.is_some() && !v.stale && !v.restack && v.pin.is_none() {
+        let caret = v.caret_rect()
+        if caret.y >= 0.0 && caret.y + caret.h <= v.height {
+            v.pin = .Some(caret.y)
+        } else {
+            let middle = std.f32.round(v.height / 2.0)
+            v.anchor = .Some((sync_at(v, v.placed + middle), middle))
+        }
+    }
+    v.release_focus()
+    v.active = .None
+    v.goal_x = .None
+    v.over_twin = false
+    if v.view_mode == .Split {
+        for g in v.groups {
+            for leaf in g.leaves { release_strips(mut v.atlas, leaf) }
+        }
+        flip(mut v)
+        v.twin = Pane.raw()
+    } else if mode == .Split {
+        flip(mut v)
+    }
+    v.view_mode = mode
+    // En el modo Doble, el panel compuesto acaba de pasar a `twin`.
+    if mode == .Split { flip(mut v) }
+    for g in mut v.groups {
+        if !reads_apart(g.kind) { continue }
+        for leaf in mut g.leaves { leaf.dirty = true }
+    }
+    if mode == .Split { flip(mut v) }
+    v.chrome.mode = chrome_mode(mode)
+    let _ = v.refit(false)
+}
+
+/// Adopta el tamaño del texto, el modo zen y el modo de vista de `from`.
+pub fn View.copy_prefs(mut v: View, from: View) {
+    v.set_zoom(from.zoom)
+    v.set_zen(from.zen)
+    v.set_mode(from.view_mode)
+}
+
+/// El sitio del documento que hay a `y` píxeles de su principio, para encontrarlo en otro panel.
+priv fn sync_at(v: View, y: f32) -> SyncScroll {
+    let skip = v.pixels(v.style(v.groups[0].kind).before).to_f32()
+    let down = y - TOP * v.scale + skip
+    let s = SyncScroll.at(v.blocks, v.groups.len(), skip, down)
+    let i = s.block.index
+    let leaves = v.groups[i].leaves.len()
+    if leaves < 2 || s.slack != 0.0 { return s }
+    SyncScroll { leaf: v.sync_rows(i).point(v.groups[i].rows, down - v.blocks.before(i).to_f32()), leaves, ..s }
+}
+
+/// A cuántos píxeles del principio del documento está ese sitio en este panel.
+priv fn sync_y(v: View, s: SyncScroll) -> f32 {
+    let skip = v.pixels(v.style(v.groups[0].kind).before).to_f32()
+    let i = s.block.index
+    let whole = s.leaves < 2 || i >= v.groups.len() || v.groups[i].leaves.len() != s.leaves
+    let down = if whole {
+        s.y(v.blocks, v.groups.len(), skip)
+    } else {
+        std.num.max(v.blocks.before(i).to_f32() + v.sync_rows(i).y(v.groups[i].rows, s.leaf), skip)
+    }
+    down + TOP * v.scale - skip
+}
+
+priv fn View.sync_rows(v: View, i: u64) -> SyncRows {
+    SyncRows { count: v.groups[i].leaves.len(), before: v.pixels(v.style(v.groups[i].kind).before).to_f32(), total: v.groups[i].height.to_f32() }
+}
+
+/// El estilo con el que este panel muestra un bloque.
+priv fn View.style(v: View, kind: bemd_core.BlockKind) -> BlockStyle { if v.raw { raw_style() } else { block_style(kind) } }
 
 /// Tamaño del texto; 1 es el normal. Mantiene en su sitio la línea del cursor, o el centro de la
 /// ventana si el cursor no se ve.
@@ -268,12 +428,17 @@ pub fn View.set_zoom(mut v: View, zoom: f32) {
     v.scale = v.ui_scale * next
     v.scroll = (v.scroll + v.height / 2.0) * ratio - v.height / 2.0
     // Hasta que se compongan, las hojas miden lo de antes en proporción.
-    for g in mut v.groups {
+    stretch(mut v.groups, ratio)
+    stretch(mut v.twin.groups, ratio)
+    v.reflow()
+}
+
+priv fn stretch(mut groups: Vec<Group>, ratio: f32) {
+    for g in mut groups {
         for leaf in mut g.leaves {
             if leaf.height > 0 { leaf.height = std.num.max(std.f32.round(leaf.height.to_f32() * ratio).to_u32(), 1) }
         }
     }
-    v.reflow()
 }
 
 pub fn View.set_zen(mut v: View, on: bool) {
@@ -330,8 +495,17 @@ pub fn View.apply(mut v: View, change: bemd_core.Change) {
     v.recount = true
     v.follow = true
     v.goal_x = .None
-    v.stale = true
     v.edited = true
+    v.regroup(change)
+    if v.view_mode != .Split { return }
+    flip(mut v)
+    v.regroup(change)
+    flip(mut v)
+}
+
+/// Cambia en este panel los grupos de los bloques que cambiaron.
+priv fn View.regroup(mut v: View, change: bemd_core.Change) {
+    v.stale = true
     if change.removed == 1 && change.added == 1 && change.first < v.groups.len() {
         v.groups[change.first].stale = true
         return
@@ -389,6 +563,7 @@ priv fn sync_leaves(mut v: View, d: bemd_core.Document) {
         start += b.len
     }
     v.stale = false
+    if v.raw { v.extend_last(d) }
     if !v.restack { return }
     v.blocks.clear()
     for g in v.groups { v.blocks.push(g.height) }
@@ -396,9 +571,21 @@ priv fn sync_leaves(mut v: View, d: bemd_core.Document) {
     v.restack = false
 }
 
+/// En crudo, la última hoja enseña también la línea vacía del final del archivo. Borrar lo que
+/// había detrás convierte en última a una hoja que no se ha editado.
+priv fn View.extend_last(mut v: View, d: bemd_core.Document) {
+    let g = v.groups.len() - 1
+    let n = v.groups[g].leaves.len() - 1
+    let part = raw_part(v.groups[g].leaves[n].part, d.buffer, d.blocks.start_of(g))
+    if part == v.groups[g].leaves[n].part { return }
+    v.groups[g].leaves[n].part = part
+    v.groups[g].leaves[n].dirty = true
+    v.measure(g)
+}
+
 /// Suma las alturas de las hojas de un grupo.
 priv fn View.measure(mut v: View, index: u64) {
-    let style = block_style(v.groups[index].kind)
+    let style = v.style(v.groups[index].kind)
     let gap = v.pixels(style.gap)
     let height = v.pixels(style.before) + v.pixels(style.after) - gap
     let several = v.groups[index].leaves.len() > 1
@@ -426,7 +613,7 @@ priv fn View.pixels(v: View, logical: f32) -> i64 { std.f32.round(logical * v.sc
 /// Dónde empieza la primera hoja de un grupo, contando desde el principio del documento.
 priv fn View.group_top(v: View, index: u64) -> f32 {
     // El primer bloque no lleva margen encima.
-    let margins = v.pixels(block_style(v.groups[index].kind).before) - v.pixels(block_style(v.groups[0].kind).before)
+    let margins = v.pixels(v.style(v.groups[index].kind).before) - v.pixels(v.style(v.groups[0].kind).before)
     TOP * v.scale + (v.blocks.before(index) + margins).to_f32()
 }
 
@@ -436,7 +623,7 @@ priv fn leaf_y(v: View, group: u64, leaf: u64) -> f32 { v.group_top(group) + v.g
 /// La última hoja que empieza en `y` o más arriba, en pantalla; la primera si no hay ninguna.
 priv fn leaf_above(v: View, y: f32) -> (u64, u64) {
     let down = y + v.placed
-    let first = v.pixels(block_style(v.groups[0].kind).before)
+    let first = v.pixels(v.style(v.groups[0].kind).before)
     let group = v.blocks.find(std.f32.floor(down - TOP * v.scale).to_i64() + first)
     let inside = down - v.group_top(group)
     // En el margen de encima de un bloque aún manda el anterior.
@@ -460,6 +647,8 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
             split_lines(b.kind, v.block_text, b.body, [], mut v.parts)
         }
     }
+
+    if v.raw { for p in mut v.parts { p = raw_part(p, d.buffer, start) } }
 
     // Las hojas iguales por delante y por detrás de la edición no se vuelven a componer.
     let old = v.groups[index].leaves.len()
@@ -528,15 +717,15 @@ pub fn View.caret_rect(v: View) -> Rect {
 /// Sangría de una hoja en píxeles físicos. Un anidado muy hondo no pasa de media columna.
 priv fn View.indent(v: View, group: u64, leaf: u64) -> f32 {
     let g = v.groups[group]
-    let raw = block_style(g.kind).indent * g.leaves[leaf].part.depth.to_f32() * v.scale
-    std.f32.round(std.num.min(raw, column(v.width, v.scale) / 2.0))
+    let raw = v.style(g.kind).indent * g.leaves[leaf].part.depth.to_f32() * v.scale
+    std.f32.round(std.num.min(raw, v.column / 2.0))
 }
 
 priv fn column(width: f32, scale: f32) -> f32 {
     std.f32.round(std.num.clamp(width / scale - 2.0 * GUTTER, 200.0, COLUMN) * scale)
 }
 
-priv fn View.left(v: View) -> f32 { std.f32.round((v.width - column(v.width, v.scale)) / 2.0) }
+priv fn View.left(v: View) -> f32 { v.pane_x + std.f32.round((v.pane_width - v.column) / 2.0) }
 
 /// Compone y pinta lo que haga falta y emite el fotograma. `caret` es un offset del archivo;
 /// `preedit`, la composición en curso.
@@ -544,6 +733,11 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     let begin = std.perf.now_ns()
     v.atlas.begin_frame()
     sync_leaves(mut v, d)
+    if v.view_mode == .Split {
+        flip(mut v)
+        sync_leaves(mut v, d)
+        flip(mut v)
+    }
     v.cost.style_ns += std.perf.now_ns() - begin
     let selected = if v.selection.head == caret { v.selection } else { bemd_core.Selection.at(caret) }
     if v.recount {
@@ -560,16 +754,23 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     let pin = std.mem.take(mut v.pin)
     let line = v.refocus(d, pos.index, leaf, start, caret - start)
     if line.is_none() { line = pin }
-    v.compose_active(d, pos.index, leaf, start, caret - start, preedit)
+    let anchor = v.anchor
+    let steady = pin.is_some() || anchor.is_some()
+    v.compose_active(d, pos.index, leaf, start, caret - start, if v.view_mode == .Read { "" } else { preedit })
 
     let t0 = std.perf.now_ns()
     place(mut v, line)
     let spent = v.cost
-    if !v.emit(d) {
-        // Solo si los huecos están demasiado repartidos: se vacía y se pinta lo visible, que cabe.
-        v.atlas.reset()
-        place(mut v, .None)
-        v.emit(d)
+    v.draw_window(d)
+    // Tras cambiar de modo o de tamaño, lo visible se acaba de medir y puede haber movido el sitio
+    // que había que conservar.
+    for _ in 0..3 {
+        let drawn = v.placed
+        if !steady { break }
+        v.anchor = anchor
+        place(mut v, line)
+        if v.placed == drawn { break }
+        v.draw_window(d)
     }
     Painter.draw(v.draws, VACIO)
     let nested = v.cost.style_ns + v.cost.shape_ns + v.cost.paint_ns + v.cost.upload_ns
@@ -583,6 +784,7 @@ priv fn View.is_focus(v: View, group: u64, leaf: u64) -> bool { v.focus is .Some
 /// la altura en pantalla que tenía la línea del cursor, para dejarla donde estaba.
 priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, start: u64, offset: u64) -> Option<f32> needs { Shaper } {
     let edited = std.mem.replace(mut v.edited, false)
+    if v.view_mode != .Live { return .None }
     if v.held && !edited && v.focus.is_some() { return .None }
     let part = v.groups[group].leaves[leaf].part
     let next = Focus {
@@ -680,50 +882,14 @@ priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index
     let active = slot == SLOT_ACTIVE
     let kind = v.groups[group].kind
     let part = v.groups[group].leaves[index].part
-    let style = block_style(kind)
-    let open = v.is_focus(group, index)
-    let body = if open && v.focus is .Some(f) { f.body } else { part.body }
-
-    v.text.clear()
-    if open || style.decor != .Divider {
-        d.buffer.copy_into(start + std.num.min(part.prefix, body), start + body, mut v.text)
-    }
-    let map = TextMap { hidden: part.prefix, cuts: std.mem.take(mut v.leaf_map.cuts) }
+    let style = v.style(kind)
+    let para = style.para.scaled(v.scale, v.column - v.indent(group, index))
+    let map = TextMap { hidden: if v.raw { 0 } else { part.prefix }, cuts: std.mem.take(mut v.leaf_map.cuts) }
     if active {
         std.mem.swap(mut map.cuts, mut v.active_map.cuts)
         std.mem.swap(mut v.fragments, mut v.active_fragments)
     }
-    hide_line_starts(kind, part.margin.to_u64(), mut v.text, mut v.line_cuts)
-    normalize(mut v.text.slice_mut(0, v.text.len()), open || style.keep_breaks)
-
-    // Qué marcadores no se ven. Se decide sobre el texto completo y después se quitan de él.
-    let para = style.para.scaled(v.scale, column(v.width, v.scale) - v.indent(group, index))
-    v.runs.clear()
-    v.spans.clear()
-    v.hide.clear()
-    if style.inline {
-        scan_leaf(kind, mut v.scanner, v.text, mut v.piece, mut v.spans)
-        v.fragments.read(v.text, v.spans)
-        let (lo, hi) = if open && v.focus is .Some(f) { (f.lo.saturating_sub(part.prefix), f.hi.saturating_sub(part.prefix)) } else { (0u64, 0u64) }
-        let lines = TextMap { shown: v.text.len(), cuts: std.mem.take(mut v.line_cuts) }
-        v.fragments.reveal(lines, open, lo, hi)
-        std.mem.swap(mut v.line_cuts, mut lines.cuts)
-        v.fragments.hidden(v.spans, mut v.hide)
-    } else {
-        v.fragments.read("", v.spans)
-        let shown = v.focus is .Some(f) && f.group == group && f.fences
-        if kind is .Code && !shown {
-            let block = start - part.from
-            let (glyph, len) = opening_fence(d.buffer, block, block + d.blocks.get(group).body)
-            hide_fences(v.text.view_range(0, std.num.min(v.text.len(), part.body)), part.first, index + 1 == v.groups[group].leaves.len(), glyph, len, mut v.hide)
-        }
-    }
-    line_runs(kind, para, v.text, if kind is .List { part.mark != .None } else { part.first }, mut v.runs)
-    merge_cuts(v.line_cuts, v.hide, mut map.cuts)
-    fold_runs(v.hide, mut v.runs)
-    fold_spans(v.hide, mut v.spans)
-    fold_text(v.hide, mut v.text)
-    map.shown = v.text.len()
+    if v.raw { v.raw_text(d, group, index, start, para, mut map) } else { v.visible_text(d, group, index, start, para, mut map) }
 
     if preedit.len() > 0 {
         map.extra_at = map.to_visible(offset)
@@ -781,6 +947,114 @@ priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index
     v.groups[group].leaves[index].fit(extent, v.rects)
     v.grow(group, index, leaf_height(v, v.groups[group].leaves[index], style) - before)
     v.groups[group].leaves[index].picture = picture
+}
+
+/// Deja en `text` una hoja tal como está en el archivo, y en `runs` el color de sus marcadores.
+priv fn View.raw_text(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64, para: Para, mut map: TextMap) {
+    let kind = v.groups[group].kind
+    let part = v.groups[group].leaves[index].part
+    v.text.clear()
+    d.buffer.copy_into(start, start + part.body, mut v.text)
+    normalize(mut v.text.slice_mut(0, v.text.len()), true)
+    v.runs.clear()
+    v.spans.clear()
+    if block_style(kind).inline { if is_single(kind) { v.scanner.scan_leaf(v.text, mut v.spans) } else { v.scanner.scan(v.text, mut v.spans) } }
+    raw_runs(kind, part, para, v.text, v.spans, mut v.runs)
+    v.spans.clear()
+    v.fragments.read("", v.spans)
+    map.cuts.clear()
+    map.shown = v.text.len()
+}
+
+/// Deja en `text` lo que se ve de una hoja compuesta, y en `runs` y `spans` sus estilos.
+priv fn View.visible_text(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64, para: Para, mut map: TextMap) {
+    let kind = v.groups[group].kind
+    let part = v.groups[group].leaves[index].part
+    let style = block_style(kind)
+    let open = v.is_focus(group, index)
+    let body = if open && v.focus is .Some(f) { f.body } else { part.body }
+
+    v.text.clear()
+    if open || style.decor != .Divider {
+        d.buffer.copy_into(start + std.num.min(part.prefix, body), start + body, mut v.text)
+    }
+    hide_line_starts(kind, part.margin.to_u64(), mut v.text, mut v.line_cuts)
+    normalize(mut v.text.slice_mut(0, v.text.len()), open || style.keep_breaks)
+
+    // Qué marcadores no se ven. Se decide sobre el texto completo y después se quitan de él.
+    v.runs.clear()
+    v.spans.clear()
+    v.hide.clear()
+    if style.inline {
+        scan_leaf(kind, mut v.scanner, v.text, mut v.piece, mut v.spans)
+        v.fragments.read(v.text, v.spans)
+        let (lo, hi) = if open && v.focus is .Some(f) { (f.lo.saturating_sub(part.prefix), f.hi.saturating_sub(part.prefix)) } else { (0u64, 0u64) }
+        let lines = TextMap { shown: v.text.len(), cuts: std.mem.take(mut v.line_cuts) }
+        v.fragments.reveal(lines, open, lo, hi)
+        std.mem.swap(mut v.line_cuts, mut lines.cuts)
+        v.fragments.hidden(v.spans, mut v.hide)
+    } else {
+        v.fragments.read("", v.spans)
+        let shown = v.focus is .Some(f) && f.group == group && f.fences
+        if kind is .Code && !shown {
+            let block = start - part.from
+            let (glyph, len) = opening_fence(d.buffer, block, block + d.blocks.get(group).body)
+            hide_fences(v.text.view_range(0, std.num.min(v.text.len(), part.body)), part.first, index + 1 == v.groups[group].leaves.len(), glyph, len, mut v.hide)
+        }
+    }
+    if v.view_mode != .Live {
+        reading_cuts(kind, part, index + 1 == v.groups[group].leaves.len(), v.text, v.spans, mut v.reading)
+        if v.reading.len() > 0 {
+            join_cuts(v.hide, v.reading, mut v.joined)
+            std.mem.swap(mut v.hide, mut v.joined)
+        }
+    }
+    line_runs(kind, para, v.text, if kind is .List { part.mark != .None } else { part.first }, mut v.runs)
+    merge_cuts(v.line_cuts, v.hide, mut map.cuts)
+    fold_runs(v.hide, mut v.runs)
+    fold_spans(v.hide, mut v.spans)
+    fold_text(v.hide, mut v.text)
+    map.shown = v.text.len()
+}
+
+/// Lo que se lee entre dos offsets en el modo Lectura, sin marcas de Markdown: una línea por hoja y
+/// una vacía entre bloques.
+pub fn View.plain_text(mut v: View, d: bemd_core.Document, from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if from >= to { return out }
+    sync_leaves(mut v, d)
+    let pos = d.blocks.find(from)
+    let group = pos.index
+    let block = pos.start
+    let last = group
+    while group < v.groups.len() && block < to {
+        let kind = v.groups[group].kind
+        let style = block_style(kind)
+        for n in 0..v.groups[group].leaves.len() {
+            let part = v.groups[group].leaves[n].part
+            let start = block + part.from
+            if start >= to { break }
+            if start + part.len <= from { continue }
+            let map = TextMap { hidden: part.prefix }
+            v.visible_text(d, group, n, start, style.para, mut map)
+            let a = map.to_visible(from.saturating_sub(start))
+            let b = map.to_visible(std.num.min(to - start, part.len))
+            // Las vallas ocultas dejan su línea vacía en pantalla, pero no son texto.
+            if kind is .Code | .Frontmatter {
+                for c in map.cuts {
+                    if c.at == 0 && part.first && map.shown > 0 { a = std.num.max(a, 1) }
+                    if c.at > 0 && map.shown > 0 { b = std.num.min(b, map.shown - 1) }
+                }
+            }
+            if a >= b { continue }
+            if out.len() > 0 { out.push_bytes(if group == last { "\n" } else { "\n\n" }) }
+            last = group
+            push_plain(v.text, map, d.buffer, start, a, b, style.inline, mut out)
+        }
+        block += d.blocks.get(group).len
+        group += 1
+    }
+    out
 }
 
 /// Las franjas de la hoja ocupan la columna entera, así que admiten líneas más largas.
@@ -856,17 +1130,17 @@ priv fn leaf_height(v: View, leaf: Leaf, style: BlockStyle) -> i64 {
 }
 
 /// Las barras no siguen al zoom del texto.
-priv fn View.frame(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, v.ui_scale, ChromeParts { zen: v.zen }) }
+priv fn frame_of(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, v.ui_scale, ChromeParts { zen: v.zen }) }
 
 /// Ajusta el desplazamiento: primero para dejar la línea del cursor a la altura `line`, y después
 /// para que se vea.
 priv fn place(mut v: View, line: Option<f32>) {
-    let frame = v.frame()
+    let frame = frame_of(v)
     if v.active is .Some(a) {
         let margin = 60.0 * v.scale
         let top = leaf_y(v, a.group, a.leaf) + v.placed + a.caret.y
         let bottom = top + a.caret.h
-        if line is .Some(here) { v.scroll = top - here }
+        if line is .Some(here) { v.scroll = top - here } else if v.anchor is .Some((spot, y)) { v.scroll = sync_y(v, spot) - y }
         if v.follow && v.zen && !v.held {
             v.scroll = frame.zen_scroll(top, a.caret.h)
         } else if v.follow {
@@ -874,10 +1148,15 @@ priv fn place(mut v: View, line: Option<f32>) {
             if bottom - v.scroll > v.height - margin { v.scroll = bottom - v.height + margin }
         }
     }
-    v.content = v.group_top(0) + (v.blocks.before(v.groups.len()) - v.pixels(block_style(v.groups[0].kind).before)).to_f32() + BOTTOM * v.scale
+    v.anchor = .None
+    v.content = content_height(v)
     let (first, last) = frame.scroll_range(v.content)
     v.scroll = std.f32.round(std.num.clamp(v.scroll, first, last))
     v.placed = v.scroll
+}
+
+priv fn content_height(v: View) -> f32 {
+    v.group_top(0) + (v.blocks.before(v.groups.len()) - v.pixels(v.style(v.groups[0].kind).before)).to_f32() + BOTTOM * v.scale
 }
 
 /// Una hoja que empieza por encima de la ventana crece hacia arriba: lo que se ve no se mueve.
@@ -889,9 +1168,69 @@ priv fn View.settle(mut v: View, y: f32, grown: f32) -> f32 {
     y - grown
 }
 
-/// Rellena `draws`. Falso si faltó sitio en el atlas.
-priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
+priv fn View.draw_window(mut v: View, d: bemd_core.Document) needs { Shaper, Painter } {
+    if v.emit_window(d) { return }
+    // Solo si los huecos están demasiado repartidos: se vacía y se pinta lo visible, que cabe.
+    v.atlas.reset()
+    place(mut v, .None)
+    let _ = v.emit_window(d)
+}
+
+/// Rellena `draws` con la ventana entera. Falso si faltó sitio en el atlas.
+priv fn View.emit_window(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
     v.draws.clear()
+    if !v.emit(d) { return false }
+    if v.view_mode == .Split {
+        clip(mut v.draws, 0, v.pane_x, v.pane_x + v.pane_width)
+        if has_twin(v) && !v.emit_twin(d) { return false }
+    }
+    v.emit_bars()
+}
+
+/// Dibuja el panel derecho a la altura del izquierdo, que ya está dibujado.
+priv fn View.emit_twin(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
+    let frame = frame_of(v)
+    let line = split_layout(v).divider
+    v.fill(line.x, line.y, line.w, line.h, COAGULO)
+    v.content = content_height(v)
+    let (top, end) = frame.scroll_range(v.content)
+    let pivot = sync_pivot(v.scroll, top, end, v.height)
+    let spot = sync_at(v, v.scroll + pivot)
+    // Mientras se escribe, el bloque del cursor tiene que verse también a la derecha.
+    let caret: Option<SyncScroll> = if v.follow && v.active is .Some(a) { .Some(sync_at(v, leaf_y(v, a.group, a.leaf) + v.placed + a.caret.y)) } else { .None }
+
+    let first = v.draws.len()
+    flip(mut v)
+    let fits = true
+    // Componer lo visible corrige alturas estimadas y mueve el sitio buscado. Con todo compuesto la
+    // segunda vuelta ya coincide; el límite solo evita insistir.
+    for _ in 0..4 {
+        v.scroll = v.twin_scroll(frame, spot, pivot, caret)
+        v.placed = v.scroll
+        v.draws.truncate(first)
+        fits = v.emit(d)
+        if !fits || v.twin_scroll(frame, spot, pivot, caret) == v.scroll { break }
+    }
+    clip(mut v.draws, first, v.pane_x, v.pane_x + v.pane_width)
+    flip(mut v)
+    fits
+}
+
+/// Desplazamiento que deja `spot` a la altura `pivot` de la ventana, y `caret` a la vista.
+priv fn View.twin_scroll(mut v: View, frame: ChromeLayout, spot: SyncScroll, pivot: f32, caret: Option<SyncScroll>) -> f32 {
+    let scroll = sync_y(v, spot) - pivot
+    if caret is .Some(at) {
+        let y = sync_y(v, at)
+        scroll = std.num.min(scroll, y - TOP * v.scale)
+        scroll = std.num.max(scroll, y + 90.0 * v.scale - v.height)
+    }
+    v.content = content_height(v)
+    let (top, end) = frame.scroll_range(v.content)
+    std.f32.round(std.num.clamp(scroll, top, end))
+}
+
+/// Añade a `draws` lo que se ve de un panel. Falso si faltó sitio en el atlas.
+priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
     // Los adornos de un bloque sobresalen un poco de sus hojas.
     let near = 60.0 * v.scale
     let far = v.height + 200.0 * v.scale
@@ -900,7 +1239,7 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
     while i < v.groups.len() {
         let y = leaf_y(v, i, skip)
         if y > far { break }
-        let style = block_style(v.groups[i].kind)
+        let style = v.style(v.groups[i].kind)
         let gap = v.pixels(style.gap).to_f32()
         // La caja va debajo del texto, pero su altura se sabe después de componerlo.
         let panel = v.draws.len()
@@ -935,7 +1274,7 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
         i += 1
         skip = 0
     }
-    v.emit_bars()
+    true
 }
 
 /// Compone y pinta una hoja cercana que aún no se ve, para que desplazarse la encuentre hecha.
@@ -943,6 +1282,15 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
 /// siguiente, una vez por cada rato sin eventos.
 pub fn View.prepare(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
     if v.stale || v.restack || v.scroll != v.placed || v.active.is_none() { return false }
+    if v.prepare_pane(d) { return true }
+    if !has_twin(v) || v.twin.stale || v.twin.restack { return false }
+    flip(mut v)
+    let more = v.prepare_pane(d)
+    flip(mut v)
+    more
+}
+
+priv fn View.prepare_pane(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
     let reach = v.height
     v.near.clear()
     v.near_ids.clear()
@@ -950,7 +1298,7 @@ pub fn View.prepare(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, 
     while group < v.groups.len() {
         let y = leaf_y(v, group, leaf)
         if y >= v.height + reach { break }
-        let style = block_style(v.groups[group].kind)
+        let style = v.style(v.groups[group].kind)
         let gap = v.pixels(style.gap).to_f32()
         while leaf < v.groups[group].leaves.len() && y < v.height + reach {
             let height = leaf_height(v, v.groups[group].leaves[leaf], style).to_f32()
@@ -971,7 +1319,7 @@ pub fn View.prepare(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, 
     if v.plan.queue.len() == 0 { return false }
 
     let (i, n) = v.near_ids[v.plan.queue[0]]
-    let style = block_style(v.groups[i].kind)
+    let style = v.style(v.groups[i].kind)
     let y = leaf_y(v, i, n)
     // La del cursor sigue compuesta en su ranura.
     if v.active is .Some(a) && a.group == i && a.leaf == n { return v.paint_leaf(SLOT_ACTIVE, i, n, y, reach) }
@@ -1037,7 +1385,7 @@ priv fn View.mark_leaf(mut v: View, d: bemd_core.Document, group: u64, index: u6
 priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u64) {
     let k = v.scale
     let left = v.left()
-    let col = column(v.width, k)
+    let col = v.column
     // Recortado a la pantalla: un bloque de miles de líneas no necesita un rectángulo igual.
     let top = std.num.max(leaf_y(v, i, 0), -100.0 * k)
     let h = bottom - top
@@ -1061,7 +1409,7 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
 priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32, active: bool) -> bool needs { Shaper, Painter } {
     let k = v.scale
     let x = v.left() + v.indent(i, index)
-    match v.groups[i].leaves[index].part.mark {
+    match if v.raw { Mark.None } else { v.groups[i].leaves[index].part.mark } {
         .None => {}
         // Centrada en la altura de las minúsculas de la primera línea.
         .Bullet => { v.fill(x - 18.0 * k, y + 14.5 * k, 5.0 * k, 5.0 * k, CARMESI) }
@@ -1082,7 +1430,7 @@ priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32, active: bool) ->
             v.push_strip(s, x - pad, y + n.to_f32() * step)
         }
     }
-    if active && v.active is .Some(a) {
+    if active && v.view_mode != .Read && v.active is .Some(a) {
         v.fill(x + a.caret.x - k, y + a.caret.y, 2.0 * k, a.caret.h, ARTERIAL)
     }
     true
@@ -1153,13 +1501,14 @@ priv fn View.push_strip(mut v: View, s: Strip, x: f32, y: f32) {
 
 priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
     let left = v.left()
-    if !paint_label(mut v.gutter, mut v.atlas, mut v.cost, v.scale) { return false }
-    if v.gutter.strip is .Some(s) && v.active is .Some(a) {
+    let hanging = v.view_mode == .Live
+    if hanging && !paint_label(mut v.gutter, mut v.atlas, mut v.cost, v.scale) { return false }
+    if hanging && v.gutter.strip is .Some(s) && v.active is .Some(a) {
         let y = leaf_y(v, a.group, a.leaf) + a.caret.y + std.f32.round((a.caret.h - s.h.to_f32()) / 2.0)
         v.push_strip(s, left - std.f32.round(14.0 * v.scale) + std.f32.round(PAD * v.scale) - s.w.to_f32(), y)
     }
     // Encima del documento: primero los fondos de las barras y después sus textos.
-    let frame = v.frame()
+    let frame = frame_of(v)
     v.chrome.zoom = std.f32.round(v.zoom * 100.0).to_u32()
     v.chrome.update(frame, v.stats)
     v.draws.append_copy(v.chrome.draws)
@@ -1265,14 +1614,26 @@ pub fn View.locate(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> u64 ne
 
 /// Como `locate`, pero con los dos lados de los marcadores ocultos en ese punto. Entre la `a` y
 /// el espacio de `**a** b` son el offset de antes del `**` y el de después.
+///
+/// En el modo Doble vale el panel que hay debajo, salvo con el botón pulsado: un arrastre no salta
+/// de un panel al otro.
 pub fn View.locate_edges(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> (u64, u64) needs { Shaper } {
+    if !v.held { v.over_twin = has_twin(v) && x >= v.twin.x }
+    if !v.over_twin { return v.locate_here(d, x, y) }
+    flip(mut v)
+    let found = v.locate_here(d, x, y)
+    flip(mut v)
+    found
+}
+
+priv fn View.locate_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> (u64, u64) needs { Shaper } {
     sync_leaves(mut v, d)
     let (group, leaf) = leaf_above(v, y)
     // El hueco entre dos hojas se reparte a medias.
     let last = leaf + 1 == v.groups[group].leaves.len()
     if !last || group + 1 < v.groups.len() {
         let (g, n) = if last { (group + 1, 0u64) } else { (group, leaf + 1) }
-        let bottom = leaf_y(v, group, leaf) + leaf_height(v, v.groups[group].leaves[leaf], block_style(v.groups[group].kind)).to_f32()
+        let bottom = leaf_y(v, group, leaf) + leaf_height(v, v.groups[group].leaves[leaf], v.style(v.groups[group].kind)).to_f32()
         if y >= (bottom + leaf_y(v, g, n)) / 2.0 {
             group = g
             leaf = n
@@ -1305,7 +1666,7 @@ pub fn View.vertical(mut v: View, d: bemd_core.Document, caret: u64, down: bool)
     let block = pos.start
     let goal = v.goal_x ?? (v.indent(group, leaf) + a.caret.x)
     v.goal_x = .Some(goal)
-    let line = block_style(v.groups[group].kind).para.scaled(v.scale, 0.0).line
+    let line = v.style(v.groups[group].kind).para.scaled(v.scale, 0.0).line
     let y = a.caret.y + a.caret.h / 2.0 + if down { line } else { 0.0 - line }
     if y < 0.0 {
         if leaf > 0 {
@@ -1330,7 +1691,9 @@ pub fn View.vertical(mut v: View, d: bemd_core.Document, caret: u64, down: bool)
         }
         y = 0.0
     }
-    v.hit_leaf(d, group, leaf, block, goal - v.indent(group, leaf), y).1
+    let at = v.hit_leaf(d, group, leaf, block, goal - v.indent(group, leaf), y).1
+    // El final de una línea acabada en `\r\n` está delante de los dos.
+    bemd_core.floor_boundary(d.buffer, at)
 }
 
 /// Offset una ventana por encima o por debajo. Desplaza lo mismo, así que el cursor sigue a la
@@ -1358,5 +1721,5 @@ pub fn View.line_edge(v: View, d: bemd_core.Document, caret: u64, end: bool) -> 
     let pos = d.blocks.find(caret)
     let g = v.groups[pos.index]
     let start = pos.start + g.leaves[g.leaf_at(caret - pos.start)].part.from
-    start + if end { v.active_map.to_source(at.to_u64()) } else { v.active_map.to_source_start(at.to_u64()) }
+    bemd_core.floor_boundary(d.buffer, start + if end { v.active_map.to_source(at.to_u64()) } else { v.active_map.to_source_start(at.to_u64()) })
 }
