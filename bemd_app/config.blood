@@ -1,0 +1,302 @@
+namespace bemd_app
+
+/// Lo que se puede cambiar en `config.toml`. Los valores ya vienen dentro de sus límites.
+pub struct Config {
+    pub font_body: str
+    /// Píxeles lógicos del cuerpo.
+    pub font_size: f32
+    pub zoom: f32
+    pub autosave: bool
+    /// Lo que se espera sin teclear antes de autoguardar.
+    pub autosave_ms: u64
+    /// `live`, `read` o `split`.
+    pub mode: str
+    pub sidebar: bool
+    pub zen: bool
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        font_body: "Noto Serif", font_size: 18.0, zoom: 1.0
+        autosave: false, autosave_ms: 800
+        mode: "live", sidebar: false, zen: false
+    }
+}
+
+/// Lee TOML. Nunca falla: lo que no entiende, lo que no conoce y lo que tiene otro tipo se queda
+/// con el valor por defecto. Un número fuera de rango pasa al límite más cercano.
+///
+/// Las claves valen sueltas al principio, en `[editor]` y en `[ui]`. Las de otras secciones no
+/// son nuestras, aunque se llamen igual.
+pub fn Config.parse(text: [u8]) -> Config {
+    let c = Config.default()
+    let at: u64 = if std.bytes.starts_with(text, "\u{feff}") { 3 } else { 0 }
+    let ours = true
+    while at < text.len() {
+        skip_spaces(text, mut at)
+        if at < text.len() && text[at] == '[' {
+            if section(text, at) is .Some(name) { ours = name == "editor" || name == "ui" }
+        } else if entry(text, mut at) is .Some(e) && ours {
+            c.set(e.key, e.value)
+        }
+        at = line_end(text, at) + 1
+    }
+    c
+}
+
+/// `$XDG_CONFIG_HOME/bemd/config.toml`, o `~/.config/bemd/config.toml`. Una ruta relativa en esas
+/// variables no cuenta, como pide la norma XDG.
+pub fn Config.path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") {
+        return .Some(std.path.join(dir, "bemd/config.toml"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return .Some(std.path.join(home, ".config/bemd/config.toml"))
+    }
+    .None
+}
+
+/// La configuración de la persona, o la de por defecto si el archivo no existe o no se puede leer.
+pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = Config.path() else { return Config.default() }
+    try { Config.parse(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Config.default() }
+}
+
+priv enum Value {
+    Text { text: str }
+    /// Sin comillas: un número, `true` o `false`.
+    Bare { text: str }
+    /// Listas, tablas y textos de varias líneas. Ninguna clave nuestra los usa.
+    Other
+}
+
+priv struct Entry { key: str, value: Value }
+
+priv fn Config.set(mut c: Config, key: str, value: Value) {
+    match value {
+        .Text { text } => match key {
+            "font_body" => { if is_font_name(text) { c.font_body = text.clone() } }
+            "mode" => { if text == "live" || text == "read" || text == "split" { c.mode = text.clone() } }
+            _ => {}
+        }
+        .Bare { text } => match key {
+            "font_size" => { c.font_size = decimal(text, 10.0, 36.0) ?? c.font_size }
+            "zoom" => { c.zoom = decimal(text, 0.5, 2.5) ?? c.zoom }
+            "autosave_ms" => { c.autosave_ms = whole(text, 200, 60_000) ?? c.autosave_ms }
+            "autosave" => { c.autosave = boolean(text) ?? c.autosave }
+            "sidebar" => { c.sidebar = boolean(text) ?? c.sidebar }
+            "zen" => { c.zen = boolean(text) ?? c.zen }
+            _ => {}
+        }
+        .Other => {}
+    }
+}
+
+/// El nombre acaba en Pango, que es C: un byte nulo lo cortaría.
+priv fn is_font_name(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) < ' ' { return false } }
+    !name.trim().is_empty()
+}
+
+priv fn boolean(text: str) -> Option<bool> {
+    match text {
+        "true" => .Some(true)
+        "false" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Quita los `_` que TOML permite entre cifras. `.None` si hay algo que no es de un número: así
+/// tampoco pasan `nan` ni `inf`.
+priv fn digits(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '_' {
+            if i == 0 || i + 1 == text.len() || !is_digit(text.byte(i - 1)) || !is_digit(text.byte(i + 1)) { return .None }
+            continue
+        }
+        if !is_digit(b) && b != '+' && b != '-' && b != '.' && b != 'e' && b != 'E' { return .None }
+        out.push_byte(b)
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn decimal(text: str, lo: f64, hi: f64) -> Option<f32> {
+    let .Some(plain) = digits(text) else { return .None }
+    try { .Some(std.num.clamp(std.num.parse_f64(plain)?, lo, hi).to_f32()) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn whole(text: str, lo: i64, hi: i64) -> Option<u64> {
+    let .Some(plain) = digits(text) else { return .None }
+    try { .Some(std.num.clamp(std.num.parse_i64(plain)?, lo, hi).to_u64()) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .Some(if plain.starts_with("-") { lo.to_u64() } else { hi.to_u64() })
+    }
+}
+
+// ---- Lectura de TOML ----
+//
+// `at` es la posición de lectura. Si una de estas funciones devuelve `.None`, `at` no ha pasado de
+// la línea en la que empezó: un error solo estropea su línea.
+
+priv fn skip_spaces(text: [u8], mut at: u64) {
+    while at < text.len() && (text[at] == ' ' || text[at] == '\t' || text[at] == '\r') { at += 1 }
+}
+
+priv fn line_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text[at] != '\n' { at += 1 }
+    at
+}
+
+/// Solo queda un comentario, o nada, hasta el final de la línea.
+priv fn is_rest_blank(text: [u8], from: u64) -> bool {
+    let at = from
+    skip_spaces(text, mut at)
+    at >= text.len() || text[at] == '\n' || text[at] == '#'
+}
+
+/// El nombre de `[nombre]`. `[[nombre]]` devuelve algo que no coincide con ninguna sección nuestra.
+priv fn section(text: [u8], from: u64) -> Option<str> {
+    let end = line_end(text, from)
+    let close = from + 1
+    while close < end && text[close] != ']' { close += 1 }
+    let after = close
+    while after < end && text[after] == ']' { after += 1 }
+    if after == close || !is_rest_blank(text, after) { return .None }
+    .Some(std.text.from_utf8_lossy(text[from + 1..close]).trim().clone())
+}
+
+priv fn entry(text: [u8], mut at: u64) -> Option<Entry> {
+    let .Some(key) = key_at(text, mut at) else { return .None }
+    skip_spaces(text, mut at)
+    if at >= text.len() || text[at] != '=' { return .None }
+    at += 1
+    skip_spaces(text, mut at)
+    let .Some(value) = value_at(text, mut at) else { return .None }
+    if !is_rest_blank(text, at) { return .None }
+    .Some(Entry { key, value })
+}
+
+priv fn key_at(text: [u8], mut at: u64) -> Option<str> {
+    if at < text.len() && is_quote(text[at]) { return quoted(text, mut at) }
+    let from = at
+    while at < text.len() && is_key_byte(text[at]) { at += 1 }
+    if at == from { return .None }
+    .Some(std.text.from_utf8_lossy(text[from..at]))
+}
+
+priv fn is_key_byte(b: u8) -> bool {
+    is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '-' || b == '.'
+}
+
+priv fn is_quote(b: u8) -> bool { b == '"' || b == '\'' }
+
+priv fn value_at(text: [u8], mut at: u64) -> Option<Value> {
+    if at >= text.len() { return .None }
+    let first = text[at]
+    if first == '[' || first == '{' || is_triple(text, at) {
+        let .Some(end) = skip_nested(text, at) else { return .None }
+        at = end
+        return .Some(.Other)
+    }
+    if is_quote(first) {
+        let .Some(s) = quoted(text, mut at) else { return .None }
+        return .Some(.Text { text: s })
+    }
+    let from = at
+    while at < text.len() && text[at] > ' ' && text[at] != '#' { at += 1 }
+    if at == from { return .None }
+    .Some(.Bare { text: std.text.from_utf8_lossy(text[from..at]) })
+}
+
+/// Un texto entre comillas, sin ellas. Deja `at` detrás del cierre.
+priv fn quoted(text: [u8], mut at: u64) -> Option<str> {
+    let quote = text[at]
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while at < text.len() && text[at] != '\n' {
+        let b = text[at]
+        at += 1
+        if b == quote { return try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None } }
+        if b == '\\' && quote == '"' {
+            if !escape(text, mut at, mut out) { return .None }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .None
+}
+
+/// Lo que va detrás de `\`. Los escapes que faltan son caracteres de control, que ninguna clave admite.
+priv fn escape(text: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bool {
+    if at >= text.len() { return false }
+    let kind = text[at]
+    if kind == '"' || kind == '\\' {
+        out.push_byte(kind)
+        at += 1
+        return true
+    }
+    let size: u64 = if kind == 'u' { 4 } else if kind == 'U' { 8 } else { return false }
+    if text.len() - at <= size { return false }
+    let c: u32 = 0
+    for i in 1..=size {
+        let .Some(digit) = hex(text[at + i]) else { return false }
+        // Ocho cifras caben justas en 32 bits.
+        c = c << 4 | digit
+    }
+    if c > 0x10ffff || c >= 0xd800 && c <= 0xdfff { return false }
+    out.push_scalar(c)
+    at += size + 1
+    true
+}
+
+priv fn hex(b: u8) -> Option<u32> {
+    if is_digit(b) { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+priv fn is_triple(text: [u8], at: u64) -> bool {
+    text.len() - at >= 3 && is_quote(text[at]) && text[at + 1] == text[at] && text[at + 2] == text[at]
+}
+
+/// Dónde acaba una lista, una tabla o un texto de varias líneas. `.None` si no se cierra.
+priv fn skip_nested(text: [u8], from: u64) -> Option<u64> {
+    let at = from
+    let depth: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        if is_triple(text, at) {
+            at += 3
+            while at < text.len() && !(text[at] == b && is_triple(text, at)) { at += if text[at] == '\\' && b == '"' { 2 } else { 1 } }
+            if at >= text.len() { return .None }
+            at += 3
+            // `""""` acaba en una comilla que es del texto.
+            while at < text.len() && text[at] == b { at += 1 }
+        } else if is_quote(b) {
+            if quoted_end(text, at) is .Some(end) { at = end } else { return .None }
+        } else if b == '#' {
+            at = line_end(text, at)
+        } else {
+            if b == '[' || b == '{' { depth += 1 }
+            if b == ']' || b == '}' { depth -= 1 }
+            at += 1
+        }
+        if depth == 0 { return .Some(at) }
+    }
+    .None
+}
+
+priv fn quoted_end(text: [u8], from: u64) -> Option<u64> {
+    let at = from + 1
+    while at < text.len() && text[at] != '\n' {
+        if text[at] == text[from] { return .Some(at + 1) }
+        at += if text[at] == '\\' && text[from] == '"' { 2 } else { 1 }
+    }
+    .None
+}

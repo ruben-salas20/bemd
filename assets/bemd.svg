@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>bemd</title>
+  <rect width="512" height="512" fill="#0a0a0a"/>
+  <rect x="4" y="4" width="504" height="504" fill="none" stroke="#7a1020" stroke-width="8"/>
+  <path fill="#dc1f3a" d="M318 52C300 150 122 206 122 326C122 404 182 462 258 462C336 462 394 404 394 324C394 222 326 172 318 52Z"/>
+  <path fill="#7a1020" d="M318 52C326 172 394 222 394 324C394 404 336 462 258 462C322 424 344 366 334 292C324 218 306 160 318 52Z"/>
+  <path fill="#ff4258" d="M262 196C206 236 162 276 162 330C162 372 186 404 222 418C200 388 194 356 200 318C206 276 228 236 262 196Z"/>
+</svg>
