@@ -5,7 +5,8 @@ pub enum CalloutTone { Note, Tip, Important, Warning, Caution }
 
 @derive(Copy, Eq, Show)
 pub enum BlockKind {
-    /// Líneas vacías al principio del archivo; en el resto pertenecen al bloque anterior.
+    /// Líneas vacías al principio del archivo o detrás de una valla de cierre: ver
+    /// `Sink.blank_after_code`. En el resto pertenecen al bloque anterior.
     Blank
     /// `--- ... ---` al principio del archivo.
     Frontmatter
@@ -51,7 +52,8 @@ pub struct BlockPos {
 /// Bloques por entrada del índice de posiciones.
 const GROUP: u64 = 256
 
-/// Invariante: hay al menos un bloque y las longitudes suman el archivo entero.
+/// Invariante: hay al menos un bloque y las longitudes suman el archivo entero. Solo el último
+/// puede medir 0: es la línea vacía que sigue a una valla de cierre al final del archivo.
 pub struct Blocks {
     priv items: Vec<Block>
     /// `starts[g]` es dónde empieza el bloque `g * GROUP`.
@@ -127,7 +129,7 @@ priv fn Blocks.shift_index(mut b: Blocks, from: u64, to: u64, inserted: u64, rem
 
 /// Analiza el archivo entero.
 pub fn Blocks.parse(mut b: Blocks, buffer: Buffer) {
-    b.scan(buffer, 0, buffer.len())
+    b.scan(buffer, 0, buffer.len(), true)
     std.mem.swap(mut b.items, mut b.window)
     b.index_from(0)
 }
@@ -152,7 +154,7 @@ pub fn Blocks.edited(mut b: Blocks, buffer: Buffer, at: u64, removed: u64, inser
     let next_start = last.start + b.items[last.index].len + inserted - removed
     let end: u64 = if has_next { next_start + b.items[last.index + 1].len } else { buffer.len() }
 
-    b.scan(buffer, from_start, end)
+    b.scan(buffer, from_start, end, to == b.items.len())
     if has_next {
         let old = b.items[last.index + 1]
         let new = b.window[b.window.len() - 1]
@@ -206,12 +208,13 @@ priv fn Blocks.replace_window(mut b: Blocks, from: u64, to: u64, has_prev: bool,
     Change { first: from + head, removed: old - head - tail, added: new - head - tail }
 }
 
-/// Analiza `[from, to)` y deja sus bloques en `window`.
-priv fn Blocks.scan(mut b: Blocks, buffer: Buffer, from: u64, to: u64) {
+/// Analiza `[from, to)` y deja sus bloques en `window`. `last` dice que ahí acaba el archivo y no
+/// le sigue ningún bloque, ni siquiera uno de longitud 0.
+priv fn Blocks.scan(mut b: Blocks, buffer: Buffer, from: u64, to: u64, last: bool) {
     b.text.clear()
     buffer.copy_into(from, to, mut b.text)
     b.window.clear()
-    let sink = Sink { out: std.mem.take(mut b.window), at: 0, start: 0, end: 0, prefix: 0, depth: 0, kind: .Blank, open: false }
+    let sink = Sink { out: std.mem.take(mut b.window), at: 0, start: 0, end: 0, prefix: 0, depth: 0, kind: .Blank, open: false, last }
     let text = b.text.view_of()
     let front: u64 = if from == 0 { frontmatter_len(text) } else { 0 }
     if front > 0 { sink.push(text, 0, front, 0, .Frontmatter) }
@@ -233,6 +236,8 @@ priv struct Sink {
     depth: u64
     kind: BlockKind
     open: bool
+    /// El texto llega hasta el final del archivo.
+    last: bool
 }
 
 priv fn Sink.batch(mut s: Sink, text: [u8], base: u64, batch: md.Batch) {
@@ -302,8 +307,10 @@ priv fn Sink.fill_gap(mut s: Sink, text: [u8], to: u64) {
         if s.out.len() == 0 {
             s.out.push(Block { kind: .Blank, len: blank_to - s.at, body: 0, prefix: 0 })
         } else {
+            let blank = s.blank_after_code(text, blank_to)
             let last = s.out.len() - 1
-            s.out[last].len += blank_to - s.at
+            s.out[last].len += blank_to - s.at - (blank ?? 0)
+            if blank is .Some(len) { s.out.push(Block { kind: .Blank, len, body: 0, prefix: 0 }) }
         }
         s.at = blank_to
     }
@@ -315,6 +322,27 @@ priv fn Sink.fill_gap(mut s: Sink, text: [u8], to: u64) {
         s.out.push(Block { kind, len: line - s.at, body: trimmed_end(text, s.at, line) - s.at, prefix: 0 })
         s.at = line
     }
+}
+
+/// Cuántos bytes de las líneas vacías `[s.at, to)` forman un bloque aparte porque siguen a una valla
+/// de cierre. Si fueran del código, su panel crecería con cada `Enter`.
+///
+/// El salto de la valla es del código. También lo es una única línea vacía ante otro bloque: es la
+/// separación normal, y como bloque añadiría un renglón de alto detrás de cada código.
+priv fn Sink.blank_after_code(s: Sink, text: [u8], to: u64) -> Option<u64> {
+    let code = s.out[s.out.len() - 1]
+    if code.kind != .Code || !is_closed_code_fence(text[s.at - code.len..s.at]) { return .None }
+    let first = std.bytes.find_byte(text, s.at, to, '\n')
+    if first == to { return .None }
+    let rest = first + 1
+    if s.last {
+        // Puede quedar sangría suelta, que `finish` suma al último bloque.
+        let end = to
+        while end < text.len() && is_blank(text[end]) { end += 1 }
+        if end == text.len() { return .Some(to - rest) }
+    }
+    let second = std.bytes.find_byte(text, rest, to, '\n')
+    if second >= to || second + 1 == to { .None } else { .Some(to - rest) }
 }
 
 priv fn Sink.finish(mut s: Sink, text: [u8]) {
@@ -339,6 +367,37 @@ priv fn trimmed_end(text: [u8], from: u64, to: u64) -> u64 {
     let e = to
     while e > from && (text[e - 1] == '\n' || text[e - 1] == '\r') { e -= 1 }
     e
+}
+
+/// Dónde empieza la línea de la valla que cierra `text`, el texto de un bloque `Code`. `.None` si la
+/// valla sigue abierta o si es código con sangría. Las líneas vacías del final no cuentan.
+pub fn code_closing_fence_start(text: [u8]) -> Option<u64> {
+    let (glyph, len, after) = fence_run(text, 0)
+    if len == 0 { return .None }
+    let opening = std.bytes.find_byte(text, 0, text.len(), '\n')
+    if glyph == '`' && std.bytes.find_byte(text, after, opening, '`') < opening { return .None }
+    let end = text.len()
+    while end > opening && is_blank(text[end - 1]) { end -= 1 }
+    if end <= opening { return .None }
+    let start = end
+    while text[start - 1] != '\n' { start -= 1 }
+    let (closing, count, rest) = fence_run(text, start)
+    if closing == glyph && count >= len && rest == end { .Some(start) } else { .None }
+}
+
+/// El bloque `Code` tiene su valla de cierre.
+pub fn is_closed_code_fence(text: [u8]) -> bool { code_closing_fence_start(text).is_some() }
+
+/// La valla de la línea que empieza en `from`: su signo, cuántos lleva y dónde acaban. Cero signos
+/// si no hay valla.
+priv fn fence_run(text: [u8], from: u64) -> (u8, u64, u64) {
+    let i = from
+    while i < text.len() && text[i] == ' ' { i += 1 }
+    if i - from > 3 || i == text.len() || text[i] != '`' && text[i] != '~' { return (0, 0, from) }
+    let glyph = text[i]
+    let run = i
+    while i < text.len() && text[i] == glyph { i += 1 }
+    if i - run < 3 { (0, 0, from) } else { (glyph, i - run, i) }
 }
 
 /// Bytes de `## ` al principio de un título, o 0 si va subrayado con `===`.
