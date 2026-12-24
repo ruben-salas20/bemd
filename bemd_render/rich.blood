@@ -1152,3 +1152,233 @@ pub fn TableLayout.escape_into(source: [u8], at: u64, text: [u8], mut out: std.b
     while next < source.len() && source[next] == '\\' { next += 1 }
     if escaped != was && next < source.len() && source[next] == '|' { out.push_byte('\\') }
 }
+
+// ---- Añadir y quitar filas y columnas ----
+//
+// Cada función devuelve la tabla entera ya cambiada, sin tocar `t`: hay que volver a llamar a `parse`.
+// `source` es el texto que leyó `parse`. Solo cambian los bytes de lo que se añade o se quita: el resto
+// de las celdas, sus espacios, la alineación y los saltos de línea se copian tal cual.
+
+/// Una tabla ya cambiada.
+@derive(Eq, Show)
+pub struct TableEdit {
+    /// El bloque entero, con las líneas vacías que lo siguen.
+    pub text: str
+    /// El cursor, desde el principio de `text`.
+    pub caret: u64
+}
+
+/// Añade una fila vacía debajo de `row`, con el cursor en su primera celda. Debajo de la cabecera es la
+/// primera fila de datos, detrás de la línea de guiones.
+pub fn TableLayout.insert_row_after(t: TableLayout, source: [u8], row: u64, crlf: bool) -> TableEdit {
+    if t.rows() == 0 { return TableEdit { text: std.text.from_utf8_lossy(source), caret: 0 } }
+    let above = std.num.min(row, t.rows() - 1)
+    let at = line_after(source, if above == 0 { t.rule(source).to } else { t.lines[above].to })
+    let blank = TableLayout.empty_row_markdown(t.columns(), crlf)
+    let out = std.bytes.Bytes.with_capacity(source.len() + blank.len() + 2)
+    out.push_bytes(source[0..at])
+    // El archivo acaba en esta fila, sin salto: la nueva lo pone delante y tampoco acaba en uno.
+    let open = source[at - 1] != '\n'
+    let newline: u64 = if crlf { 2 } else { 1 }
+    if open { out.push_str(if crlf { "\r\n" } else { "\n" }) }
+    let caret = out.len() + 2
+    out.push_str(blank[0..blank.len() - (if open { newline } else { 0 })])
+    out.push_bytes(source[at..source.len()])
+    TableEdit { text: std.text.from_utf8_lossy(out), caret }
+}
+
+/// Quita una fila de datos. `.None` si `row` es la cabecera o la única fila de datos. El cursor pasa a la
+/// fila que ocupa su sitio, o a la anterior si era la última, en la columna en la que estaba.
+pub fn TableLayout.delete_row(t: TableLayout, source: [u8], row: u64) -> Option<TableEdit> {
+    if row == 0 || row >= t.rows() || t.rows() <= 2 { return .None }
+    let from = t.lines[row].from
+    let to = line_after(source, t.lines[row].to)
+    // La última fila sin salto se lleva el de la anterior: el final del archivo queda como estaba.
+    if source[to - 1] != '\n' { from = t.lines[row - 1].to }
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    out.push_bytes(source[0..from])
+    out.push_bytes(source[to..source.len()])
+    let (_, col) = t.focused_cell()
+    .Some(edited(out, std.num.min(row, t.rows() - 2), col))
+}
+
+/// Añade una columna vacía a la derecha de `col`, alineada a la izquierda, y completa las filas cortas.
+/// El cursor va a la celda nueva de la fila en la que estaba, o a la de la cabecera si no había foco.
+/// `crlf` no influye: cada línea conserva su salto.
+pub fn TableLayout.insert_col_after(t: TableLayout, source: [u8], col: u64, crlf: bool) -> TableEdit {
+    let _ = crlf
+    if t.rows() == 0 { return TableEdit { text: std.text.from_utf8_lossy(source), caret: 0 } }
+    let left = std.num.min(col, t.columns() - 1)
+    let rule = t.rule(source)
+    let dashes: Vec<TableCell> = []
+    split_row(source, rule.from, rule.to, mut dashes)
+    let out = std.bytes.Bytes.with_capacity(source.len() + (t.rows() + 1) * 8)
+    let done: u64 = 0
+    for row in 0..t.rows() {
+        let last = t.columns() - 1
+        while t.cell(row, last).missing { last -= 1 }
+        let short = t.columns() - 1 - last
+        let end = t.lines[row].to
+        if left < last {
+            add_cells(source, t.cell(row, left), end, "  |", 1, mut done, mut out)
+            add_cells(source, t.cell(row, last), end, "  |", short, mut done, mut out)
+        } else {
+            add_cells(source, t.cell(row, last), end, "  |", short + 1, mut done, mut out)
+        }
+        if row == 0 {
+            let c = dashes[left]
+            add_cells(source, c, rule.to, if c.start < c.from { " --- |" } else { "---|" }, 1, mut done, mut out)
+        }
+    }
+    out.push_bytes(source[done..source.len()])
+    let (row, _) = t.focused_cell()
+    edited(out, row, left + 1)
+}
+
+/// Quita una columna. `.None` si es la única o no existe. El cursor pasa a la columna que ocupa su sitio,
+/// o a la anterior si era la última, en la fila en la que estaba.
+pub fn TableLayout.delete_col(t: TableLayout, source: [u8], col: u64) -> Option<TableEdit> {
+    if col >= t.columns() || t.columns() <= 1 { return .None }
+    let rule = t.rule(source)
+    let dashes: Vec<TableCell> = []
+    split_row(source, rule.from, rule.to, mut dashes)
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let done: u64 = 0
+    for row in 0..t.rows() {
+        let c = t.cell(row, col)
+        if !c.missing { cut_cell(source, c, t.lines[row], col == 0, mut done, mut out) }
+        if row == 0 { cut_cell(source, dashes[col], rule, col == 0, mut done, mut out) }
+    }
+    out.push_bytes(source[done..source.len()])
+    let (row, _) = t.focused_cell()
+    .Some(edited(out, row, std.num.min(col, t.columns() - 2)))
+}
+
+/// La fila y la columna del cursor, o la primera celda si no está en la tabla.
+priv fn TableLayout.focused_cell(t: TableLayout) -> (u64, u64) {
+    if t.focus.on { (t.focus.index / t.columns(), t.focus.index % t.columns()) } else { (0, 0) }
+}
+
+/// La línea de guiones, que no está en `lines`.
+priv fn TableLayout.rule(t: TableLayout, source: [u8]) -> RowSpan {
+    let from = line_after(source, t.lines[0].to)
+    let at = from
+    let to = std.bytes.next_line(source, mut at)
+    RowSpan { from, to }
+}
+
+/// Donde empieza la línea que sigue a la que acaba en `to`, o el final del texto.
+priv fn line_after(source: [u8], to: u64) -> u64 {
+    let at = to
+    if at < source.len() { let _ = std.bytes.next_line(source, mut at) }
+    at
+}
+
+/// Copia hasta el final de la celda `c` y detrás pone `count` celdas `blank`. `end` es donde acaba su
+/// línea: si la celda llega hasta ahí es que le falta la barra, y se le pone.
+priv fn add_cells(source: [u8], c: TableCell, end: u64, blank: str, count: u64, mut done: u64, mut out: std.bytes.Bytes) {
+    if count == 0 { return }
+    let closed = c.end < end
+    let at = if closed { c.end + 1 } else { c.end }
+    out.push_bytes(source[done..at])
+    done = at
+    if !closed { out.push_str(if c.to == c.end { " |" } else { "|" }) }
+    for _ in 0..count { out.push_str(blank) }
+}
+
+/// Copia hasta la celda `c` y se la salta, con la barra que la cierra. Si la línea no empezaba por barra
+/// y se quita la primera celda, se le pone una: sin ella, `b` sobre `-` sería un título, y los espacios
+/// de la celda siguiente, sangría.
+priv fn cut_cell(source: [u8], c: TableCell, line: RowSpan, first: bool, mut done: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(source[done..c.start])
+    if first && source[skip_spaces(source, line.from, line.to)] != '|' { out.push_byte('|') }
+    done = if c.end < line.to { c.end + 1 } else { c.end }
+}
+
+/// Pone el cursor en una celda de la tabla ya cambiada, o en la última de su fila si es más corta.
+priv fn edited(out: std.bytes.Bytes, row: u64, col: u64) -> TableEdit {
+    let now = TableLayout.new()
+    let caret: u64 = 0
+    if now.parse(out) {
+        let at = col
+        while now.cell(row, at).missing { at -= 1 }
+        caret = now.cell(row, at).from
+    }
+    TableEdit { text: std.text.from_utf8_lossy(out), caret }
+}
+
+// ---- Los botones de la tabla activa ----
+
+@derive(Copy, Eq, Show)
+pub enum TableAction { None, AddRow, DelRow, AddCol, DelCol }
+
+priv struct ActionButton {
+    action: TableAction
+    text: str
+    width: f32
+}
+
+const ACTION_BUTTONS: [ActionButton; 4] = [
+    ActionButton { action: .AddRow, text: "+ Fila", width: 48.0 }
+    ActionButton { action: .DelRow, text: "− Fila", width: 48.0 }
+    ActionButton { action: .AddCol, text: "+ Col", width: 44.0 }
+    ActionButton { action: .DelCol, text: "− Col", width: 44.0 }
+]
+const ACTION_HEIGHT: f32 = 22.0
+/// Entre dos botones, y entre ellos y la tabla.
+const ACTION_GAP: f32 = 4.0
+const ACTION_PAD: f32 = 8.0
+
+/// El sitio de un botón desde la esquina de la tabla. Van encima, así que `y` es negativa, y acaban donde
+/// acaba la tabla; si es más estrecha que ellos, empiezan donde empieza ella.
+priv fn TableLayout.action_rect(t: TableLayout, index: u64) -> Rect {
+    let k = t.scale
+    let gap = std.f32.round(ACTION_GAP * k)
+    let h = std.f32.round(ACTION_HEIGHT * k)
+    let before: f32 = 0.0
+    let total = gap * (ACTION_BUTTONS.len() - 1).to_f32()
+    for i in 0..ACTION_BUTTONS.len() {
+        let w = std.f32.round(ACTION_BUTTONS[i].width * k)
+        if i < index { before += w + gap }
+        total += w
+    }
+    let left = std.num.max(std.f32.round(t.width() - total), 0.0)
+    Rect { x: left + before, y: 0.0 - gap - h, w: std.f32.round(ACTION_BUTTONS[index].width * k), h }
+}
+
+/// Si el botón cambiaría algo con el cursor donde está.
+priv fn TableLayout.can(t: TableLayout, action: TableAction) -> bool {
+    match action {
+        .None => false
+        .AddRow | .AddCol => true
+        .DelRow => t.focused_cell().0 > 0 && t.rows() > 2
+        .DelCol => t.columns() > 1
+    }
+}
+
+/// Añade los cuatro botones, si la tabla tiene el cursor y ya pasó por `layout`. `(ox, oy)` es la esquina
+/// de la tabla; ocupan los 26 píxeles lógicos de encima. El que ahora no haría nada va en ceniza.
+pub fn TableLayout.action_bar_emit(t: TableLayout, ox: f32, oy: f32, mut draws: Vec<Draw>, mut labels: Vec<OverlayLabel>) {
+    if !t.focus.on || t.tops.len() == 0 { return }
+    let b = hairline(t.scale)
+    let pad = std.f32.round(ACTION_PAD * t.scale)
+    for i in 0..ACTION_BUTTONS.len() {
+        let r = t.action_rect(i)
+        let box = Rect { x: ox + r.x, y: oy + r.y, ..r }
+        draws.push(filled(box, COAGULO))
+        draws.push(filled(Rect { x: box.x + b, y: box.y + b, w: box.w - 2.0 * b, h: box.h - 2.0 * b }, SUPERFICIE))
+        let text = std.bytes.Bytes.new()
+        text.push_str(ACTION_BUTTONS[i].text)
+        labels.push(OverlayLabel {
+            text, para: ui_para(11.0, if t.can(ACTION_BUTTONS[i].action) { HUESO } else { CENIZA }), align: .Start
+            band: Rect { x: box.x + pad, w: box.w - 2.0 * pad, ..box }, clip: box
+        })
+    }
+}
+
+/// El botón que hay bajo un punto, contado desde la esquina de la tabla. `.None` si no se ven.
+pub fn TableLayout.hit_action(t: TableLayout, x: f32, y: f32) -> TableAction {
+    if !t.focus.on || t.tops.len() == 0 { return .None }
+    for i in 0..ACTION_BUTTONS.len() { if contains(t.action_rect(i), x, y) { return ACTION_BUTTONS[i].action } }
+    .None
+}

@@ -815,3 +815,238 @@ test "lo que se escribe en una celda no rompe las columnas" {
         }
     }
 }
+
+// ---- Añadir y quitar filas y columnas ----
+
+/// Sigue siendo una tabla también para `bemd_core`, y un solo bloque.
+priv fn one_table(text: str) -> bool {
+    let d = bemd_core.Document.from_bytes(text)
+    d.blocks.len() == 1 && d.blocks.get(0).kind is .Table
+}
+
+/// La tabla de `text`, con el cursor en una celda.
+priv fn focused(text: str, row: u64, col: u64) -> TableLayout {
+    let t = TableLayout.new()
+    assert t.parse(text)
+    let at = t.cell(row, col).from
+    let _ = t.set_focus(text, at, at, at, "")
+    t
+}
+
+/// La tabla ya cambiada, con el cursor marcado con `^`.
+priv fn marked(e: TableEdit) -> str { "${e.text[0..e.caret]}^${e.text[e.caret..e.text.len()]}" }
+priv fn marked_or_no(e: Option<TableEdit>) -> str { if e is .Some(x) { marked(x) } else { "no" } }
+
+/// Maneras de escribir una tabla: sin barras a los lados, con sangría, con filas cortas, largas o sin
+/// celdas, con barras escapadas y sin salto al final.
+const SHAPES: [str; 9] = [
+    "| Ñandú | Café **sí** | Tres |\n|:------|:-------------:|----:|\n| áéíóú | uno | señal |\n| x | *niño* y `a\\|b` | [é](u) |\n"
+    "a | b\n:-:|-:\n1 | 2\n3 | 4"
+    "a | b |\n-|-|\n1 |\n | 2 |\n3"
+    "  | a | b | c |  \n  | --- | :-: | --: |  \n  | 1 |\n  | 1 | 2 | 3 | 4 | 5 |\n\n\n"
+    "|a|b|c|\n|-|-|-|\n|1\n||\n|1|2\n"
+    "|a|b|\n|-|-|\n|\n|  \n| | |\n"
+    "| a\n|:-:\n| 1\n| 2"
+    "|a|b|\n|-|-|\n"
+    "a |     b\n--- | ---\nx\\| |     y\\\\\nz\\|   |  w  "
+]
+
+/// Lo que se lee en una celda, o nada si falta.
+priv fn read_at(t: TableLayout, text: str, row: u64, col: u64) -> str {
+    let c = t.cell(row, col)
+    text[c.from..c.to].clone()
+}
+
+test "una fila nueva va debajo de la elegida, con el cursor en su primera celda" {
+    let text = "| a | b |\n|:-:|--:|\n| 1 | 2 |\n| 3 | 4 |\n"
+    let t = focused(text, 0, 1)
+    assert marked(t.insert_row_after(text, 0, false)) == "| a | b |\n|:-:|--:|\n| ^ |  |\n| 1 | 2 |\n| 3 | 4 |\n"
+    assert marked(t.insert_row_after(text, 1, false)) == "| a | b |\n|:-:|--:|\n| 1 | 2 |\n| ^ |  |\n| 3 | 4 |\n"
+    assert marked(t.insert_row_after(text, 2, false)) == "| a | b |\n|:-:|--:|\n| 1 | 2 |\n| 3 | 4 |\n| ^ |  |\n"
+    // Una fila de más es la última.
+    assert t.insert_row_after(text, 99, false) == t.insert_row_after(text, 2, false)
+    // Sin salto al final del archivo sigue sin haberlo, y con líneas vacías detrás no se separa de la tabla.
+    assert t.parse("|a|\n|-|") && marked(t.insert_row_after("|a|\n|-|", 0, true)) == "|a|\n|-|\r\n| ^ |"
+    assert t.parse("|a|\n|-|\n|1|\n\n") && marked(t.insert_row_after("|a|\n|-|\n|1|\n\n", 1, false)) == "|a|\n|-|\n|1|\n| ^ |\n\n"
+    assert !t.parse("nada") && t.insert_row_after("nada", 0, false) == TableEdit { text: "nada", caret: 0 }
+}
+
+test "quitar una fila respeta la cabecera y la última de datos" {
+    let text = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n"
+    let t = focused(text, 1, 1)
+    assert marked_or_no(t.delete_row(text, 0)) == "no" && marked_or_no(t.delete_row(text, 3)) == "no"
+    // El cursor sigue en su columna.
+    assert marked_or_no(t.delete_row(text, 1)) == "| a | b |\n|---|---|\n| 3 | ^4 |\n"
+    assert marked_or_no(t.delete_row(text, 2)) == "| a | b |\n|---|---|\n| 1 | ^2 |\n"
+    let bare = "|a|\r\n|-|\r\n|1|\r\n|2|"
+    assert t.parse(bare)
+    assert marked_or_no(t.delete_row(bare, 1)) == "|a|\r\n|-|\r\n|^2|" && marked_or_no(t.delete_row(bare, 2)) == "|a|\r\n|-|\r\n|^1|"
+    let short = "|a|b|\n|-|-|\n|1|\n|2|3|\n"
+    t = focused(short, 2, 1)
+    assert marked_or_no(t.delete_row(short, 2)) == "|a|b|\n|-|-|\n|^1|\n"
+    let single = "|a|\n|-|\n|1|\n"
+    assert t.parse(single) && marked_or_no(t.delete_row(single, 1)) == "no"
+    assert t.parse("|a|\n|-|") && marked_or_no(t.delete_row("|a|\n|-|", 1)) == "no"
+    assert !t.parse("nada") && marked_or_no(t.delete_row("nada", 0)) == "no"
+}
+
+test "una columna nueva conserva las alineaciones y completa las filas cortas" {
+    let text = "| a | b | c |\n| :---: | ---: | :--- |\n| 1 | 2 | 3 |\n| 4 |\n"
+    let t = focused(text, 1, 0)
+    assert marked(t.insert_col_after(text, 0, false)) == "| a |  | b | c |\n| :---: | --- | ---: | :--- |\n| 1 | ^ | 2 | 3 |\n| 4 |  |  |  |\n"
+    assert marked(t.insert_col_after(text, 2, false)) == "| a | b | c |  |\n| :---: | ---: | :--- | --- |\n| 1 | 2 | 3 | ^ |\n| 4 |  |  |  |\n"
+    let now = TableLayout.new()
+    assert now.parse(t.insert_col_after(text, 1, false).text) && now.aligns == [Align.Center, .Right, .Left, .Left]
+    // La fila del cursor puede ser la corta. Sin cursor, vale la cabecera.
+    t = focused(text, 2, 0)
+    assert marked(t.insert_col_after(text, 1, false)).ends_with("| 4 |  | ^ |  |\n")
+    let _ = t.clear_focus()
+    assert marked(t.insert_col_after(text, 0, false)).starts_with("| a | ^ | b |")
+    // Sin barras a los lados.
+    let open = "a|b\r\n-:|-\r\n1|2"
+    assert t.parse(open)
+    assert marked(t.insert_col_after(open, 1, true)) == "a|b | ^ |\r\n-:|- |---|\r\n1|2 |  |"
+    assert marked(t.insert_col_after(open, 0, true)) == "a| ^ |b\r\n-:|---|-\r\n1|  |2"
+    assert !t.parse("nada") && t.insert_col_after("nada", 0, false) == TableEdit { text: "nada", caret: 0 }
+}
+
+test "quitar una columna conserva las demás y nunca deja la tabla sin ninguna" {
+    let text = "| a | b | c |\n|:-:|--:|---|\n| 1 | 2 | 3 |\n| 4 |\n"
+    let t = focused(text, 1, 2)
+    assert marked_or_no(t.delete_col(text, 0)) == "| b | c |\n|--:|---|\n| ^2 | 3 |\n|\n"
+    assert marked_or_no(t.delete_col(text, 1)) == "| a | c |\n|:-:|---|\n| 1 | ^3 |\n| 4 |\n"
+    assert marked_or_no(t.delete_col(text, 2)) == "| a | b |\n|:-:|--:|\n| 1 | ^2 |\n| 4 |\n"
+    assert marked_or_no(t.delete_col(text, 3)) == "no"
+    let now = TableLayout.new()
+    assert now.parse((t.delete_col(text, 1) ?? TableEdit { text: "", caret: 0 }).text) && now.aligns == [Align.Center, .Left]
+    // Sin barras a los lados queda una: `b` sobre `-` sería un título.
+    let open = "a | b\n-|-\n1 | 2"
+    assert t.parse(open)
+    assert marked_or_no(t.delete_col(open, 0)) == "| ^b\n|-\n| 2" && marked_or_no(t.delete_col(open, 1)) == "^a |\n-|\n1 |"
+    let single = "|a|\n|-|\n|1|\n"
+    assert t.parse(single) && marked_or_no(t.delete_col(single, 0)) == "no"
+    assert !t.parse("nada") && marked_or_no(t.delete_col("nada", 0)) == "no"
+}
+
+test "añadir y quitar en cualquier tabla deja las demás celdas, alineaciones y saltos como estaban" {
+    let t = TableLayout.new()
+    let now = TableLayout.new()
+    for shape in SHAPES {
+        for crlf in [false, true] {
+            let text = shape.replace("\n", if crlf { "\r\n" } else { "\n" })
+            assert one_table(text) && t.parse(text)
+            let (rows, columns) = (t.rows(), t.columns())
+            for row in 0..rows {
+                let e = t.insert_row_after(text, row, crlf)
+                assert one_table(e.text) && now.parse(e.text) && now.rows() == rows + 1 && now.aligns == t.aligns
+                assert at_text(now, e.caret) == "${row + 1},0+0" && now.snap(e.caret) == e.caret
+                assert e.text.replace("\r\n", "").contains("\n") != crlf
+                for k in 0..columns {
+                    assert !now.cell(row + 1, k).missing && read_at(now, e.text, row + 1, k) == ""
+                    for r in 0..rows { assert read_at(now, e.text, if r > row { r + 1 } else { r }, k) == read_at(t, text, r, k) }
+                }
+                // Quitarla lo deja como estaba, byte a byte.
+                if rows > 1 { assert (now.delete_row(e.text, row + 1) ?? e).text == text }
+            }
+            for row in 1..rows {
+                let .Some(e) = t.delete_row(text, row) else {
+                    assert rows == 2
+                    continue
+                }
+                assert one_table(e.text) && now.parse(e.text) && now.rows() == rows - 1 && now.aligns == t.aligns
+                assert at_text(now, e.caret) == "${std.num.min(row, rows - 2)},0+0"
+                for r in 0..rows - 1 { for k in 0..columns { assert read_at(now, e.text, r, k) == read_at(t, text, if r < row { r } else { r + 1 }, k) } }
+            }
+            for col in 0..columns {
+                for row in 0..rows {
+                    let at = t.cell(row, 0).from
+                    let _ = t.set_focus(text, at, at, at, "")
+                    let e = t.insert_col_after(text, col, crlf)
+                    assert one_table(e.text) && now.parse(e.text) && now.rows() == rows && now.columns() == columns + 1
+                    assert at_text(now, e.caret) == "$row,${col + 1}+0" && now.snap(e.caret) == e.caret
+                    assert e.text.replace("\r\n", "").contains("\n") != crlf
+                    assert now.aligns[col + 1] == .Left
+                    for r in 0..rows {
+                        assert !now.cell(r, col + 1).missing && read_at(now, e.text, r, col + 1) == ""
+                        for k in 0..columns {
+                            let to = if k > col { k + 1 } else { k }
+                            assert now.aligns[to] == t.aligns[k] && !now.cell(r, to).missing
+                            assert read_at(now, e.text, r, to) == read_at(t, text, r, k)
+                        }
+                    }
+                }
+                let .Some(e) = t.delete_col(text, col) else {
+                    assert columns == 1
+                    continue
+                }
+                assert one_table(e.text) && now.parse(e.text) && now.rows() == rows && now.columns() == columns - 1
+                assert now.snap(e.caret) == e.caret
+                assert e.text.replace("\r\n", "").contains("\n") != crlf
+                for r in 0..rows {
+                    for k in 0..columns - 1 {
+                        let was = if k < col { k } else { k + 1 }
+                        assert now.aligns[k] == t.aligns[was] && read_at(now, e.text, r, k) == read_at(t, text, r, was)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Los botones de la tabla activa ----
+
+test "cada botón se pulsa donde se dibuja, encima y a la derecha de la tabla" {
+    provide { LetterShaper } {
+        for (text, scale) in [("| ${std.text.repeat("x", 40)} | b |\n|-|-|\n|1|2|\n|3|4|\n", 1.0f32), ("|a|b|\n|-|-|\n|1|2|\n|3|4|\n", 1.0), ("|a|b|\n|-|-|\n|1|2|\n|3|4|\n", 1.5)] {
+            let t = focused(text, 1, 0)
+            let draws: Vec<Draw> = []
+            let labels: Vec<OverlayLabel> = []
+            // Sin medir no hay botones.
+            t.action_bar_emit(100.0, 200.0, mut draws, mut labels)
+            assert draws.len() == 0 && labels.len() == 0 && t.hit_action(5.0, -10.0) == .None
+            t.layout(text, 720.0 * scale, scale)
+            t.action_bar_emit(100.0, 200.0, mut draws, mut labels)
+            assert [std.text.from_utf8_lossy(l.text) for l in labels] == ["+ Fila", "− Fila", "+ Col", "− Col"]
+            let want: [TableAction; 4] = [.AddRow, .DelRow, .AddCol, .DelCol]
+            assert draws.len() == 8
+            for i in 0..4u64 {
+                let (edge, box) = (draws[i * 2], draws[i * 2 + 1])
+                assert edge.color == 0x7a1020ff && box.color == 0x141312ff
+                assert box.x > edge.x && box.x + box.w < edge.x + edge.w && box.y > edge.y && box.y + box.h < edge.y + edge.h
+                assert labels[i].para == Para { font: SANS, size: 11.0, line: 20.0, color: HUESO }
+                assert edge.h == std.f32.round(22.0 * scale) && edge.y + edge.h < 200.0 && edge.x >= 100.0
+                assert i == 0 || edge.x > draws[i * 2 - 2].x + draws[i * 2 - 2].w
+                let (x, y) = (edge.x - 100.0, edge.y - 200.0)
+                assert t.hit_action(x + edge.w / 2.0, y + edge.h / 2.0) == want[i]
+                assert t.hit_action(x, y) == want[i] && t.hit_action(x + edge.w - 1.0, y + edge.h - 1.0) == want[i]
+                // Ni entre dos botones, ni encima, ni debajo.
+                assert t.hit_action(x + edge.w, y) == .None && t.hit_action(x, y - 1.0) == .None && t.hit_action(x, y + edge.h) == .None
+            }
+            // Acaban con la tabla, o empiezan con ella si no caben.
+            if t.width() > 300.0 { assert draws[6].x + draws[6].w == 100.0 + t.width() } else { assert draws[0].x == 100.0 }
+            // Fuera de los botones y dentro de la tabla, nada.
+            assert t.hit_action(1.0, 1.0) == .None && t.hit_action(-1.0, -10.0) == .None
+            let _ = t.clear_focus()
+            draws.clear()
+            t.action_bar_emit(100.0, 200.0, mut draws, mut labels)
+            assert draws.len() == 0 && labels.len() == 4 && t.hit_action(5.0, -10.0) == .None
+        }
+    }
+}
+
+test "el botón que no haría nada va en ceniza" {
+    provide { LetterShaper } {
+        for (text, row, faded) in [("|a|b|\n|-|-|\n|1|2|\n|3|4|\n", 0u64, "-r--"), ("|a|b|\n|-|-|\n|1|2|\n|3|4|\n", 2, "----"), ("|a|\n|-|\n|1|\n", 1, "-r-c")] {
+            let t = focused(text, row, 0)
+            t.layout(text, 720.0, 1.0)
+            let draws: Vec<Draw> = []
+            let labels: Vec<OverlayLabel> = []
+            t.action_bar_emit(0.0, 0.0, mut draws, mut labels)
+            let seen = ""
+            for i in 0..4u64 { seen.push(if labels[i].para.color == HUESO { "-" } else if i == 1 { "r" } else { "c" }) }
+            assert seen == faded
+            assert (labels[1].para.color == HUESO) == t.delete_row(text, row).is_some()
+            assert (labels[3].para.color == HUESO) == t.delete_col(text, 0).is_some()
+        }
+    }
+}
