@@ -1,0 +1,170 @@
+/// El panel de atajos (`F1` o `Ctrl+/`): una caja centrada sobre un velo que oscurece la ventana.
+///
+/// Como las piezas de `overlay.blood`, decide rectángulos y textos, y `View` los pinta. Medidas y
+/// coordenadas van en píxeles físicos, y las constantes, en lógicos.
+namespace bemd_render
+
+/// `VACIO` al 72 %: el documento se adivina detrás.
+const VELO: u32 = VACIO - 0xff + 0xb8
+/// Ancho con dos columnas y con una.
+const HELP_WIDE: f32 = 720.0
+const HELP_SLIM: f32 = 420.0
+const HELP_PAD: f32 = 28.0
+const HELP_COLUMN_GAP: f32 = 32.0
+/// Desde el borde de arriba hasta el primer grupo, con el título y su regla.
+const HELP_HEAD: f32 = 88.0
+const HELP_ROW: f32 = 26.0
+const HELP_GROUP_TITLE: f32 = 30.0
+const HELP_GROUP_GAP: f32 = 18.0
+/// Lo que ocupa la columna de las teclas. La más larga es `Ctrl+Shift+P`.
+const HELP_KEYS: f32 = 112.0
+
+priv struct Shortcut {
+    keys: str
+    action: str
+}
+
+const FILE_SHORTCUTS: [Shortcut; 6] = [
+    Shortcut { keys: "Ctrl+P", action: "Abrir archivo" }
+    Shortcut { keys: "Ctrl+Shift+P", action: "Abrir carpeta" }
+    Shortcut { keys: "Ctrl+N", action: "Nuevo" }
+    Shortcut { keys: "Ctrl+S", action: "Guardar" }
+    Shortcut { keys: "Ctrl+Shift+S", action: "Guardar como" }
+    Shortcut { keys: "Ctrl+Q", action: "Cerrar" }
+]
+
+const VIEW_SHORTCUTS: [Shortcut; 7] = [
+    Shortcut { keys: "Ctrl+E", action: "Lectura" }
+    Shortcut { keys: "Ctrl+Shift+E", action: "Doble" }
+    Shortcut { keys: "F11", action: "Modo zen" }
+    Shortcut { keys: "Ctrl+F", action: "Buscar" }
+    Shortcut { keys: "Ctrl+O", action: "Ir a título" }
+    Shortcut { keys: "Ctrl+Shift+O", action: "Índice / Archivos" }
+    Shortcut { keys: "F1 / Ctrl+/", action: "Esta ayuda" }
+]
+
+const EDIT_SHORTCUTS: [Shortcut; 9] = [
+    Shortcut { keys: "Ctrl+B", action: "Negrita" }
+    Shortcut { keys: "Ctrl+I", action: "Cursiva" }
+    Shortcut { keys: "Ctrl+K", action: "Enlace" }
+    Shortcut { keys: "Ctrl+Z", action: "Deshacer" }
+    Shortcut { keys: "Ctrl+Shift+Z", action: "Rehacer" }
+    Shortcut { keys: "Tab", action: "Siguiente celda o más sangría" }
+    Shortcut { keys: "Shift+Tab", action: "Anterior celda o menos sangría" }
+    Shortcut { keys: "Ctrl+rueda", action: "Zoom" }
+    Shortcut { keys: "Ctrl+0", action: "Zoom al 100 %" }
+]
+
+pub struct HelpModal {
+    pub open: bool
+    /// `labels()[0]` es el título; el resto, los grupos que se ven, cada fila con sus teclas y su
+    /// acción.
+    pub paint: OverlayPaint
+    /// La caja, sin el velo. Mide 0 si está cerrado.
+    pub area: Rect
+    /// Lo desplazado y su máximo, que es 0 si todo cabe.
+    priv scroll: f32
+    priv hidden: f32
+}
+
+pub fn HelpModal.new() -> HelpModal { HelpModal { open: false, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, scroll: 0.0, hidden: 0.0 } }
+
+/// Siempre se abre por el principio.
+pub fn HelpModal.toggle(mut h: HelpModal) {
+    h.open = !h.open
+    h.scroll = 0.0
+}
+
+pub fn HelpModal.close(mut h: HelpModal) { h.open = false }
+
+/// Un clic que no cae dentro cierra el panel.
+pub fn HelpModal.hit_inside(h: HelpModal, x: f32, y: f32) -> bool { h.open && contains(h.area, x, y) }
+
+/// Desplaza los grupos si la ventana es tan baja que no caben. El título no se mueve.
+pub fn HelpModal.scroll_by(mut h: HelpModal, dy: f32) { h.scroll = std.f32.round(std.num.clamp(h.scroll + dy, 0.0, h.hidden)) }
+
+/// Dos columnas, o una por debajo de `NARROW`.
+pub fn HelpModal.update(mut h: HelpModal, l: ChromeLayout) {
+    h.paint.draws.clear()
+    h.paint.used = 0
+    h.area = Rect {}
+    if !h.open { return }
+    let k = l.scale
+    let wide = l.width / k >= NARROW
+    let margin = std.f32.round(MARGIN * k)
+    let pad = std.f32.round(HELP_PAD * k)
+    let head = std.f32.round(HELP_HEAD * k)
+    let gap = std.f32.round(HELP_GROUP_GAP * k)
+    let left = group_height(FILE_SHORTCUTS.len(), k) + gap + group_height(VIEW_SHORTCUTS.len(), k)
+    let right = group_height(EDIT_SHORTCUTS.len(), k)
+    let content = if wide { std.num.max(left, right) } else { left + gap + right }
+
+    let w = std.num.clamp(std.f32.round((if wide { HELP_WIDE } else { HELP_SLIM }) * k), 0.0, std.num.max(l.width - 2.0 * margin, 0.0))
+    let height = std.num.clamp(head + content + pad, 0.0, std.num.max(l.height - 2.0 * margin, 0.0))
+    h.area = Rect { x: std.f32.round((l.width - w) / 2.0), y: std.f32.round((l.height - height) / 2.0), w, h: height }
+    h.hidden = head + content + pad - height
+    h.scroll_by(0.0)
+    let b = hairline(k)
+    help_fill(mut h.paint, VELO, Rect { x: 0.0, y: 0.0, w: l.width, h: l.height })
+    help_fill(mut h.paint, COAGULO, h.area)
+    help_fill(mut h.paint, SUPERFICIE, Rect { x: h.area.x + b, y: h.area.y + b, w: w - 2.0 * b, h: height - 2.0 * b })
+
+    let a = h.area
+    let x = a.x + pad
+    let inner = std.num.max(w - 2.0 * pad, 0.0)
+    let title = Rect { x, y: a.y + std.f32.round(20.0 * k), w: inner, h: std.f32.round(32.0 * k) }
+    help_label(mut h.paint, "Atajos de bemd", Para { font: DISPLAY, size: 24.0, line: 32.0, color: HUESO_VIVO, flags: BOLD }, title, a)
+    let rule = Rect { x, y: a.y + std.f32.round(60.0 * k), w: std.num.min(std.f32.round(56.0 * k), inner), h: std.f32.round(3.0 * k) }
+    if rule.y + rule.h < a.y + a.h { help_fill(mut h.paint, CARMESI, rule) }
+
+    let inside = Rect { x: a.x + b, y: a.y + head, w: std.num.max(w - 2.0 * b, 0.0), h: std.num.max(a.h - head - b, 0.0) }
+    let column_gap = std.f32.round(HELP_COLUMN_GAP * k)
+    let column_w = if wide { std.f32.round((inner - column_gap) / 2.0) } else { inner }
+    let at = Rect { x, y: inside.y - h.scroll, w: column_w, h: 0.0 }
+    help_group(mut h.paint, "Archivos y carpetas", FILE_SHORTCUTS, mut at, inside, k)
+    at.y += gap
+    help_group(mut h.paint, "Vistas y navegación", VIEW_SHORTCUTS, mut at, inside, k)
+    if wide { at = Rect { x: x + column_w + column_gap, y: inside.y - h.scroll, ..at } } else { at.y += gap }
+    help_group(mut h.paint, "Edición y tablas", EDIT_SHORTCUTS, mut at, inside, k)
+}
+
+priv fn group_height(rows: u64, scale: f32) -> f32 {
+    std.f32.round(HELP_GROUP_TITLE * scale) + rows.to_f32() * std.f32.round(HELP_ROW * scale)
+}
+
+/// Un grupo a partir de `at`, que baja hasta el final. Lo que queda entero fuera de `clip` no sale.
+priv fn help_group(mut p: OverlayPaint, title: str, rows: [Shortcut], mut at: Rect, clip: Rect, scale: f32) {
+    at.h = std.f32.round(HELP_GROUP_TITLE * scale)
+    if meets(at, clip) { help_label(mut p, title, Para { flags: BOLD, spacing: 0.9, ..ui_para(12.0, CENIZA) }, at, clip) }
+    at.y += at.h
+    at.h = std.f32.round(HELP_ROW * scale)
+    let keys_w = std.num.min(std.f32.round(HELP_KEYS * scale), at.w)
+    for row in rows {
+        if meets(at, clip) {
+            help_label(mut p, row.keys, Para { font: MONO, ..ui_para(12.5, ARTERIAL) }, Rect { w: keys_w, ..at }, clip)
+            help_label(mut p, row.action, ui_para(13.0, HUESO), Rect { x: at.x + keys_w, w: at.w - keys_w, ..at }, clip)
+        }
+        at.y += at.h
+    }
+}
+
+/// Se tocan a lo alto.
+priv fn meets(r: Rect, clip: Rect) -> bool { r.y < clip.y + clip.h && r.y + r.h > clip.y }
+
+// Los métodos de `OverlayPaint` que hacen esto solo se ven desde `overlay.blood`.
+
+priv fn help_fill(mut p: OverlayPaint, color: u32, r: Rect) {
+    if r.w > 0.0 && r.h > 0.0 { p.draws.push(filled(r, color)) }
+}
+
+/// Reutiliza la memoria de los textos: volver a dibujar no pide más.
+priv fn help_label(mut p: OverlayPaint, text: str, para: Para, band: Rect, clip: Rect) {
+    if p.used == p.pool.len() { p.pool.push(OverlayLabel { text: std.bytes.Bytes.new(), para, align: .Start, band, clip }) }
+    let i = p.used
+    p.pool[i].text.clear()
+    p.pool[i].text.push_str(text)
+    p.pool[i].para = para
+    p.pool[i].band = band
+    p.pool[i].clip = clip
+    p.used += 1
+}

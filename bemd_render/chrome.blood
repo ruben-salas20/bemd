@@ -13,6 +13,9 @@ pub const NARROW: f32 = 860.0
 /// Un documento enorme no deja el pulgar tan pequeño que no se vea.
 const MIN_THUMB: f32 = 24.0
 const WORDS_PER_MINUTE: u64 = 220
+/// La pista de la ayuda: su ancho y lo que la separa, como poco, de las cifras.
+const HELP_HINT: f32 = 56.0
+const HELP_HINT_GAP: f32 = 24.0
 
 /// Qué partes del marco se piden.
 @derive(Copy, Eq)
@@ -86,9 +89,10 @@ pub fn ChromeLayout.scrollbar(l: ChromeLayout, scroll: f32, content: f32, scroll
 @derive(Copy, Eq, Show)
 pub enum ChromeMode { Live, Read, Split }
 
-/// Cada texto del marco, en el orden de `Chrome.labels`.
+/// Cada texto del marco, en el orden de `Chrome.labels`. Las cifras van al final: `View` las pinta
+/// aparte.
 @derive(Copy, Eq, Show)
-pub enum ChromeSlot { Drop, Path, Mode, Notice, Position, Stats }
+pub enum ChromeSlot { Drop, Path, Mode, Notice, Help, Position, Stats }
 
 /// Un texto del marco. Vacío si no hay que dibujarlo.
 pub struct ChromeLabel {
@@ -105,7 +109,7 @@ pub fn ChromeLabel.draw(l: ChromeLabel, s: Strip, scale: f32) -> Draw {
     let pad = std.f32.round(PAD * scale)
     let full = s.w.to_f32()
     let w = std.num.min(full, l.band.w + 2.0 * pad)
-    let to_right = l.slot is .Mode | .Stats
+    let to_right = l.slot is .Mode | .Help | .Stats
     Draw {
         page: s.page.to_i32()
         sx: if l.slot is .Path | .Stats { full - w } else { 0.0 }
@@ -134,7 +138,7 @@ pub struct Chrome {
 pub fn Chrome.new() -> Chrome {
     let c = Chrome { draws: [], labels: [], mode: .Live, zoom: 100, path: "", unsaved: false, notice: "", conflict: false }
     let ui = Para { font: SANS, size: 12.0, line: 18.0, color: CENIZA }
-    for slot in [ChromeSlot.Drop, ChromeSlot.Path, ChromeSlot.Mode, ChromeSlot.Notice, ChromeSlot.Position, ChromeSlot.Stats] {
+    for slot in [ChromeSlot.Drop, ChromeSlot.Path, ChromeSlot.Mode, ChromeSlot.Notice, ChromeSlot.Help, ChromeSlot.Position, ChromeSlot.Stats] {
         let para = if slot is .Drop { Para { font: MONO, color: ARTERIAL, ..ui } } else { ui }
         c.labels.push(ChromeLabel { slot, text: std.bytes.Bytes.new(), para, band: Rect {} })
     }
@@ -161,8 +165,9 @@ priv fn slot_index(slot: ChromeSlot) -> u64 {
         .Path => 1
         .Mode => 2
         .Notice => 3
-        .Position => 4
-        .Stats => 5
+        .Help => 4
+        .Position => 5
+        .Stats => 6
     }
 }
 
@@ -204,21 +209,35 @@ pub fn Chrome.update(mut c: Chrome, l: ChromeLayout, stats: DocStats) {
 
     c.draws.push(filled(l.bottom, VACIO))
     let half = std.f32.round(l.page.w * 0.45)
-    c.labels[4].band = Rect { x: l.page.x, y: l.bottom.y, w: half, h: l.bottom.h }
-    c.labels[4].text.push_str("Ln ")
-    c.labels[4].text.push_u64(stats.line)
-    c.labels[4].text.push_str(", Col ")
-    c.labels[4].text.push_u64(stats.column)
+    c.labels[5].band = Rect { x: l.page.x, y: l.bottom.y, w: half, h: l.bottom.h }
+    c.labels[5].text.push_str("Ln ")
+    c.labels[5].text.push_u64(stats.line)
+    c.labels[5].text.push_str(", Col ")
+    c.labels[5].text.push_u64(stats.column)
 
-    c.labels[5].band = Rect { x: l.page.x + half, y: l.bottom.y, w: l.page.w - half, h: l.bottom.h }
+    c.labels[6].band = Rect { x: l.page.x + half, y: l.bottom.y, w: l.page.w - half, h: l.bottom.h }
     if c.zoom != 100 {
-        c.labels[5].text.push_u64(c.zoom.to_u64())
-        c.labels[5].text.push_str(" % · ")
+        c.labels[6].text.push_u64(c.zoom.to_u64())
+        c.labels[6].text.push_str(" % · ")
     }
-    c.labels[5].text.push_u64(stats.words)
-    c.labels[5].text.push_str(if stats.words == 1 { " palabra · " } else { " palabras · " })
-    c.labels[5].text.push_u64(stats.minutes())
-    c.labels[5].text.push_str(" min")
+    c.labels[6].text.push_u64(stats.words)
+    c.labels[6].text.push_str(if stats.words == 1 { " palabra · " } else { " palabras · " })
+    c.labels[6].text.push_u64(stats.minutes())
+    c.labels[6].text.push_str(" min")
+
+    // En el margen de la derecha. Si no cabe sin acercarse a las cifras, no sale.
+    let hint_w = std.f32.round(HELP_HINT * k)
+    let hint_x = l.width - std.f32.round(MARGIN * k) - hint_w
+    if hint_x >= l.page.x + l.page.w + std.f32.round(HELP_HINT_GAP * k) {
+        c.labels[4].band = Rect { x: hint_x, y: l.bottom.y, w: hint_w, h: l.bottom.h }
+        c.labels[4].text.push_str("F1 atajos")
+    }
+}
+
+/// El punto está sobre la pista `F1 atajos`. Siempre falso si no se ve.
+pub fn Chrome.hit_help(c: Chrome, x: f32, y: f32) -> bool {
+    let hint = c.label(.Help)
+    hint.text.len() > 0 && contains(hint.band, x, y)
 }
 
 priv fn filled(r: Rect, color: u32) -> Draw { Draw { color, x: r.x, y: r.y, w: r.w, h: r.h } }
