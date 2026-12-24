@@ -18,7 +18,8 @@ _Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 &
                    offsetof(BpEvent, repeat) == 32,
                "espejo de ffi.blood");
 _Static_assert(BP_EV_DROP_FILE == 10 && BP_EV_GPU_RESET == 11 && BP_EV_DIALOG_OPEN == 12 && BP_EV_DIALOG_SAVE == 13 &&
-                   BP_EV_FILE_CHANGED == 14, "constantes EV_* de ffi.blood");
+                   BP_EV_FILE_CHANGED == 14 && BP_EV_DIALOG_FOLDER == 15, "constantes EV_* de ffi.blood");
+_Static_assert(BP_KEY_PAGE_DOWN == 0x10c && BP_KEY_F11 == 0x10d && BP_KEY_F1 == 0x10e, "constantes KEY_* de ffi.blood");
 _Static_assert(sizeof(BpPara) == 28 && sizeof(BpRun) == 28, "espejo de style.blood");
 _Static_assert(sizeof(BpExtent) == 12 && sizeof(BpRect) == 16, "espejo de layout.blood");
 _Static_assert(sizeof(BpDraw) == 32, "espejo de scene.blood");
@@ -270,6 +271,7 @@ static const struct {
     {SDLK_LEFT, BP_KEY_LEFT},           {SDLK_RIGHT, BP_KEY_RIGHT},     {SDLK_UP, BP_KEY_UP},
     {SDLK_DOWN, BP_KEY_DOWN},           {SDLK_HOME, BP_KEY_HOME},       {SDLK_END, BP_KEY_END},
     {SDLK_PAGEUP, BP_KEY_PAGE_UP},      {SDLK_PAGEDOWN, BP_KEY_PAGE_DOWN}, {SDLK_F11, BP_KEY_F11},
+    {SDLK_F1, BP_KEY_F1},
 };
 
 static uint32_t key_from_sdl(SDL_Keycode k) {
@@ -449,7 +451,7 @@ void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, 
         e.type = SDL_EVENT_DROP_FILE;
         e.drop.windowID = id;
         e.drop.data = t;
-    } else if (kind == BP_EV_DIALOG_OPEN || kind == BP_EV_DIALOG_SAVE) {
+    } else if (kind == BP_EV_DIALOG_OPEN || kind == BP_EV_DIALOG_SAVE || kind == BP_EV_DIALOG_FOLDER) {
         push_app_event(kind, g_strdup(t), key == 1);
         return;
     } else if (kind == BP_EV_FILE_CHANGED) {
@@ -491,13 +493,17 @@ static void SDLCALL dialog_done(void *kind, const char *const *files, int filter
     push_app_event((uint32_t)(uintptr_t)kind, g_strdup(text), !files);
 }
 
+/* Para SDL, solo lo que acaba en / es una carpeta. NULL si no se pide ninguna. */
+static char *dialog_folder_path(const uint8_t *dir, size_t len) {
+    if (!len) return NULL;
+    return g_strdup_printf("%.*s%s", (int)len, (const char *)dir, dir[len - 1] == '/' ? "" : "/");
+}
+
 void bp_dialog_open(const uint8_t *default_dir, size_t len) {
     void *kind = (void *)(uintptr_t)BP_EV_DIALOG_OPEN;
     const char *none[] = {NULL};
     if (g.flags & BP_OFFSCREEN) return dialog_done(kind, none, -1);
-    /* Para SDL, solo lo que acaba en / es una carpeta. */
-    char *dir = len ? g_strdup_printf("%.*s%s", (int)len, (const char *)default_dir,
-                                      default_dir[len - 1] == '/' ? "" : "/") : NULL;
+    char *dir = dialog_folder_path(default_dir, len);
     SDL_ShowOpenFileDialog(dialog_done, kind, g.window, FILTERS, SDL_arraysize(FILTERS), dir, false);
     g_free(dir);
 }
@@ -509,6 +515,15 @@ void bp_dialog_save(const uint8_t *default_path, size_t len) {
     char *path = len ? g_strndup((const char *)default_path, len) : NULL;
     SDL_ShowSaveFileDialog(dialog_done, kind, g.window, FILTERS, SDL_arraysize(FILTERS), path);
     g_free(path);
+}
+
+void bp_dialog_folder(const uint8_t *default_dir, size_t len) {
+    void *kind = (void *)(uintptr_t)BP_EV_DIALOG_FOLDER;
+    const char *none[] = {NULL};
+    if (g.flags & BP_OFFSCREEN) return dialog_done(kind, none, -1);
+    char *dir = dialog_folder_path(default_dir, len);
+    SDL_ShowOpenFolderDialog(dialog_done, kind, g.window, dir, false);
+    g_free(dir);
 }
 
 /* ---- vigilancia del archivo ---- */

@@ -1,0 +1,117 @@
+namespace bemd_app
+
+/// Escribe `rel` dentro de `dir`, con las carpetas que falten.
+priv fn plant(dir: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir.clone())?
+    put(path, "# x\n")?
+}
+
+/// Una línea por entrada: profundidad, ruta y `/` si es una carpeta.
+priv fn outline(t: FolderTree) -> str {
+    let lines: Vec<str> = []
+    for e in t.entries { lines.push("${e.depth} ${e.rel_path}${if e.is_dir { "/" } else { "" }}") }
+    std.text.join(lines, "\n")
+}
+
+test "el árbol solo tiene Markdown y las carpetas que lo contienen, en orden" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        for rel in [
+            "README.md", "SKILL.md", "apuntes.MD", "Zeta.markdown", "foto.png", "notas.txt", "md", ".oculto.md",
+            "Guías/uso.md", "Guías/logo.png", "bases/tema/a.md", "bases/tema/B.md", "solo-fotos/a.png",
+            ".git/a.md", ".blood/a.md", "node_modules/paquete/README.md", "target/a.md", "bases/node_modules/b.md",
+        ] { plant(root, rel)? }
+        std.sys.Fs.make_dir_all(dir.join("vacía")?)?
+        std.sys.Fs.make_dir_all(dir.join("carpeta.md")?)?
+
+        let t = FolderTree.scan(root)
+        assert t.root == root
+        assert outline(t) == std.text.join([
+            "0 bases/", "1 bases/tema/", "2 bases/tema/a.md", "2 bases/tema/B.md",
+            "0 Guías/", "1 Guías/uso.md",
+            "0 apuntes.MD", "0 README.md", "0 SKILL.md", "0 Zeta.markdown",
+        ], "\n")
+        assert t.entries[3].name == "B.md" && t.entries[3].full_path == dir.join("bases/tema/B.md")?
+        assert std.sys.Fs.exists(t.entries[3].full_path)?
+
+        // Una carpeta oculta se puede elegir, y una barra final no cambia las rutas.
+        assert outline(FolderTree.scan(dir.join(".git")?)) == "0 a.md"
+        assert FolderTree.scan("$root/").entries[3].full_path == dir.join("bases/tema/B.md")?
+        assert FolderTree.scan(dir.join("no-existe")?).entries.is_empty()
+        assert FolderTree.scan(dir.join("README.md")?).entries.is_empty()
+    }
+}
+
+test "el árbol no pasa de cuatro carpetas de profundidad" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        plant(dir.path(), "a/b/c/d/dentro.md")?
+        plant(dir.path(), "a/b/c/d/e/fuera.md")?
+        assert outline(FolderTree.scan(dir.path())) == "0 a/\n1 a/b/\n2 a/b/c/\n3 a/b/c/d/\n4 a/b/c/d/dentro.md"
+    }
+}
+
+test "el árbol se corta en 500 filas y conserva lo de la raíz" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for i in 0..300u64 {
+            plant(dir.path(), "a/$i.md")?
+            plant(dir.path(), "b/c/$i.md")?
+        }
+        plant(dir.path(), "SKILL.md")?
+        let t = FolderTree.scan(dir.path())
+        assert t.entries.len() == 500
+        assert t.entries[499].rel_path == "SKILL.md"
+        // Ninguna fila queda sin su carpeta delante.
+        for i in 0..t.entries.len() {
+            let e = t.entries[i]
+            assert e.depth == 0 || i > 0 && t.entries[i - 1].depth + 1 >= e.depth
+        }
+    }
+}
+
+test "el árbol sigue los enlaces simbólicos sin dar vueltas" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        plant(dir.path(), "lejos/skill/SKILL.md")?
+        plant(dir.path(), "raiz/propio.md")?
+        std.os.symlink(dir.join("lejos/skill")?, dir.join("raiz/skill")?)?
+        std.os.symlink(dir.join("lejos/skill/SKILL.md")?, dir.join("raiz/uno.md")?)?
+        std.os.symlink(dir.join("raiz")?, dir.join("raiz/vuelta")?)?
+        std.os.symlink(dir.join("lejos/skill")?, dir.join("lejos/skill/otra")?)?
+        std.os.symlink(dir.join("nada.md")?, dir.join("raiz/roto.md")?)?
+        assert outline(FolderTree.scan(dir.join("raiz")?)) == "0 skill/\n1 skill/SKILL.md\n0 propio.md\n0 uno.md"
+    }
+}
+
+test "parent_dir da la carpeta de un archivo" {
+    assert parent_dir("/home/x/skills/SKILL.md") == .Some("/home/x/skills")
+    assert parent_dir("docs/a.md") == .Some("docs")
+    assert parent_dir("/a.md") == .Some("/")
+    assert parent_dir("a.md") == .Some(".")
+    assert parent_dir("/") is .None && parent_dir("") is .None
+}
+
+test "el diálogo de carpeta y F1 llegan como eventos" {
+    provide { Platform } {
+        assert Platform.open("carpeta", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let far = "/tmp/carpeta con ñ y espacios"
+        Platform.inject(EV_DIALOG_FOLDER, 0, 0, far)
+        assert await_event(EV_DIALOG_FOLDER, 1000) is .Some(ev) && ev.key == 0 && event_string(ev) == far
+        Platform.inject(EV_DIALOG_FOLDER, 1, 0, "sin portal")
+        assert await_event(EV_DIALOG_FOLDER, 1000) is .Some(ev) && ev.key == 1 && ev.text_len == 0
+        assert last_error().contains("sin portal")
+        // Sin sesión gráfica responde «cancelado».
+        Platform.dialog_folder("/tmp")
+        assert await_event(EV_DIALOG_FOLDER, 1000) is .Some(ev) && ev.key == 0 && ev.text_len == 0
+        Platform.inject(EV_KEY, KEY_F1, 0, "")
+        assert await_event(EV_KEY, 1000) is .Some(ev) && ev.key == KEY_F1
+        Platform.close()
+    }
+}

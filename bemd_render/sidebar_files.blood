@@ -1,0 +1,193 @@
+/// El explorador de archivos del panel lateral y la cabecera que comparte con el índice de títulos:
+/// las pestañas «Títulos» y «Archivos» y el botón «Abrir carpeta…».
+///
+/// Con la pestaña «Títulos» solo dibuja la cabecera, y deja en `body` el sitio del índice.
+namespace bemd_render
+
+const TABS_HEIGHT: f32 = 32.0
+const TAB_UNDERLINE: f32 = 2.0
+const FOLDER_BUTTON_HEIGHT: f32 = 28.0
+/// Por encima y por debajo del botón.
+const FOLDER_BUTTON_GAP: f32 = 8.0
+const FOLDER_SHORTCUT_WIDTH: f32 = 76.0
+const FOLDER_NAME_HEIGHT: f32 = 24.0
+
+@derive(Copy, Eq, Show)
+pub enum SidebarTab { Outline, Files }
+
+/// Una fila de la lista.
+pub struct FileItem {
+    pub label: str
+    pub depth: u8
+    pub is_dir: bool
+    /// El archivo abierto.
+    pub active: bool
+}
+
+/// Qué hay bajo un punto del panel.
+@derive(Copy, Eq, Show)
+pub enum SidebarHit {
+    /// Fuera del panel, o en un sitio que no hace nada.
+    None
+    TabOutline
+    TabFiles
+    OpenFolder
+    /// Posición en la lista que recibió `update`. También puede ser una carpeta.
+    FileIndex { index: u64 }
+}
+
+pub struct FilesSidebar {
+    pub tab: SidebarTab
+    pub paint: OverlayPaint
+    /// Todo el panel. Mide 0 si no se ve.
+    pub area: Rect
+    /// Lo que queda bajo la cabecera: la lista de archivos o el índice de títulos. Mide 0 de alto si no
+    /// cabe una fila.
+    pub body: Rect
+    priv tabs: Rect
+    priv button: Rect
+    priv row: f32
+    priv count: u64
+    priv scroll: f32
+    /// Último archivo activo: la lista solo se mueve sola cuando cambia.
+    priv followed: Option<u64>
+}
+
+pub fn FilesSidebar.new() -> FilesSidebar {
+    FilesSidebar {
+        tab: .Outline, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, body: Rect {}, tabs: Rect {}, button: Rect {}
+        row: 0.0, count: 0, scroll: 0.0, followed: .None
+    }
+}
+
+/// Si el panel se ve lo decide `ChromeLayout.side`, igual que en `Sidebar`. `folder` es el nombre de
+/// la carpeta abierta, vacío si no hay ninguna. Solo salen las filas que se ven.
+pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, items: [FileItem]) {
+    s.paint.draws.clear()
+    s.paint.used = 0
+    s.area = l.side
+    s.body = Rect {}
+    s.count = items.len()
+    if s.area.w <= 0.0 || s.area.h <= 0.0 {
+        s.followed = .None
+        return
+    }
+    let k = l.scale
+    let a = s.area
+    let b = hairline(k)
+    let inside = Rect { w: a.w - b, ..a }
+    fill_in(mut s.paint, PANEL, a, a)
+    fill_in(mut s.paint, LINEA, Rect { x: a.x + a.w - b, w: b, ..a }, a)
+    s.header(inside, k)
+    s.row = std.f32.round(SIDEBAR_ROW * k)
+
+    let inset = std.f32.round(INSET * k)
+    let y = s.button.y + s.button.h + std.f32.round(FOLDER_BUTTON_GAP * k)
+    if s.tab is .Outline {
+        s.body = below(a, y, s.row)
+        return
+    }
+    let name = Rect { x: a.x + inset, y, w: inside.w - 2.0 * inset, h: std.f32.round(FOLDER_NAME_HEIGHT * k) }
+    if !folder.is_empty() { add_label(mut s.paint, folder, ui_para(12.0, CENIZA), .Start, name, inside) }
+    s.body = below(a, name.y + name.h, s.row)
+    if s.body.h > 0.0 { s.list(Rect { w: inside.w, ..s.body }, items, k) }
+}
+
+/// Lo que queda de `a` por debajo de `y`. Si no cabe una fila mide 0: `Sidebar` necesita al menos una
+/// para seguir al título activo.
+priv fn below(a: Rect, y: f32, row: f32) -> Rect {
+    let h = a.y + a.h - y
+    if h < row { Rect { y: a.y + a.h, h: 0.0, ..a } } else { Rect { y, h, ..a } }
+}
+
+/// Pestañas y botón. En una ventana muy baja se cortan en el borde del panel.
+priv fn FilesSidebar.header(mut s: FilesSidebar, inside: Rect, k: f32) {
+    let b = hairline(k)
+    let inset = std.f32.round(INSET * k)
+    let half = std.f32.round(inside.w / 2.0)
+    s.tabs = Rect { h: std.f32.round(TABS_HEIGHT * k), ..inside }
+    fill_in(mut s.paint, LINEA, Rect { y: s.tabs.y + s.tabs.h - b, h: b, ..s.tabs }, inside)
+    let left = Rect { w: half, ..s.tabs }
+    let right = Rect { x: inside.x + half, w: inside.w - half, ..s.tabs }
+    for (text, r, on) in [("Títulos", left, s.tab is .Outline), ("Archivos", right, s.tab is .Files)] {
+        let band = Rect { x: r.x + inset, w: r.w - 2.0 * inset, ..r }
+        add_label(mut s.paint, text, ui_para(12.5, if on { HUESO_VIVO } else { CENIZA }), .Start, band, inside)
+        let line = std.num.max(std.f32.round(TAB_UNDERLINE * k), 1.0)
+        if on { fill_in(mut s.paint, CARMESI, Rect { y: r.y + r.h - line, h: line, ..r }, inside) }
+    }
+
+    let gap = std.f32.round(FOLDER_BUTTON_GAP * k)
+    let r = Rect { x: inside.x + inset, y: s.tabs.y + s.tabs.h + gap, w: inside.w - 2.0 * inset, h: std.f32.round(FOLDER_BUTTON_HEIGHT * k) }
+    s.button = r
+    fill_in(mut s.paint, COAGULO, r, inside)
+    fill_in(mut s.paint, SUPERFICIE, Rect { x: r.x + b, y: r.y + b, w: r.w - 2.0 * b, h: r.h - 2.0 * b }, inside)
+    let keys = std.f32.round(FOLDER_SHORTCUT_WIDTH * k)
+    let text = Rect { x: r.x + inset, w: r.w - 2.0 * inset - keys, ..r }
+    add_label(mut s.paint, "Abrir carpeta…", ui_para(12.5, HUESO), .Start, text, inside)
+    add_label(mut s.paint, "Ctrl+Shift+P", ui_para(11.0, CENIZA), .End, Rect { x: text.x + text.w, w: keys, ..r }, inside)
+}
+
+priv fn FilesSidebar.list(mut s: FilesSidebar, clip: Rect, items: [FileItem], k: f32) {
+    let active: Option<u64> = .None
+    for i in 0..items.len() { if items[i].active && active is .None { active = .Some(i) } }
+    if active != s.followed {
+        s.followed = active
+        if active is .Some(i) {
+            let top = i.to_f32() * s.row
+            s.scroll = std.num.clamp(s.scroll, std.num.max(top + s.row - clip.h, 0.0), top)
+        }
+    }
+    s.scroll_by(0.0)
+
+    let inset = std.f32.round(INSET * k)
+    let i = (s.scroll / s.row).to_u64()
+    while i < items.len() {
+        let y = clip.y + i.to_f32() * s.row - s.scroll
+        if y >= clip.y + clip.h { break }
+        let f = items[i]
+        if f.active { fill_in(mut s.paint, SELECCION, Rect { y, h: s.row, ..clip }, clip) }
+        let x = clip.x + inset + std.f32.round(f.depth.to_f32() * SIDEBAR_STEP * k)
+        let band = Rect { x, y, w: std.num.max(clip.x + clip.w - inset - x, 0.0), h: s.row }
+        let color = if f.active { ARTERIAL } else if f.is_dir { CENIZA } else { HUESO_MEDIO }
+        add_label(mut s.paint, f.label, ui_para(12.5, color), .Start, band, clip)
+        i += 1
+    }
+}
+
+/// Un rectángulo, sin lo que se salga de `clip`.
+priv fn fill_in(mut p: OverlayPaint, color: u32, r: Rect, clip: Rect) {
+    let x = std.num.max(r.x, clip.x)
+    let y = std.num.max(r.y, clip.y)
+    let w = std.num.min(r.x + r.w, clip.x + clip.w) - x
+    let h = std.num.min(r.y + r.h, clip.y + clip.h) - y
+    if w > 0.0 && h > 0.0 { p.draws.push(Draw { color, x, y, w, h }) }
+}
+
+/// Como `OverlayPaint.label`, que solo se puede llamar desde `overlay.blood`.
+priv fn add_label(mut p: OverlayPaint, text: str, para: Para, align: LabelAlign, band: Rect, clip: Rect) {
+    let i = p.used
+    if i == p.pool.len() { p.pool.push(OverlayLabel { text: std.bytes.Bytes.new(), para, align, band, clip }) }
+    p.pool[i].text.clear()
+    p.pool[i].text.push_str(text)
+    p.pool[i].para = para
+    p.pool[i].align = align
+    p.pool[i].band = band
+    p.pool[i].clip = clip
+    p.used += 1
+}
+
+/// Desplaza la lista de archivos sin salirse. Con la pestaña «Títulos» no hace nada.
+pub fn FilesSidebar.scroll_by(mut s: FilesSidebar, dy: f32) {
+    if s.tab is .Outline { return }
+    s.scroll = std.f32.round(std.num.clamp(s.scroll + dy, 0.0, std.num.max(s.count.to_f32() * s.row - s.body.h, 0.0)))
+}
+
+/// Con la pestaña «Títulos», un punto de `body` da `.None`: ahí responde `Sidebar.hit_sidebar`.
+pub fn FilesSidebar.hit(s: FilesSidebar, x: f32, y: f32) -> SidebarHit {
+    if !contains(s.area, x, y) { return .None }
+    if contains(s.tabs, x, y) { return if x < s.tabs.x + std.f32.round(s.tabs.w / 2.0) { .TabOutline } else { .TabFiles } }
+    if contains(s.button, x, y) { return .OpenFolder }
+    if s.tab is .Outline || !contains(s.body, x, y) { return .None }
+    let i = ((y - s.body.y + s.scroll) / s.row).to_u64()
+    if i < s.count { .FileIndex(i) } else { .None }
+}

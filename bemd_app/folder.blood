@@ -1,0 +1,162 @@
+/// Los archivos Markdown de una carpeta, para el explorador del panel lateral.
+namespace bemd_app
+
+/// Carpetas que puede haber entre la raíz y un archivo de la lista.
+const FOLDER_DEPTH: u8 = 4
+/// Filas del árbol, contando las carpetas.
+const FOLDER_ENTRIES: u64 = 500
+/// Carpetas que se leen como mucho: elegir la carpeta personal no debe detener la ventana.
+const FOLDER_READS: u64 = 1000
+
+pub struct FolderEntry {
+    pub name: str
+    /// Desde la raíz del árbol, sin `/` delante.
+    pub rel_path: str
+    pub full_path: str
+    /// 0 si está directamente en la raíz.
+    pub depth: u8
+    pub is_dir: bool
+}
+
+pub struct FolderTree {
+    pub root: str
+    /// Cada carpeta va seguida de su contenido.
+    pub entries: Vec<FolderEntry>
+}
+
+/// Algo encontrado al leer. `parent` y `children` son posiciones en la misma lista.
+priv struct Found {
+    name: str
+    /// El nombre en minúsculas, para ordenar.
+    key: str
+    rel_path: str
+    depth: u8
+    is_dir: bool
+    /// Las carpetas solo salen si contienen algún Markdown.
+    shown: bool
+    parent: Option<u64>
+    children: Vec<u64>
+    id: Option<std.sys.FileId>
+}
+
+/// Lee `root` y sus carpetas. Lo que no se puede leer se omite, así que una raíz que no existe da un
+/// árbol vacío.
+///
+/// Va por niveles: si se alcanza un límite, falta lo más profundo y no lo que está a la vista en la
+/// raíz. Sigue los enlaces simbólicos, porque es habitual enlazar carpetas de skills.
+pub fn FolderTree.scan(root: str) -> FolderTree needs { std.sys.Fs } {
+    let found: Vec<Found> = []
+    let top: Vec<u64> = []
+    let shown: u64 = 0
+    let root_id = folder_id(root)
+    read_folder(root, .None, root_id, mut found, mut top, mut shown)
+    let reads: u64 = 1
+    let i: u64 = 0
+    while i < found.len() && reads < FOLDER_READS && shown < FOLDER_ENTRIES {
+        if found[i].is_dir && found[i].depth < FOLDER_DEPTH {
+            reads += 1
+            let children: Vec<u64> = []
+            read_folder(root, .Some(i), root_id, mut found, mut children, mut shown)
+            found[i].children = children
+        }
+        i += 1
+    }
+    let tree = FolderTree { root: root.clone(), entries: [] }
+    emit_folder(root, found, top, mut tree.entries)
+    tree
+}
+
+/// Añade a `found` lo que hay en la carpeta `at`, o en la raíz si es `.None`, y sus posiciones a
+/// `children`.
+priv fn read_folder(root: str, at: Option<u64>, root_id: Option<std.sys.FileId>, mut found: Vec<Found>, mut children: Vec<u64>, mut shown: u64) needs { std.sys.Fs } {
+    let base = if at is .Some(i) { found[i].rel_path.clone() } else { "" }
+    let depth: u8 = if at is .Some(i) { found[i].depth + 1 } else { 0 }
+    let list = try { std.sys.Fs.list(std.path.join(root, base))? } catch { std.sys.IoError { .. } => { return } }
+    for e in list {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let markdown = is_markdown(e.name)
+        if e.kind is .File && !markdown || e.kind is .Other { continue }
+        let rel_path = std.path.join(base, e.name)
+        let is_dir = e.kind is .Dir
+        let id: Option<std.sys.FileId> = .None
+        if !(e.kind is .File) {
+            let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(root, rel_path)))? } catch {
+                std.sys.IoError { .. } => { continue }
+            }
+            is_dir = stat.kind is .Dir
+            if !is_dir && !(stat.kind is .File && markdown) { continue }
+            id = stat.file_id()
+        }
+        if is_dir && (e.name == "node_modules" || e.name == "target" || is_loop(found, at, root_id, id)) { continue }
+        if !is_dir && !show_with_parents(mut found, at, mut shown) { continue }
+        children.push(found.len())
+        found.push(Found { name: e.name.clone(), key: std.text.lower(e.name), rel_path, depth, is_dir, shown: !is_dir, parent: at, children: [], id })
+    }
+}
+
+/// Cuenta un archivo nuevo dentro de `at` y las carpetas que hace visibles. Falso si no caben.
+priv fn show_with_parents(mut found: Vec<Found>, at: Option<u64>, mut shown: u64) -> bool {
+    let rows: u64 = 1
+    let up = at
+    while up is .Some(i) && !found[i].shown {
+        rows += 1
+        up = found[i].parent
+    }
+    if shown + rows > FOLDER_ENTRIES { return false }
+    shown += rows
+    up = at
+    while up is .Some(i) && !found[i].shown {
+        found[i].shown = true
+        up = found[i].parent
+    }
+    true
+}
+
+/// Si la carpeta `id` es una de las que contienen a `at`: un enlace que vuelve hacia arriba.
+priv fn is_loop(found: [Found], at: Option<u64>, root_id: Option<std.sys.FileId>, id: Option<std.sys.FileId>) -> bool {
+    if id is .None { return false }
+    let up = at
+    while up is .Some(i) {
+        if found[i].id == id { return true }
+        up = found[i].parent
+    }
+    root_id == id
+}
+
+priv fn folder_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Carpetas primero y luego por nombre, sin distinguir mayúsculas. La recursión no pasa de
+/// `FOLDER_DEPTH`.
+priv fn emit_folder(root: str, found: [Found], children: [u64], mut out: Vec<FolderEntry>) {
+    let order: Vec<u64> = []
+    for i in children { if found[i].shown { order.push(i) } }
+    order.sort_by { a, b => compare_found(found[a], found[b]) }
+    for i in order {
+        let f = found[i]
+        out.push(FolderEntry {
+            name: f.name.clone(), rel_path: f.rel_path.clone(), full_path: std.path.join(root, f.rel_path)
+            depth: f.depth, is_dir: f.is_dir
+        })
+        emit_folder(root, found, f.children, mut out)
+    }
+}
+
+priv fn compare_found(a: Found, b: Found) -> Ordering {
+    if a.is_dir != b.is_dir { return if a.is_dir { .Less } else { .Greater } }
+    let by_key = std.text.cmp(a.key, b.key)
+    if by_key is .Equal { std.text.cmp(a.name, b.name) } else { by_key }
+}
+
+priv fn is_markdown(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".md") || low.ends_with(".markdown")
+}
+
+/// La carpeta que contiene `path`, sin mirar el disco: `.` para un nombre suelto. `.None` si no hay
+/// ninguna, como en `/` o en una ruta vacía.
+pub fn parent_dir(path: str) -> Option<str> {
+    let up = try { std.path.parent(path)? } catch { NotFound {} => { return .None } }
+    .Some(if up.is_empty() { "." } else { up })
+}
