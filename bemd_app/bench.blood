@@ -1,26 +1,33 @@
 namespace bemd_app
 
 const KEYS: u64 = 1000
+/// Con pausas entre teclas la medida solo informa, y con menos basta.
+const PAUSED_KEYS: u64 = 300
 const ROUNDS: u64 = 5
-/// Puerta de la fase 0: por encima de esto se revisa el diseño.
-const GATE_NS: u64 = 400_000
-const GOAL_NS: u64 = 250_000
-const GOAL_P99_NS: u64 = 600_000
+// Límites de docs/DESIGN.md, secciones 4.4 y 4.5. Pasar de uno hace fallar `bemd --bench`.
+const KEY_NS: u64 = 250_000
+const KEY_P99_NS: u64 = 600_000
+const SCROLL_P99_NS: u64 = 1_000_000
+/// Objetivo hasta el primer fotograma. Solo informa: la primera vez depende de lo que haya en la caché del disco.
+const STARTUP_NS: u64 = 120_000_000
 
 const SCROLL_STEPS: u64 = 600
 const SHORT_BYTES: u64 = 20_000
-/// Límite de docs/DESIGN.md, sección 4.5.
-const SCROLL_P99_NS: u64 = 1_000_000
 /// Rato libre entre dos fotogramas. A 60 Hz quedan unos 16 ms; se cuenta con la cuarta parte.
 const IDLE_NS: u64 = 4_000_000
+/// Cuánto se vigila la ventana en reposo.
+const REST_NS: u64 = 500_000_000
+/// Lo que puede tardar en quedarse quieta tras desplazarse: preparar hojas y quitar la barra de scroll.
+const SETTLE_NS: u64 = 3_000_000_000
 
 const LETTERS: [str; 16] = ["l", "a", " ", "s", "á", "n", "g", "r", "é", " ", "ñ", "ü", "ó", "e", "í", "ú"]
 
+/// `allocs` son las peticiones de memoria de Blood por cada cien teclas.
 priv struct Run { series: Vec<bemd_bench.Series>, allocs: u64 }
 
-/// Teclea `KEYS` veces en mitad del primer párrafo: 64 letras, 64 borrados, y otra vez, para que
+/// Teclea `keys` veces en mitad del primer párrafo: 64 letras, 64 borrados, y otra vez, para que
 /// el párrafo conserve su tamaño. Cada tecla entra por la cola de SDL, como las reales.
-priv fn type_keys(mut e: Editor, pause_ms: i32) -> Run needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+priv fn type_keys(mut e: Editor, keys: u64, pause_ms: i32) -> Run needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
     let s: Vec<bemd_bench.Series> = [
         bemd_bench.Series.new("evento SDL", 0),
         bemd_bench.Series.new("editar el búfer", 5_000),
@@ -30,13 +37,13 @@ priv fn type_keys(mut e: Editor, pause_ms: i32) -> Run needs { Platform, bemd_re
         bemd_bench.Series.new("pintar con Cairo", 45_000),
         bemd_bench.Series.new("subir a la GPU", 60_000),
         bemd_bench.Series.new("emitir el dibujo", 30_000),
-        bemd_bench.Series.new("TOTAL", GOAL_NS),
+        bemd_bench.Series.new("TOTAL", KEY_NS),
     ]
     let ev = Event {}
     while Platform.next_event(mut ev, 0) == 1 { e.handle(ev) }
     e.render()
     let allocs = std.perf.heap_allocs()
-    for i in 0..KEYS {
+    for i in 0..keys {
         if pause_ms > 0 { let _ = Platform.next_event(mut ev, pause_ms) }
         if i / 64 % 2 == 0 { Platform.inject(EV_TEXT, 0, 0, LETTERS[i % 16]) } else { Platform.inject(EV_KEY, KEY_BACKSPACE, 0, "") }
         e.view.cost = bemd_render.StageCost {}
@@ -59,7 +66,7 @@ priv fn type_keys(mut e: Editor, pause_ms: i32) -> Run needs { Platform, bemd_re
         s[7].push(c.draw_ns)
         s[8].push(total)
     }
-    Run { series: s, allocs: (std.perf.heap_allocs() - allocs) / KEYS }
+    Run { series: s, allocs: (std.perf.heap_allocs() - allocs) * 100 / keys }
 }
 
 priv fn middle_of_first_paragraph(d: bemd_core.Document) -> u64 {
@@ -75,11 +82,11 @@ priv fn middle_of_first_paragraph(d: bemd_core.Document) -> u64 {
     d.buffer.len()
 }
 
-priv fn scenario(name: str, text: [u8], window: Window, pause_ms: i32, mut out: str) -> Run needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+priv fn scenario(name: str, text: [u8], window: Window, keys: u64, pause_ms: i32, mut out: str) -> Run needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
     let e = Editor.new(text, .None, window)
     e.selection = bemd_core.Selection.at(middle_of_first_paragraph(e.doc))
-    let run = type_keys(mut e, pause_ms)
-    out.push("\n$name\n${bemd_bench.table(run.series)}peticiones de memoria de Blood por tecla: ${run.allocs}\n")
+    let run = type_keys(mut e, keys, pause_ms)
+    out.push("\n$name\n${bemd_bench.table(run.series)}peticiones de memoria de Blood por cada 100 teclas: ${run.allocs}\n")
     run
 }
 
@@ -160,7 +167,9 @@ priv fn Tally.show(t: Tally) -> str { "mediana ${bemd_bench.millis(t.medians.med
 /// - en frío, sin un solo rato libre: cada fotograma compone lo que descubre;
 /// - sobre un tramo ya pintado, que es lo que cuesta dibujar. El mismo tramo en un documento corto
 ///   dice cuánto de eso depende del tamaño.
-priv fn bench_scroll(w: Window, mut out: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+///
+/// Devuelve el percentil 99 con ratos libres, que es el que decide.
+priv fn bench_scroll(w: Window, mut out: str) -> u64 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
     let text = bemd_bench.large_document(bemd_bench.LARGE_BYTES)
     let blocks: u64 = 0
     let idle = Tally.new()
@@ -200,9 +209,70 @@ priv fn bench_scroll(w: Window, mut out: str) needs { Platform, bemd_render.Shap
     out.push("scroll en frío: ${cold.show()}\n")
     out.push("scroll ya pintado: ${warm.show()}\n")
     out.push("scroll ya pintado en un documento de ${short_text.len()} bytes: ${short.show()}\n")
-    for (name, tally) in [("con ratos libres", idle), ("en frío", cold)] {
-        out.push("objetivo de scroll $name (p99 < 1.000 ms): ${if tally.tails.median() < SCROLL_P99_NS { "cumplido" } else { "pendiente" }}\n")
+    out.push("scroll en frío (objetivo, p99 < ${bemd_bench.millis(SCROLL_P99_NS)} ms): ${if cold.tails.median() < SCROLL_P99_NS { "cumplido" } else { "pendiente" }}\n")
+    idle.tails.median()
+}
+
+/// Fotogramas que dibujaría la aplicación hasta `until`. Es el bucle de `edit`, con sus mismas esperas.
+/// Con `settle` acaba en cuanto no queda nada pendiente. `.None` si llegó la hora y aún preparaba hojas o
+/// esperaba a algo: entonces nunca duerme.
+priv fn frames_until(mut s: Session, until: u64, settle: bool) -> Option<u64> needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    let frames: u64 = 0
+    let ev = Event {}
+    loop {
+        let more = Platform.next_event(mut ev, 0)
+        while more == 0 && s.editor.prepare() {
+            if std.perf.now_ns() >= until { return .None }
+            more = Platform.next_event(mut ev, 0)
+        }
+        let now = std.perf.now_ns()
+        if more == 0 {
+            let wait = s.timeout_ms(now)
+            if wait < 0 && (settle || now >= until) { return .Some(frames) }
+            if now >= until { return .None }
+            let left = ((until - now + 999_999) / 1_000_000).to_i32()
+            more = Platform.next_event(mut ev, if wait < 0 { left } else { std.num.min(wait, left) })
+            // Nadie despertó al bucle: se acabó la vigilancia.
+            if more == 0 && wait < 0 { return .Some(frames) }
+        }
+        while more == 1 {
+            s.handle(ev)
+            more = Platform.next_event(mut ev, 0)
+        }
+        s.tick(std.perf.now_ns())
+        s.editor.render()
+        frames += 1
     }
+}
+
+/// En reposo no se dibuja nada, tampoco después de mover el cursor y desplazarse.
+priv fn bench_rest(document: [u8], mut out: str) -> bool needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    let s = Session.new(document, .None, .None)
+    s.editor.render()
+    s.handle(Event { kind: EV_KEY, key: KEY_DOWN })
+    s.handle(Event { kind: EV_WHEEL, y: -1.0 })
+    s.editor.render()
+    if frames_until(mut s, std.perf.now_ns() + SETTLE_NS, true) is .Some(tail) {
+        let rest = frames_until(mut s, std.perf.now_ns() + REST_NS, false)
+        out.push("\nReposo: ${tail} fotogramas para quitar la barra de scroll, y después ${if rest is .Some(n) { "$n" } else { "sin parar" }} en ${REST_NS / 1_000_000} ms\n")
+        rest == .Some(0)
+    } else {
+        out.push("\nReposo: a los ${SETTLE_NS / 1_000_000_000} s sin eventos aún quedaba trabajo pendiente\n")
+        false
+    }
+}
+
+/// Nanosegundos desde que nació el proceso, con la precisión de 10 ms que da Linux. `.None` si no se sabe.
+priv fn process_age() -> Option<u64> needs { std.sys.Fs } {
+    try {
+        // Lo que va tras el nombre, que puede llevar espacios: el campo 22 de `stat` es el momento de arranque.
+        let stat = std.sys.Fs.read_text("/proc/self/stat")?
+        let from = std.bytes.rfind_byte(stat, ')') ?? 0
+        let born = std.num.parse_u64("${stat[from + 2..stat.len()]}".split(" ")[19])?
+        let up = std.sys.Fs.read_text("/proc/uptime")?.split(" ")[0].split(".")
+        let now = std.num.parse_u64(up[0])? * 100 + std.num.parse_u64(up[1])?
+        .Some(now.saturating_sub(born) * 10_000_000)
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
 /// Trabajo fijo, sin memoria ni gráficos. Si tarda más de lo normal, la máquina va lenta y las
@@ -216,12 +286,19 @@ priv fn cpu_reference() -> u64 {
     std.perf.now_ns() - t0
 }
 
-/// Mide la puerta de la fase 0 y el scroll. Devuelve el informe y si supera la puerta.
-/// El scroll se informa pero no decide.
+priv fn verdict(ok: bool) -> str { if ok { "SUPERADA" } else { "NO SUPERADA" } }
+
+/// Mide teclas, scroll, reposo y arranque. Devuelve el informe y si se cumplen todos los límites
+/// obligatorios. Tiene que ser lo primero que se haga con la ventana, para que el arranque valga.
 ///
-/// Decide la mediana de `ROUNDS` rondas: una sola depende demasiado de lo que haga el equipo.
+/// En los tiempos decide la mediana de `ROUNDS` rondas: una sola depende demasiado de lo que haga el
+/// equipo.
 pub fn bench(document: [u8]) -> (str, bool) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
     let w = window_size()
+    let first = Editor.new(document, .None, w)
+    first.render()
+    let startup = process_age()
+
     let out = "bemd --bench: $KEYS teclas, ${w.width}×${w.height} a escala ${w.scale}, ${driver_name()}, ventana oculta\n"
     let medians = bemd_bench.Series.new("medianas", 0)
     let tails = bemd_bench.Series.new("p99", 0)
@@ -229,23 +306,33 @@ pub fn bench(document: [u8]) -> (str, bool) needs { Platform, bemd_render.Shaper
     for i in 0..ROUNDS {
         let reference = cpu_reference()
         let detail = ""
-        let run = scenario("Párrafo normal, sin pausa (última ronda de $ROUNDS)", document, w, 0, mut detail)
+        let run = scenario("Párrafo normal, sin pausa (última ronda de $ROUNDS)", document, w, KEYS, 0, mut detail)
         medians.push(run.series[8].median())
         tails.push(run.series[8].p99())
         rounds.push("  ronda ${i + 1}: mediana ${bemd_bench.millis(run.series[8].median())}  p99 ${bemd_bench.millis(run.series[8].p99())}  referencia de CPU ${bemd_bench.millis(reference)}\n")
         if i + 1 == ROUNDS { out.push(detail) }
     }
     out.push("\nRondas (ms). Si la referencia sube, la máquina iba lenta:\n$rounds")
-    scenario("Párrafo normal, una tecla cada 8 ms (informativo)", document, w, 8, mut out)
+    scenario("Párrafo normal, una tecla cada 8 ms (informativo)", document, w, PAUSED_KEYS, 8, mut out)
     let long = std.text.repeat("La sangre no espera y el párrafo sigue creciendo. ", 30)
-    scenario("Párrafo de 1500 caracteres, sin pausa (informativo)", long, w, 0, mut out)
+    scenario("Párrafo de 1500 caracteres, sin pausa (informativo)", long, w, KEYS, 0, mut out)
+    let scroll = bench_scroll(w, mut out)
+    let rests = bench_rest(document, mut out)
 
-    let median = medians.median()
-    let p99 = tails.median()
-    let ok = median < GATE_NS
-    out.push("\npuerta de la fase 0 (mediana < 0.400 ms): ${if ok { "SUPERADA" } else { "NO SUPERADA" }}, ${bemd_bench.millis(median)} ms\n")
-    out.push("objetivo (mediana < 0.250 ms): ${if median < GOAL_NS { "cumplido" } else { "pendiente" }}\n")
-    out.push("objetivo (p99 < 0.600 ms): ${if p99 < GOAL_P99_NS { "cumplido" } else { "pendiente" }}, ${bemd_bench.millis(p99)} ms\n")
-    bench_scroll(w, mut out)
+    out.push("\nArranque hasta el primer fotograma (objetivo < ${STARTUP_NS / 1_000_000} ms): ")
+    if startup is .Some(ns) {
+        out.push("${ns / 1_000_000} ms (±10), ${if ns < STARTUP_NS { "cumplido" } else { "pendiente" }}\n")
+    } else {
+        out.push("no se pudo medir\n")
+    }
+
+    let ok = rests
+    out.push("\nPuertas obligatorias\n")
+    for (name, value, limit) in [("tecla, mediana", medians.median(), KEY_NS), ("tecla, p99", tails.median(), KEY_P99_NS), ("scroll de 1.46 MB con ratos libres, p99", scroll, SCROLL_P99_NS)] {
+        if value >= limit { ok = false }
+        out.push("  $name: ${bemd_bench.millis(value)} ms de ${bemd_bench.millis(limit)} (${value * 100 / limit} %): ${verdict(value < limit)}\n")
+    }
+    out.push("  reposo sin fotogramas: ${verdict(rests)}\n")
+    out.push("resultado: ${verdict(ok)}\n")
     (out, ok)
 }

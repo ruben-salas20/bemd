@@ -23,6 +23,9 @@ pub struct Editor {
     priv drag: Option<Drag>
     /// Dónde cayó el último clic simple, a los dos lados de los marcadores ocultos.
     priv clicked: (u64, u64)
+    /// El último clic simple fue de la paleta, que ya no está: el resto de un doble clic no es para
+    /// el documento.
+    priv on_palette: bool
     priv scanner: bemd_core.InlineScanner
     priv fragments: bemd_render.Fragments
     /// Dónde estaba el cursor al empezar a buscar: cada letra nueva busca desde aquí.
@@ -71,7 +74,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         history: bemd_core.History.new()
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
-        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, drag: .None, clicked: (0, 0)
+        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, drag: .None, clicked: (0, 0), on_palette: false
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
         origin: 0, pointer: (-1.0, -1.0)
     }
@@ -217,6 +220,8 @@ priv fn edits(key: u32, ctrl: bool) -> bool {
 }
 
 const NOT_TEXT: str = "Lo copiado no es texto UTF-8; no lo pego para no dañar el archivo."
+/// Bytes que se pegan como mucho en la búsqueda. Con una línea enorme se notaría al dibujar la caja.
+const PASTED_QUERY: u64 = 1000
 
 /// Copia la selección; sin selección, deja el portapapeles como estaba. Falso si no copió nada.
 priv fn Editor.copy_out(mut e: Editor) -> bool needs { Platform } {
@@ -437,13 +442,23 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
 
 // ---- Paneles ----
 
+/// Añade lo copiado a la búsqueda. La caja tiene un solo renglón: entra el primero que no esté vacío.
+priv fn Editor.paste_query(mut e: Editor) needs { Platform } {
+    let .Some(text) = clipboard_text() else { return e.hint(NOT_TEXT) }
+    for line in text.replace("\r", "\n").split("\n") {
+        if line.trim().is_empty() { continue }
+        return e.set_query("${e.view.query()}${line[0..line.floor_char_boundary(std.num.min(line.len(), PASTED_QUERY))]}")
+    }
+}
+
 /// Una tecla con el teclado en la búsqueda o en la paleta. Falso si es un atajo de toda la ventana. Las
 /// demás se quedan aquí: ninguna toca el documento.
-priv fn Editor.panel_key(mut e: Editor, ev: Event, ctrl: bool, shift: bool) -> bool {
+priv fn Editor.panel_key(mut e: Editor, ev: Event, ctrl: bool, shift: bool) -> bool needs { Platform } {
     let choosing = e.view.typing() == .Palette
     match ev.key {
         'f' | 'o' | 'e' | '\\' | 's' | '0' | '+' | '=' | '-' if ctrl => { return false }
         KEY_F11 => { return false }
+        'v' if ctrl && !choosing => { e.paste_query() }
         KEY_BACKSPACE => {
             let q = e.view.query()
             if q.len() > 0 { e.set_query("${q[0..q.floor_char_boundary(q.len() - 1)]}") }
@@ -491,6 +506,9 @@ priv fn Editor.go_to_heading(mut e: Editor, at: u64) {
 priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
     e.preedit.clear()
     e.release()
+    if ev.clicks >= 2 && e.on_palette { return }
+    e.on_palette = e.view.typing() == .Palette
+    if e.view.palette_at(e.doc, ev.x, ev.y) is .Some(at) { return e.go_to_heading(at) }
     match e.view.hit_panel(e.doc, ev.x, ev.y) {
         .None => {}
         .Panel => { return }
