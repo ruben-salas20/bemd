@@ -94,7 +94,7 @@ En un teclado español o latinoamericano, `Ctrl+/` es `Ctrl+Shift+7`. `Esc` cier
 | `Ctrl+N` | Documento nuevo |
 | `Ctrl+P` | Abrir un archivo |
 | `Ctrl+Shift+P` | Abrir una carpeta y ver sus archivos `.md` |
-| `Ctrl+S` | Guardar |
+| `Ctrl+S` | Guardar. Si vuelves a mano al texto guardado, no queda nada pendiente |
 | `Ctrl+Shift+S` | Guardar como |
 | `Ctrl+Q` | Cerrar. Con cambios sin guardar, la segunda pulsación los descarta |
 
@@ -140,9 +140,13 @@ Cuando `bemd` avisa de algo pendiente:
 | `Tab` / `Shift+Tab` | Celda siguiente / anterior |
 | `Enter` | Celda de debajo |
 | `Tab` en la última celda, o `Enter` en la última fila | Añadir una fila |
+| `Ctrl+Enter` | Añadir una fila debajo |
+| `Ctrl+Shift+→` | Añadir una columna a la derecha |
 | `↑` / `↓` | Fila de arriba / de abajo; en los extremos, salir de la tabla |
 
-Para quitar filas o cambiar columnas, usa el modo Doble, donde la tabla es Markdown.
+Con el cursor en una tabla de la vista Viva aparecen encima cuatro botones: `+ Fila`, `− Fila`, `+ Col` y `− Col`.
+Actúan sobre la fila o la columna del cursor, y `Ctrl+Z` deshace cada pulsación.
+No se pueden quitar la cabecera, la única fila de datos ni la única columna: el botón sale en gris.
 
 ### Ver
 
@@ -156,7 +160,24 @@ Para quitar filas o cambiar columnas, usa el modo Doble, donde la tabla es Markd
 - Un clic en una casilla la marca o la desmarca.
 - Doble clic selecciona la palabra. Triple clic selecciona el bloque.
 - `Shift` + clic amplía la selección.
+- La rueda desplaza la página aunque el cursor quede fuera de la vista. La página vuelve a él cuando tecleas o lo mueves.
+- Con el puntero sobre el panel lateral, la rueda desplaza su lista y no la página.
 - Un clic en un archivo del panel lateral lo abre. Si tienes cambios sin guardar, pregunta antes.
+- Un clic en una carpeta del panel lateral la pliega o la despliega.
+
+### Barra superior
+
+| Botón | Qué hace |
+|---|---|
+| `☰` | Mostrar u ocultar el panel lateral |
+| `Abrir` / `Carpeta` | Abrir un archivo / una carpeta |
+| `Guardar` | Guardar. Con cambios pendientes se ve en rojo, con una gota |
+| `Viva`, `Lectura` o `Doble` | Dice el modo actual, y al pulsarlo pasa al siguiente |
+| `Buscar` | Abrir la búsqueda |
+| `?` | Ver los atajos |
+
+En una ventana estrecha se esconden algunos botones; sus atajos siguen funcionando.
+El panel lateral necesita una ventana de 860 px o más. Si no cabe, `bemd` te avisa.
 
 ## Configuración
 

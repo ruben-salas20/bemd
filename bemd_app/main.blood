@@ -203,7 +203,7 @@ priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, be
         }
         'p' if ctrl => {
             if s.editor.hinting { s.show_state() }
-            Platform.dialog_open(if s.editor.path is .Some(p) { folder_of(p) } else { "" })
+            s.ask_file()
         }
         'n' if ctrl => { s.request(.Blank) }
         'd' if alt && s.pending.is_some() => {
@@ -225,30 +225,43 @@ priv fn folder_of(path: str) -> str needs { std.sys.Fs } {
     std.path.parent(full) ?? ""
 }
 
+priv fn Session.ask_file(s: Session) needs { Platform, std.sys.Fs } {
+    Platform.dialog_open(if s.editor.path is .Some(p) { folder_of(p) } else { "" })
+}
+
 // ---- Carpeta ----
 
 priv fn Session.ask_folder(s: Session) needs { Platform, std.sys.Fs } {
     Platform.dialog_folder(if s.tree is .Some(t) { t.root } else if s.editor.path is .Some(p) { folder_of(p) } else { "" })
 }
 
-/// Lo que se pulsó en el panel lateral.
-priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, std.sys.Fs } {
+/// Lo que se pulsó en el panel lateral o en la barra superior.
+priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     match asked {
         .None => {}
         .ShowFiles => { if s.tree is .Some(t) && t.entries.len() > 0 {} else { s.read_own_folder() } }
         .PickFolder => { s.ask_folder() }
+        .OpenFile => { s.ask_file() }
+        .Save => { s.save() }
         .Open { index } => {
             let .Some(t) = s.tree else { return }
             let .Some(entry) = t.entries.get_view(index) else { return }
+            if entry.is_dir { return s.editor.view.toggle_dir(entry.rel_path) }
             let path = entry.full_path.clone()
-            if !entry.is_dir && !s.own_path().is(path) { s.request(.Open(path)) }
+            if !s.own_path().is(path) { s.request(.Open(path)) }
         }
     }
 }
 
+/// Lee `root` para el panel lateral. Lo plegado era de la carpeta de antes.
+priv fn Session.read_tree(mut s: Session, root: str) needs { std.sys.Fs } {
+    if !(s.tree is .Some(t) && t.root == root) { s.editor.view.unfold_all() }
+    s.tree = .Some(FolderTree.scan(root))
+}
+
 /// Lee `path` y la enseña en el panel lateral.
 priv fn Session.open_folder(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
-    s.tree = .Some(FolderTree.scan(path))
+    s.read_tree(path)
     s.list_files()
     s.editor.view.set_side_tab(.Files)
     s.editor.view.set_index(true)
@@ -270,7 +283,7 @@ priv fn Session.follow_folder(mut s: Session) needs { std.sys.Fs } {
 /// La carpeta del archivo abierto. Sin archivo, no cambia nada.
 priv fn Session.read_own_folder(mut s: Session) needs { std.sys.Fs } {
     if s.editor.path.is_none() { return }
-    if parent_dir(s.own_path().real) is .Some(dir) { s.tree = .Some(FolderTree.scan(dir)) }
+    if parent_dir(s.own_path().real) is .Some(dir) { s.read_tree(dir) }
     s.list_files()
 }
 
@@ -339,7 +352,7 @@ priv fn Session.adopt(mut s: Session, bytes: [u8]) {
         // `replace` pide que se vea el cursor; aquí manda lo que se estaba leyendo.
         s.editor.view.scroll_by(0.0)
     }
-    s.editor.history.mark_saved()
+    s.editor.mark_saved()
     s.refresh_bar()
 }
 
@@ -403,7 +416,7 @@ priv fn Session.write(mut s: Session, path: str) -> bool needs { Platform, bemd_
     }
     // Una tecla sin efecto anula un «cerrar sin guardar» a medias, que ya no viene al caso.
     s.editor.handle(Event { kind: EV_KEY })
-    s.editor.history.mark_saved()
+    s.editor.mark_saved()
     s.refresh_bar()
     s.tracker.saved(s.editor.doc.buffer)
     s.show_state()
@@ -435,9 +448,11 @@ priv fn Session.go(mut s: Session, next: Next) needs { Platform, std.sys.Fs } {
 
 /// Pone otro documento en la ventana.
 priv fn Session.replace_with(mut s: Session, bytes: [u8], move path: Option<str>) needs { Platform, std.sys.Fs } {
+    let root = if s.tree is .Some(t) { t.root.clone() } else { "" }
     let next = Session.start(bytes, move path, s.home.clone(), std.mem.take(mut s.tree))
     next.tracker.copy_autosave(s.tracker)
     next.editor.preserve_view_prefs(s.editor)
+    if !(next.tree is .Some(t) && t.root == root) { next.editor.view.unfold_all() }
     s = next
 }
 

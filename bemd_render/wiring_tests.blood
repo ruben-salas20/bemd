@@ -27,12 +27,16 @@ test "una tabla se dibuja también con el cursor dentro, y solo su celda se resa
         let narrow = v.groups[1].grid[0].layout.width()
         v.render(d, place_of(d, "c**"), "")
         assert is_grid(v, 1) && v.groups[1].height == drawn
-        assert boxes(v, SUPERFICIE).len() == 1 && boxes(v, COAGULO).len() == lines + 4
+        // La celda y los cuatro botones, que van justo encima de la tabla.
+        assert boxes(v, SUPERFICIE).len() == 5 && boxes(v, COAGULO).len() == lines + 8
+        let top = leaf_y(v, 1, 0)
+        assert v.table_bar.labels().len() == 4
+        for l in v.table_bar.labels() { assert l.clip.y == top - 26.0 && l.clip.h == 22.0 }
         assert v.groups[1].grid[0].layout.width() > narrow
 
         // Otra celda, sin marcadores: la primera los vuelve a ocultar.
         v.render(d, place_of(d, "d |\n"), "")
-        assert v.groups[1].grid[0].layout.width() == narrow && boxes(v, SUPERFICIE).len() == 1
+        assert v.groups[1].grid[0].layout.width() == narrow && boxes(v, SUPERFICIE).len() == 5
         // Lo que se está componiendo se ve en la celda, y el cursor va detrás.
         let before = v.caret_rect().x
         v.render(d, place_of(d, "d |\n"), "´")

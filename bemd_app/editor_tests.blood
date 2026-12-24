@@ -400,6 +400,8 @@ priv fn point_of(mut e: Editor, at: u64) -> (f32, f32) needs { Platform, bemd_re
     for y in 0..e.view.height.to_u64() / 6 {
         for x in 0..e.view.width.to_u64() / 2 {
             let p = ((x * 2).to_f32(), (y * 6 + 3).to_f32())
+            // Ahí el clic es de un botón, no del texto.
+            if !(e.view.toolbar_at(p.0, p.1) is .None) || !(e.view.table_action_at(p.0 + 1.0, p.1) is .None) { continue }
             if e.view.locate(e.doc, p.0, p.1) == at { return (p.0 + 1.0, p.1) }
         }
     }
@@ -418,6 +420,7 @@ test "un clic cae junto al puntero, con la fuente real, y arrastrar, doble y tri
         for i in 0..1500u64 {
             let x = (i * 137 % w.width.to_u64()).to_f32()
             let y = (i * 89 % w.height.to_u64()).to_f32()
+            if !(e.view.toolbar_at(x, y) is .None) { continue }
             mouse(mut e, EV_MOUSE_DOWN, x, y, 1, 0)
             let r = e.view.caret_rect()
             assert e.selection.is_empty()
@@ -1360,9 +1363,23 @@ test "Ctrl+Shift+P abre una carpeta en el panel lateral, y pulsar un archivo lo 
         push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
         assert s.editor.view.has_side() && s.editor.view.side_tab() == .Files
 
-        // Una carpeta no se abre; un archivo sí, y el panel se queda como estaba.
+        // Una carpeta se pliega y se despliega; un archivo se abre, y el panel se queda como estaba.
         click_side(mut s, "ref")
-        assert content(s) == "# Skill\n\ntexto"
+        assert content(s) == "# Skill\n\ntexto" && s.editor.view.files.is_collapsed("ref")
+        assert label_center(s.editor.view.files.paint, "guia.md").0 < 0.0
+        // Sigue plegada al abrir otro archivo de la misma carpeta, y no al cambiar de carpeta.
+        push(mut s, EV_DROP_FILE, 0, 0, dir.join("skill/ref/guia.md")?)
+        assert content(s) == "guía" && s.editor.view.files.is_collapsed("ref")
+        push(mut s, EV_DROP_FILE, 0, 0, dir.join("otra/suelto.md")?)
+        assert s.editor.view.files_folder == "otra" && !s.editor.view.files.is_collapsed("ref")
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
+        click_side(mut s, "ref")
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, dir.join("otra")?)
+        push(mut s, EV_DIALOG_FOLDER, 0, 0, skill)
+        click_side(mut s, "SKILL.md")
+        assert content(s) == "# Skill\n\ntexto" && !s.editor.view.files.is_collapsed("ref")
+        click_side(mut s, "ref")
+        click_side(mut s, "ref")
         click_side(mut s, "guia.md")
         assert content(s) == "guía" && s.editor.view.has_side() && s.editor.view.side_tab() == .Files
         assert s.editor.view.files_folder == "skill" && s.editor.view.file_items[1].active
@@ -1643,6 +1660,311 @@ test "teclas al azar en una tabla: conserva sus columnas y deja los píxeles de 
             assert fresh.view.scroll == e.view.scroll
             assert std.slice.eq(kept.view_of(), snapshot(dir.join("b.png")?)?.view_of())
         }
+        Platform.close()
+    }
+}
+
+// ---- Rueda ----
+
+/// Mueve el puntero a un punto y gira la rueda ahí, como hace el puente con SDL.
+priv fn wheel(mut e: Editor, x: f32, y: f32, turns: f32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    e.handle(Event { kind: EV_MOUSE_MOVE, x, y })
+    e.handle(Event { kind: EV_WHEEL, y: turns })
+    e.render()
+}
+
+test "la rueda deja la vista donde está, aunque el cursor no se vea, hasta que se teclea o se mueve" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("rueda", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        let text = "# Uno\n\n${std.text.repeat("Un párrafo **con** texto.\n\n- a\n- b\n\n", 80)}"
+        for (mode, zen) in [(bemd_render.ViewMode.Live, false), (.Read, false), (.Split, false), (.Live, true), (.Read, true), (.Split, true)] {
+            let e = Editor.new(text, .None, window_size())
+            e.selection = bemd_core.Selection.at(0)
+            e.set_mode(mode)
+            e.view.set_zen(zen)
+            e.render()
+            let start = e.view.scroll
+            for _ in 0..8u64 { wheel(mut e, 700.0, 300.0, 0.0 - 1.0) }
+            let there = e.view.scroll
+            // Componer lo que asoma por arriba puede corregir unos píxeles.
+            assert std.f32.abs(there - start - 8.0 * 90.0 * 1.25) < 30.0 && e.view.caret_rect().y < 0.0
+            let under = e.view.locate(e.doc, 300.0, 400.0)
+            for i in 0..4u64 {
+                e.handle(Event { kind: EV_MOUSE_MOVE, x: 300.0 + i.to_f32() * 40.0, y: 200.0 })
+                e.render()
+                e.handle(Event { kind: EV_WINDOW })
+                e.render()
+                // Con fcitx5, cada desplazamiento devuelve una composición vacía.
+                send(mut e, EV_PREEDIT, 0, 0, "")
+                e.handle(Event { kind: EV_KEY, key: 'c', mods: MOD_CTRL })
+                e.render()
+                assert e.view.scroll == there
+                // Preparar hojas en los ratos libres corrige alturas, no lo que se ve.
+                while e.prepare() {}
+                e.render()
+                assert e.view.locate(e.doc, 300.0, 400.0) == under
+                there = e.view.scroll
+            }
+            assert e.selection == bemd_core.Selection.at(0)
+            tap(mut e, KEY_RIGHT, 0)
+            assert e.view.caret_rect().y >= 0.0 && e.view.scroll < there
+        }
+
+        // Teclear también vuelve, y una tecla muerta. La composición repetida, no.
+        for (kind, letter) in [(EV_TEXT, "x"), (EV_PREEDIT, "´")] {
+            let e = Editor.new(text, .None, window_size())
+            e.render()
+            wheel(mut e, 700.0, 300.0, 0.0 - 9.0)
+            send(mut e, kind, 0, 0, letter)
+            assert e.view.caret_rect().y > 0.0
+            wheel(mut e, 700.0, 300.0, 0.0 - 9.0)
+            let there = e.view.scroll
+            send(mut e, EV_PREEDIT, 0, 0, if kind == EV_PREEDIT { letter } else { "" })
+            assert e.view.scroll == there && e.view.caret_rect().y < 0.0
+        }
+
+        // Girar la rueda con el botón pulsado y soltarlo tampoco vuelve.
+        let e = Editor.new(text, .None, window_size())
+        e.render()
+        mouse(mut e, EV_MOUSE_DOWN, 700.0, 300.0, 1, 0)
+        e.handle(Event { kind: EV_WHEEL, y: 0.0 - 9.0 })
+        e.render()
+        let there = e.view.scroll
+        mouse(mut e, EV_MOUSE_UP, 700.0, 300.0, 1, 0)
+        assert there > 900.0 && e.view.scroll == there
+        Platform.close()
+    }
+}
+
+test "la rueda sobre el panel lateral desplaza su lista, en las dos pestañas, y no el documento" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("rueda", 1300, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let text = ""
+        for i in 0..60u64 { text.push("# Título $i\n\nTexto.\n\n") }
+        let e = Editor.new(text, .None, window_size())
+        let items: Vec<bemd_render.FileItem> = []
+        for i in 0..60u64 { items.push(bemd_render.FileItem { label: "f$i.md", depth: 0, is_dir: false, active: false }) }
+        e.view.set_files("larga", items)
+        e.view.set_index(true)
+        e.render()
+        let top = e.view.scroll
+        assert label_center(e.view.sidebar.paint, "Título 0").0 > 0.0
+        wheel(mut e, 80.0, 400.0, 0.0 - 2.0)
+        assert label_center(e.view.sidebar.paint, "Título 0").0 < 0.0 && e.view.files.scroll == 0.0
+        e.view.set_side_tab(.Files)
+        e.render()
+        assert label_center(e.view.files.paint, "f0.md").0 > 0.0
+        wheel(mut e, 80.0, 400.0, 0.0 - 2.0)
+        assert label_center(e.view.files.paint, "f0.md").0 < 0.0
+        assert e.view.scroll == top && !e.view.scrolling
+        // Fuera del panel, al revés; y con el panel cerrado, también en su sitio.
+        let list = e.view.files.scroll
+        wheel(mut e, 700.0, 400.0, 0.0 - 2.0)
+        assert e.view.scroll > top && e.view.files.scroll == list && e.view.scrolling
+        e.view.set_index(false)
+        e.render()
+        let before = e.view.scroll
+        wheel(mut e, 80.0, 400.0, 0.0 - 2.0)
+        assert e.view.scroll > before
+        Platform.close()
+    }
+}
+
+// ---- Cambios sin guardar ----
+
+test "volver a mano al texto guardado deja de pedir que se guarde" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("guardado", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = Editor.new("", .None, window_size())
+        for c in ["a", "b", "c"] { send(mut e, EV_TEXT, 0, 0, c) }
+        assert e.unsaved() && e.view.chrome.unsaved
+        for _ in 0..3u64 { tap(mut e, KEY_BACKSPACE, 0) }
+        assert text_of(e) == "" && !e.unsaved() && !e.view.chrome.unsaved && !e.at_risk()
+
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "hola")?
+        let s = Session.new(read_document(file)?, .Some(file.clone()), .None)
+        push(mut s, EV_TEXT, 0, 0, "x")
+        assert s.editor.unsaved()
+        // Medir lo mismo no basta.
+        push(mut s, EV_KEY, KEY_DELETE, 0, "")
+        assert content(s) == "xola" && s.editor.unsaved()
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert !s.editor.unsaved() && holds(file, "xola")?
+        // Desde aquí lo guardado es lo nuevo: deshacer vuelve a pedirlo, y rehacer no.
+        push(mut s, EV_KEY, 'z', MOD_CTRL, "")
+        assert s.editor.unsaved()
+        push(mut s, EV_KEY, 'z', MOD_CTRL | MOD_SHIFT, "")
+        assert content(s) == "xola" && !s.editor.unsaved()
+        push(mut s, EV_TEXT, 0, 0, "abc")
+        for _ in 0..3u64 { push(mut s, EV_KEY, KEY_BACKSPACE, 0, "") }
+        assert !s.editor.unsaved()
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert s.editor.quit
+
+        // Si el archivo ya no está, cerrar sigue preguntando aunque no haya cambios.
+        s.editor.quit = false
+        std.sys.Fs.remove(file)?
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.unsaved() && s.editor.orphan && !s.editor.quit
+        Platform.close()
+    }
+}
+
+// ---- Barra superior ----
+
+/// Pulsa un botón de la barra superior. `clicks` es 2 en el segundo clic de un doble clic.
+priv fn click_bar(mut s: Session, action: bemd_render.ChromeAction, clicks: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    s.editor.render()
+    let r = s.editor.view.chrome.button(action)
+    assert r.w > 0.0
+    s.handle(Event { kind: EV_MOUSE_DOWN, x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, clicks })
+    s.handle(Event { kind: EV_MOUSE_UP, x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, clicks })
+    s.editor.render()
+}
+
+test "los botones de la barra superior hacen lo mismo que sus atajos y no mueven el cursor" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("botones", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "# Uno\n\ndos")?
+        let s = Session.new(read_document(file)?, .Some(file.clone()), .None)
+        let caret = s.editor.selection
+
+        for (want, clicks) in [(bemd_render.ViewMode.Read, 1u32), (.Split, 2), (.Live, 3)] {
+            click_bar(mut s, .CycleMode, clicks)
+            assert s.editor.view.mode() == want
+        }
+        click_bar(mut s, .ToggleSidebar, 1)
+        assert s.editor.view.has_side() && !s.editor.hinting
+        click_bar(mut s, .ToggleSidebar, 1)
+        assert !s.editor.view.has_side()
+        click_bar(mut s, .Search, 1)
+        assert s.editor.view.is_searching() && s.editor.view.typing() == .Search
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        click_bar(mut s, .Help, 1)
+        click_bar(mut s, .Help, 2)
+        assert s.editor.view.help.open
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        assert s.editor.selection == caret && s.editor.drag.is_none()
+
+        // Los diálogos sin ventana responden al momento, como si se cancelaran. Un doble clic abre uno.
+        let ev = Event {}
+        for (action, kind) in [(bemd_render.ChromeAction.OpenFile, EV_DIALOG_OPEN), (.OpenFolder, EV_DIALOG_FOLDER)] {
+            while Platform.next_event(mut ev, 0) == 1 {}
+            click_bar(mut s, action, 1)
+            click_bar(mut s, action, 2)
+            let answers: u64 = 0
+            while Platform.next_event(mut ev, 0) == 1 { if ev.kind == kind { answers += 1 } }
+            assert answers == 1
+        }
+
+        push(mut s, EV_TEXT, 0, 0, "x")
+        assert s.editor.unsaved()
+        click_bar(mut s, .Save, 1)
+        assert !s.editor.unsaved() && holds(file, "# xUno\n\ndos")?
+
+        // Con la paleta abierta, un clic fuera solo la cierra.
+        push(mut s, EV_KEY, 'o', MOD_CTRL, "")
+        click_bar(mut s, .CycleMode, 1)
+        assert s.editor.view.typing() == .Document && s.editor.view.mode() == .Live
+        // En zen no hay barra.
+        push(mut s, EV_KEY, KEY_F11, 0, "")
+        s.editor.render()
+        assert s.editor.view.toolbar_at(20.0, 18.0) == .None
+        Platform.close()
+
+        // En una ventana estrecha el panel no cabe, y se dice cada vez.
+        assert Platform.open("botones", 840, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let n = Session.new("uno", .None, .None)
+        for _ in 0..2u64 {
+            click_bar(mut n, .ToggleSidebar, 1)
+            assert !n.editor.view.has_side() && n.editor.view.chrome.notice == "Ensancha la ventana para ver el panel lateral"
+            push(mut n, EV_KEY, KEY_LEFT, 0, "")
+            assert n.editor.view.chrome.notice == ""
+        }
+        Platform.close()
+    }
+}
+
+// ---- Filas y columnas ----
+
+/// Pulsa un botón de la tabla del cursor.
+priv fn click_table(mut e: Editor, text: str, clicks: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    let (x, y) = label_center(e.view.table_bar, text)
+    assert x > 0.0
+    click(mut e, x, y, clicks)
+}
+
+/// Lo que deja un botón. Se deshace de una vez.
+priv fn table_button(marked: str, text: str) -> str needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    let e = load_table(marked)
+    let before = show_table(e)
+    click_table(mut e, text, 1)
+    let out = show_table(e)
+    assert in_a_table(mut e) && e.drag.is_none()
+    if out != before {
+        assert e.unsaved()
+        tap(mut e, 'z', MOD_CTRL)
+        assert show_table(e) == before && !e.unsaved()
+    }
+    out
+}
+
+test "los botones de la tabla y sus atajos añaden y quitan filas y columnas, y se deshacen de una vez" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("tabla", 900, 600, 1.25, HIDDEN | OFFSCREEN) == 0
+        let top = "Uno\n\n| a | b |\n|---|---|\n"
+        let here = "$top| 1 | ¦2 |\n| 3 | 4 |\n\nFin"
+        let row = "$top| 1 | 2 |\n| ¦ |  |\n| 3 | 4 |\n\nFin"
+        let column = "Uno\n\n| a | b |  |\n|---|---|---|\n| 1 | 2 | ¦ |\n| 3 | 4 |  |\n\nFin"
+        assert table_button(here, "+ Fila") == row
+        assert table_button(here, "+ Col") == column
+        assert table_button(here, "− Fila") == "$top| 3 | ¦4 |\n\nFin"
+        assert table_button(here, "− Col") == "Uno\n\n| a |\n|---|\n| ¦1 |\n| 3 |\n\nFin"
+        assert table_key(here, KEY_ENTER, MOD_CTRL) == row
+        assert table_key(here, KEY_RIGHT, MOD_CTRL | MOD_SHIFT) == column
+
+        // La cabecera, la única fila y la única columna no se quitan. El clic tampoco mueve el cursor.
+        for (marked, text) in [("| a¦ | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n", "− Fila"), ("| a |\n|---|\n| 1¦ |\n", "− Fila"), ("| a |\n|---|\n| 1¦ |\n", "− Col")] {
+            assert table_button(marked, text) == marked
+        }
+        assert table_button("| a |\r\n|---|\r\n| 1¦ |\r\n", "+ Fila") == "| a |\r\n|---|\r\n| 1 |\r\n| ¦ |\r\n"
+
+        // Los botones no tapan lo que haya encima, sea cual sea su margen.
+        for above in ["# T", "## T", "### T", "#### T", "##### T", "###### T", "T", "- T", "> T"] {
+            let c = load_table("$above¦\n\n| a |\n|---|\n| 1 |\n")
+            let r = c.view.caret_rect()
+            c.selection = bemd_core.Selection.at(text_of(c).find("1") ?? 0)
+            c.render()
+            assert c.view.table_bar.labels()[0].clip.y >= r.y + r.h - 1.0
+        }
+
+        // Pulsar deprisa añade una fila cada vez.
+        let e = load_table(here)
+        for i in 1..4u32 { click_table(mut e, "+ Fila", i) }
+        assert e.view.table((e.view.table_at(e.doc, e.selection.head) ?? bemd_render.TableSpot { group: 0, start: 0 }).group).rows() == 6
+
+        // Fuera de la tabla, y en Lectura y Doble, no hay botones, y los atajos hacen lo de siempre.
+        for mode in [bemd_render.ViewMode.Read, .Split] {
+            let r = load_table(here)
+            r.set_mode(mode)
+            r.render()
+            assert r.view.table_bar.labels().len() == 0
+        }
+        let out = load_table("Uno¦ dos\n\n| a |\n|---|\n| 1 |\n")
+        assert out.view.table_bar.labels().len() == 0
+        tap(mut out, KEY_RIGHT, MOD_CTRL | MOD_SHIFT)
+        assert show_table(out).starts_with("Uno‹ ¦dos")
+        // Con el teclado en la búsqueda, el botón se lo devuelve al documento.
+        let f = load_table(here)
+        tap(mut f, 'f', MOD_CTRL)
+        click_table(mut f, "+ Fila", 1)
+        assert f.view.typing() == .Document && show_table(f) == row
         Platform.close()
     }
 }

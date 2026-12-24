@@ -139,16 +139,20 @@ La columna mide 720 px.
 
 | Zona | Medida | Comportamiento |
 |---|---|---|
-| Barra superior | 36 px | Ruta, gota si hay cambios sin guardar, modo |
+| Barra superior | 36 px | Botones `☰`, `Abrir`, `Carpeta` y `Guardar` (con gota si hay cambios sin guardar), ruta, y botones del modo, `Buscar` y `?` |
 | Lienzo | 720 px, centrado | Margen de 64 px a la izquierda para marcadores |
 | Barra inferior | 28 px | Línea y columna, palabras, minutos de lectura y la pista `F1 atajos`, que se puede pulsar |
-| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos» y «Archivos», y botón «Abrir carpeta…» |
+| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos» y «Archivos», y botón «Abrir carpeta…». Un clic en una carpeta la pliega |
+| Botones de tabla | 22 px, 4 px por encima de la tabla | `+ Fila`, `− Fila`, `+ Col`, `− Col`. Solo en la tabla del cursor, en la vista viva |
 | Ayuda (`F1`) | 720 px, centrada | Todos los atajos, sobre un velo que oscurece la ventana |
 | Barra de scroll | 3 px | Visible solo al desplazarse |
 | Cursor | 2 px, `arterial` | Fijo, sin parpadeo |
 
 - **Modo zen (`F11`):** quita barras y panel lateral, y mantiene la línea activa a media altura.
 - **Ventana estrecha:** por debajo de 860 px se oculta el panel lateral; después se reduce la columna.
+  - `☰` avisa si el panel no cabe.
+  - Si falta sitio para la ruta, los botones se esconden en este orden: `Carpeta`, `Buscar`, `?`, `Abrir`, `☰`, modo y `Guardar`.
+- **Botones de tabla:** el que no cambiaría nada va en `ceniza`. El margen de 20 px sobre la tabla, sumado al del bloque anterior, les deja sitio sin tapar nada.
 
 ## 3. Edición
 
@@ -172,6 +176,9 @@ La columna mide 720 px.
   - `|` se guarda como `\|`, y un salto de línea pegado, como un espacio.
   - `Retroceso` y `Supr` se detienen en los bordes de la celda. `\|` se borra entero.
   - Borrar una selección que cruza celdas las vacía. Si abarca la tabla entera, la borra.
+- **Filas y columnas:** los cuatro botones de la tabla, `Ctrl+Enter` y `Ctrl+Shift+→` cambian la tabla como una edición que se deshace de una vez.
+  - Las celdas que no cambian conservan sus bytes, con sus espacios y su alineación.
+  - La cabecera, la única fila de datos y la única columna no se quitan.
 - **Tablas enormes:** con más de 4000 celdas, o una fila de más de 1024 píxeles físicos de alto, se ven siempre en Markdown.
 - **Notas al pie:** la llamada y su definición enseñan `[^1]` solo si el cursor lo toca.
 - **Imágenes:** solo PNG locales, con la ruta contada desde la carpeta del documento. Se ven con el cursor fuera; dentro se ve el Markdown. Si falta el archivo, se ve el texto alternativo.
@@ -185,6 +192,9 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 - **Texto:** solo entra por `SDL_EVENT_TEXT_INPUT`.
 - **Teclas muertas:** el acento pendiente llega por `SDL_EVENT_TEXT_EDITING` y se dibuja subrayado. No está en el archivo hasta que se completa la letra. Ver el límite de la sección 7.3.
 - **Movimiento:** por letra visible completa, así una letra con su acento nunca se parte. `\r\n` cuenta como un carácter.
+- **Rueda:** desplaza lo que hay debajo del puntero, la página o la lista del panel lateral.
+  - La página se queda donde la deja la rueda, en todos los modos. Vuelve al cursor solo al teclear o al moverlo.
+  - En Wayland, SDL manda un `SDL_EVENT_TEXT_EDITING` vacío cada vez que cambia la posición del cursor en pantalla. Una composición igual a la anterior no cuenta como teclear.
 - **Selección:** arrastre, doble clic (palabra), triple clic (bloque), `Shift` + movimiento.
 - **Deshacer:** agrupa lo tecleado hasta una pausa de 600 ms, un salto de línea o un movimiento del cursor.
 - **Portapapeles:** copia Markdown. En modo Lectura copia el texto sin marcas.
@@ -202,6 +212,7 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 | `Ctrl+F`, `Enter`, `Shift+Enter` | Buscar, siguiente, anterior |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Negrita / cursiva / enlace |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
+| `Ctrl+Enter` / `Ctrl+Shift+→` | En una tabla, añadir una fila debajo / una columna a la derecha |
 | `Ctrl` + rueda, `Ctrl+0` | Tamaño del texto |
 | `F1` o `Ctrl+/` | Ver todos los atajos |
 
@@ -212,6 +223,7 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
 
 - **Byte a byte:** abrir y guardar sin editar deja el archivo idéntico. Se conservan `\r\n`, espacios finales y la falta de salto de línea al final.
 - **Guardar:** escribe un temporal, lo asegura en disco y lo renombra. Conserva los permisos y, si la ruta es un enlace simbólico, escribe en su destino.
+- **Cambios sin guardar:** los hay si el texto difiere del último guardado o leído. Escribir algo y borrarlo no cuenta. Se comparan la longitud y una huella de 64 bits (FNV-1a).
 - **Archivo que no es UTF-8:** muestra un error y no lo abre, para no dañarlo.
 - **Archivo de solo lectura:** se abre, pero guardar avisa y no lo sustituye. `Ctrl+Shift+S` lo guarda en otro sitio.
 - **Autoguardado:** desactivado. Al activarlo, guarda tras 800 ms sin teclear, o lo que diga `autosave_ms`.

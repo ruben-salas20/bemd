@@ -8,6 +8,11 @@ pub struct Editor {
     pub selection: bemd_core.Selection
     pub path: Option<str>
     priv history: bemd_core.History
+    /// Lo último que se guardó o se leyó del disco.
+    priv saved_len: u64
+    priv saved_hash: u64
+    /// El texto vuelve a ser el guardado, aunque se llegara a él escribiendo y borrando.
+    priv as_saved: bool
     /// Texto que el teclado está componiendo (`´` antes de `á`). No está en el documento.
     priv preedit: std.bytes.Bytes
     priv incoming: std.bytes.Bytes
@@ -28,7 +33,7 @@ pub struct Editor {
     /// El último clic simple fue de un panel, que puede haberse ido: el resto de un doble clic no es
     /// para el documento.
     priv on_panel: bool
-    /// Lo que pidió un clic en el panel lateral, hasta que `Session` lo atiende.
+    /// Lo que pidió un clic en el panel lateral o en la barra superior, hasta que `Session` lo atiende.
     pub asked: SideRequest
     priv scanner: bemd_core.InlineScanner
     priv fragments: bemd_render.Fragments
@@ -38,15 +43,18 @@ pub struct Editor {
     priv pointer: (f32, f32)
 }
 
-/// Lo que el panel lateral no puede hacer sin tocar el disco.
+/// Lo que un clic no puede hacer sin tocar el disco.
 @derive(Copy, Eq, Show)
 pub enum SideRequest {
     None
     /// Se abrió la pestaña «Archivos».
     ShowFiles
     PickFolder
-    /// Una fila de la lista de archivos.
+    /// Una fila de la lista de archivos: abre el archivo, o pliega la carpeta.
     Open { index: u64 }
+    /// Los botones «Abrir» y «Guardar» de la barra superior.
+    OpenFile
+    Save
 }
 
 /// Lo que abarca cada paso de un arrastre: depende de si empezó con uno, dos o tres clics.
@@ -81,12 +89,14 @@ priv struct Patch {
 
 pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor {
     let newline = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    let doc = bemd_core.Document.from_bytes(bytes)
+    let saved_hash = doc.buffer.content_hash()
     let e = Editor {
-        doc: bemd_core.Document.from_bytes(bytes)
+        doc
         view: bemd_render.View.new(window.width.to_f32(), window.height.to_f32(), window.scale)
         selection: bemd_core.Selection.at(0)
         path
-        history: bemd_core.History.new()
+        history: bemd_core.History.new(), saved_len: bytes.len(), saved_hash, as_saved: true
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
         quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, clicked: (0, 0), on_panel: false, asked: .None
@@ -111,7 +121,21 @@ priv fn Editor.follow_path(mut e: Editor) {
     e.refresh_title()
 }
 
-pub fn Editor.unsaved(e: Editor) -> bool { !e.history.is_saved() }
+pub fn Editor.unsaved(e: Editor) -> bool { !e.as_saved && !e.history.is_saved() }
+
+/// Se llama tras cada cambio del texto, para que `unsaved` no lea el documento. Solo lo lee entero si mide lo
+/// mismo que lo guardado.
+priv fn Editor.compare_saved(mut e: Editor) {
+    e.as_saved = e.doc.buffer.len() == e.saved_len && e.doc.buffer.content_hash() == e.saved_hash
+}
+
+/// El texto actual es el que hay en el disco.
+pub fn Editor.mark_saved(mut e: Editor) {
+    e.history.mark_saved()
+    e.saved_len = e.doc.buffer.len()
+    e.saved_hash = e.doc.buffer.content_hash()
+    e.as_saved = true
+}
 
 /// Descartar el documento perdería texto que no está en ningún otro sitio.
 pub fn Editor.at_risk(e: Editor) -> bool { e.orphan || e.unsaved() }
@@ -142,6 +166,7 @@ priv fn Editor.edit(mut e: Editor, at: u64, removed: u64, text: [u8], after: bem
     inserted.push_bytes(text)
     e.history.record(bemd_core.Edit { at, removed: old.into_vec(), inserted, before, after, time_ns: std.perf.now_ns() })
     e.view.splice(mut e.doc, at, removed, text, after.head)
+    e.compare_saved()
     e.refresh_title()
 }
 
@@ -281,6 +306,7 @@ priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
     e.edits += 1
     e.selection = s.selection
     e.view.apply(s.change)
+    e.compare_saved()
     e.refresh_title()
 }
 
@@ -313,7 +339,9 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         EV_PREEDIT => {
             e.take_text(ev)
             std.mem.swap(mut e.preedit, mut e.incoming)
-            e.view.reveal_caret(false)
+            // El método de entrada repite la composición, casi siempre vacía, cada vez que sabe dónde está el
+            // cursor en pantalla: también tras desplazarse. Eso no es teclear.
+            if !std.slice.eq(e.preedit.view_of(), e.incoming.view_of()) { e.view.reveal_caret(false) }
         }
         EV_KEY => { e.key(ev) }
         EV_MOUSE_DOWN => { e.press(ev) }
@@ -437,7 +465,7 @@ priv fn Editor.save(mut e: Editor) needs { std.sys.Fs, std.os.Libc } {
         std.os.Errno { code } => save_problem(path, code)
     }
     e.view.set_notice(failed)
-    if failed.len() == 0 { e.history.mark_saved() }
+    if failed.len() == 0 { e.mark_saved() }
     e.refresh_title()
 }
 
@@ -456,11 +484,7 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
     match ev.key {
         'e' if ctrl && !shift => { e.set_mode(if e.is_reading() { .Live } else { .Read }) }
         'e' | '\\' if ctrl => { e.set_mode(if e.view.mode() == .Split { .Live } else { .Split }) }
-        'f' if ctrl => {
-            e.preedit.clear()
-            e.origin = s.start()
-            e.view.open_search()
-        }
+        'f' if ctrl => { e.start_search() }
         'o' if ctrl && shift => { e.view.set_index(!e.view.index) }
         'o' if ctrl => {
             e.preedit.clear()
@@ -512,6 +536,48 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
         KEY_END => { e.go(if ctrl { e.doc.buffer.len() } else { e.view.line_edge(e.doc, head, true) }, shift, false) }
         _ => {}
     }
+}
+
+// ---- Barra superior ----
+
+priv fn Editor.start_search(mut e: Editor) {
+    e.preedit.clear()
+    e.origin = e.selection.start()
+    e.view.open_search()
+}
+
+/// Un clic en un botón de la barra superior. Falso si ahí no hay ninguno.
+priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
+    let action = e.view.toolbar_at(ev.x, ev.y)
+    if action is .None { return false }
+    e.on_panel = true
+    // Pulsar deprisa cambia de modo o de panel cada vez; en los demás, un doble clic cuenta una vez.
+    if ev.clicks >= 2 && !(action is .CycleMode | .ToggleSidebar) { return true }
+    match action {
+        .None => {}
+        .ToggleSidebar => { e.toggle_side() }
+        .OpenFile => { e.asked = .OpenFile }
+        .OpenFolder => { e.asked = .PickFolder }
+        .Save => { e.asked = .Save }
+        .CycleMode => {
+            let next: bemd_render.ViewMode = match e.view.mode() {
+                .Live => .Read
+                .Read => .Split
+                .Split => .Live
+            }
+            e.set_mode(next)
+        }
+        .Search => { e.start_search() }
+        .Help => { e.open_help() }
+    }
+    true
+}
+
+/// Muestra u oculta el panel lateral. Si no cabe, queda pedido y lo dice.
+priv fn Editor.toggle_side(mut e: Editor) {
+    let on = !e.view.has_side()
+    e.view.set_index(on)
+    if on && !e.view.has_side() { e.hint("Ensancha la ventana para ver el panel lateral") }
 }
 
 // ---- Paneles ----
@@ -580,6 +646,7 @@ priv fn Editor.go_to_heading(mut e: Editor, at: u64) {
 priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
     e.preedit.clear()
     e.release()
+    if e.press_toolbar(ev) || e.press_table(ev) { return }
     if ev.clicks >= 2 && e.on_panel { return }
     e.on_panel = e.view.typing() == .Palette
     if e.view.hit_help(ev.x, ev.y) && !e.on_panel { return e.open_help() }
@@ -1139,6 +1206,10 @@ priv fn Editor.step_in_cells(mut e: Editor, t: bemd_render.TableSpot, right: boo
 
 /// Una tecla con el cursor en una tabla. Falso si ahí hace lo mismo que en el resto del documento.
 priv fn Editor.cell_key(mut e: Editor, ev: Event, shift: bool) -> bool {
+    if (ev.mods & MOD_CTRL) != 0 {
+        let action: bemd_render.TableAction = if ev.key == KEY_ENTER && !shift { .AddRow } else if ev.key == KEY_RIGHT && shift { .AddCol } else { .None }
+        if action != .None && e.change_table(action) { return true }
+    }
     match ev.key {
         KEY_BACKSPACE | KEY_DELETE | KEY_ENTER | KEY_TAB | KEY_LEFT | KEY_RIGHT => {}
         _ => { return false }
@@ -1161,6 +1232,35 @@ priv fn Editor.cell_key(mut e: Editor, ev: Event, shift: bool) -> bool {
         }
     }
     true
+}
+
+/// Añade o quita la fila o la columna del cursor, como una edición que se deshace sola. Falso si el cursor no
+/// está en una tabla dibujada. Quitar la cabecera, o lo último que queda, no hace nada.
+priv fn Editor.change_table(mut e: Editor, action: bemd_render.TableAction) -> bool {
+    let head = e.selection.head
+    let .Some(t) = e.view.table_at(e.doc, head) else { return false }
+    let .Some(p) = e.view.table(t.group).cell_at_offset(head - t.start) else { return false }
+    let source = e.table_text(t)
+    let change: Option<bemd_render.TableEdit> = match action {
+        .None => .None
+        .AddRow => .Some(e.view.table(t.group).insert_row_after(source, p.row, e.crlf))
+        .DelRow => e.view.table(t.group).delete_row(source, p.row)
+        .AddCol => .Some(e.view.table(t.group).insert_col_after(source, p.col, e.crlf))
+        .DelCol => e.view.table(t.group).delete_col(source, p.col)
+    }
+    if change is .Some(c) { e.edit_alone(t.start, source.len(), c.text, bemd_core.Selection.at(t.start + c.caret)) }
+    true
+}
+
+/// Un clic en un botón de la tabla del cursor. Falso si ahí no hay ninguno.
+priv fn Editor.press_table(mut e: Editor, ev: Event) -> bool {
+    // El segundo clic de un doble clic en el texto no es para un botón que haya sacado el primero.
+    if ev.clicks >= 2 && !e.on_panel { return false }
+    let action = e.view.table_action_at(ev.x, ev.y)
+    if action is .None { return false }
+    e.on_panel = true
+    e.view.type_in_document()
+    e.change_table(action)
 }
 
 /// Dibuja el estado actual, sin presentarlo.

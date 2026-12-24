@@ -196,6 +196,8 @@ pub struct View {
     /// Altura en pantalla a la que dejar el cursor en el próximo fotograma.
     priv pin: Option<f32>
     priv follow: bool
+    /// Se desplazó después de mover el cursor: soltar el botón del ratón no vuelve a él.
+    priv roamed: bool
     priv selection: bemd_core.Selection
     /// La parte de `selection` que vale en este fotograma: vacía si no acaba en el cursor.
     priv lit_from: u64
@@ -296,6 +298,8 @@ pub struct View {
     priv headings: Vec<bemd_core.Heading>
     priv outline_stale: bool
     priv panels: Panels
+    /// Los botones de la tabla del cursor.
+    priv table_bar: OverlayPaint
     /// El cursor del último fotograma, en offsets del archivo.
     priv lit_caret: u64
     /// Ver `center_caret`.
@@ -341,7 +345,7 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
     View {
         width, height, scale, ui_scale: scale, zoom: 1.0, body: 1.0, zen: false
         cost: StageCost {}, scroll: 0.0, placed: 0.0, content: 0.0, downward: true, scrolling: false
-        pin: .None, follow: true, groups: [], stale: true, blocks: Heights.new(), restack: true
+        pin: .None, follow: true, roamed: false, groups: [], stale: true, blocks: Heights.new(), restack: true
         selection: bemd_core.Selection.at(0), lit_from: 0, lit_to: 0, held: false, focus: .None, edited: false
         pane_x: 0.0, pane_width: width, column: column(width, scale), raw: false, view_mode: .Live, twin: Pane.raw(), over_twin: false, anchor: .None
         atlas: Atlas.new(strip_width(scale, scale)), active: .None, goal_x: .None
@@ -357,7 +361,7 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         focused: .Document, search: bemd_core.SearchState.new(), search_bar: SearchBar.new(), unsearched: false, found_now: 1
         palette: Palette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
         files: FilesSidebar.new(), files_folder: "", file_items: [], help: HelpModal.new()
-        panels: Panels { search: [], palette: [], index: [], files: [], help: [] }, lit_caret: 0, centered: false
+        panels: Panels { search: [], palette: [], index: [], files: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
     }
 }
 
@@ -488,6 +492,7 @@ pub fn View.copy_prefs(mut v: View, from: View) {
     v.files.tab = from.files.tab
     v.files.scroll = from.files.scroll
     v.files.followed = from.files.followed
+    v.files.collapsed = from.files.collapsed.clone()
     v.set_text_size(from.zoom, from.body)
     v.set_zen(from.zen)
     v.set_index(from.index)
@@ -578,7 +583,8 @@ pub fn View.hold(mut v: View, on: bool) {
     if v.held == on { return }
     v.held = on
     // Al pulsar no hay nada que perseguir: el cursor va donde ya se está mirando.
-    v.follow = !on
+    if on { v.roamed = false }
+    v.follow = !on && !v.roamed
 }
 
 /// Las texturas se han perdido.
@@ -616,6 +622,7 @@ pub fn View.splice(mut v: View, mut d: bemd_core.Document, at: u64, removed: u64
 pub fn View.apply(mut v: View, change: bemd_core.Change) {
     v.recount = true
     v.follow = true
+    v.roamed = false
     v.goal_x = .None
     v.edited = true
     v.unsearched = true
@@ -852,15 +859,18 @@ priv fn View.replace_leaves(mut v: View, index: u64, at: u64, removed: u64, adde
     while rest.try_pop() is .Some(leaf) { v.groups[index].leaves.push(leaf) }
 }
 
+/// La vista se queda donde la deje esto, aunque el cursor no se vea, hasta `reveal_caret` o una edición.
 pub fn View.scroll_by(mut v: View, dy: f32) {
     v.scroll += dy
     v.follow = false
+    v.roamed = true
     if dy != 0.0 { v.downward = dy > 0.0 }
 }
 
 /// Se movió el cursor sin editar.
 pub fn View.reveal_caret(mut v: View, keep_goal: bool) {
     v.follow = true
+    v.roamed = false
     if !keep_goal { v.goal_x = .None }
 }
 
@@ -1360,7 +1370,7 @@ priv fn leaf_height(v: View, leaf: Leaf, style: BlockStyle) -> i64 {
 }
 
 /// Las barras no siguen al zoom del texto.
-priv fn frame_of(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, v.ui_scale, ChromeParts { zen: v.zen, index: v.index }) }
+priv fn frame_of(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, v.ui_scale, ChromeParts { zen: v.zen, index: v.index, toolbar: true }) }
 
 /// Ajusta el desplazamiento: primero para dejar la línea del cursor a la altura `line`, y después
 /// para que se vea.
@@ -1769,6 +1779,7 @@ priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
         let y = leaf_y(v, a.group, a.leaf) + a.caret.y + std.f32.round((a.caret.h - s.h.to_f32()) / 2.0)
         v.push_strip(s, left - std.f32.round(14.0 * v.scale) + std.f32.round(PAD * v.scale) - s.w.to_f32(), y)
     }
+    if !v.emit_table_bar() { return false }
     // Encima del documento: primero los fondos de las barras y después sus textos.
     let frame = frame_of(v)
     v.chrome.zoom = std.f32.round(v.zoom * 100.0).to_u32()
@@ -1787,6 +1798,37 @@ priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
     for i in v.bars.len()..v.chrome.labels.len() { if !v.emit_figures(i) { return false } }
     if frame.scrollbar(v.scroll, v.content, v.scrolling) is .Some(bar) { v.draws.push(bar) }
     emit_panels(mut v, frame)
+}
+
+/// La tabla dibujada que tiene el cursor, tal como está en pantalla.
+priv fn active_table(v: View) -> Option<u64> {
+    if v.view_mode != .Live || v.stale || v.restack { return .None }
+    let .Some(f) = v.focus else { return .None }
+    if is_grid(v, f.group) && v.groups[f.group].grid.len() == 1 { .Some(f.group) } else { .None }
+}
+
+/// La esquina superior izquierda de una tabla en la ventana.
+priv fn View.table_corner(v: View, group: u64) -> (f32, f32) { (v.left() + v.indent(group, 0), leaf_y(v, group, 0)) }
+
+/// Los botones de la tabla del cursor. Van encima del documento y debajo de las barras.
+priv fn View.emit_table_bar(mut v: View) -> bool needs { Shaper, Painter } {
+    v.table_bar.draws.clear()
+    v.table_bar.pool.clear()
+    if active_table(v) is .Some(g) {
+        let (x, y) = v.table_corner(g)
+        let above = (ACTION_HEIGHT + ACTION_GAP) * v.scale
+        if y > 0.0 && y - above < v.height { v.groups[g].grid[0].layout.action_bar_emit(x, y, mut v.table_bar.draws, mut v.table_bar.pool) }
+    }
+    v.table_bar.used = v.table_bar.pool.len()
+    emit_paint(v.table_bar, mut v.panels.table, mut v.atlas, mut v.cost, mut v.draws, v.scale, false)
+}
+
+/// El botón de la tabla del cursor que hay bajo un punto. `.None` si lo tapa una barra o un panel.
+pub fn View.table_action_at(v: View, x: f32, y: f32) -> TableAction {
+    if !contains(frame_of(v).body, x, y) || v.palette.open || v.search_bar.open && contains(v.search_bar.area, x, y) { return .None }
+    let .Some(g) = active_table(v) else { return .None }
+    let (left, top) = v.table_corner(g)
+    v.groups[g].grid[0].layout.hit_action(x - left, y - top)
 }
 
 priv fn is_figures(slot: ChromeSlot) -> bool { slot is .Position | .Stats }

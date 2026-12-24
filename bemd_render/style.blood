@@ -87,7 +87,8 @@ pub fn block_style(kind: bemd_core.BlockKind) -> BlockStyle {
             before: 0.0, after: 44.0, decor: .Panel, inline: false, keep_breaks: true
         }
         // Solo mientras se edita: con el cursor fuera la dibuja `TableLayout`.
-        .Table => BlockStyle { para: code, before: 8.0, after: 26.0, inline: false, keep_breaks: true }
+        // Con el margen del título de encima, caben los botones de la tabla sin taparlo.
+        .Table => BlockStyle { para: code, before: 20.0, after: 26.0, inline: false, keep_breaks: true }
         .Html | .Reference => BlockStyle {
             para: Para { color: CENIZA, ..code }
             before: 8.0, after: 26.0, inline: false, keep_breaks: true

@@ -43,7 +43,7 @@ const VIEW_SHORTCUTS: [Shortcut; 7] = [
     Shortcut { keys: "F1 / Ctrl+/", action: "Esta ayuda" }
 ]
 
-const EDIT_SHORTCUTS: [Shortcut; 9] = [
+const EDIT_SHORTCUTS: [Shortcut; 11] = [
     Shortcut { keys: "Ctrl+B", action: "Negrita" }
     Shortcut { keys: "Ctrl+I", action: "Cursiva" }
     Shortcut { keys: "Ctrl+K", action: "Enlace" }
@@ -51,6 +51,8 @@ const EDIT_SHORTCUTS: [Shortcut; 9] = [
     Shortcut { keys: "Ctrl+Shift+Z", action: "Rehacer" }
     Shortcut { keys: "Tab", action: "Siguiente celda o más sangría" }
     Shortcut { keys: "Shift+Tab", action: "Anterior celda o menos sangría" }
+    Shortcut { keys: "Ctrl+Enter", action: "Añadir fila debajo" }
+    Shortcut { keys: "Ctrl+Shift+→", action: "Añadir columna a la derecha" }
     Shortcut { keys: "Ctrl+rueda", action: "Zoom" }
     Shortcut { keys: "Ctrl+0", action: "Zoom al 100 %" }
 ]

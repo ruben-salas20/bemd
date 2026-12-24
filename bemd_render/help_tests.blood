@@ -55,8 +55,8 @@ test "por debajo de 860 px lógicos hay una columna" {
         assert (edit.y == files.y) == (columns == 2)
     }
     let h = help_at(768.0, 960.0, 1.0)
-    assert h.area == Rect { x: 174.0, y: 73.0, w: 420.0, h: 814.0 }
-    assert h.paint.labels().len() == 1 + 3 + 2 * 22
+    assert h.area == Rect { x: 174.0, y: 47.0, w: 420.0, h: 866.0 }
+    assert h.paint.labels().len() == 1 + 3 + 2 * 24
 }
 
 test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
@@ -66,7 +66,8 @@ test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
         ("F11", "Modo zen"), ("Ctrl+F", "Buscar"), ("Ctrl+O", "Ir a título"), ("Ctrl+Shift+O", "Índice / Archivos")
         ("F1 / Ctrl+/", "Esta ayuda"), ("Ctrl+B", "Negrita"), ("Ctrl+I", "Cursiva"), ("Ctrl+K", "Enlace")
         ("Ctrl+Z", "Deshacer"), ("Ctrl+Shift+Z", "Rehacer"), ("Tab", "Siguiente celda o más sangría")
-        ("Shift+Tab", "Anterior celda o menos sangría"), ("Ctrl+rueda", "Zoom"), ("Ctrl+0", "Zoom al 100 %"),
+        ("Shift+Tab", "Anterior celda o menos sangría"), ("Ctrl+Enter", "Añadir fila debajo")
+        ("Ctrl+Shift+→", "Añadir columna a la derecha"), ("Ctrl+rueda", "Zoom"), ("Ctrl+0", "Zoom al 100 %"),
     ]
     for width in [1536.0f32, 768.0] {
         let h = help_at(width, 960.0, 1.0)

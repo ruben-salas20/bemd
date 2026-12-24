@@ -31,6 +31,7 @@ priv struct Panels {
     index: Vec<Label>
     files: Vec<Label>
     help: Vec<Label>
+    table: Vec<Label>
 }
 
 pub fn View.typing(v: View) -> Typing { v.focused }
@@ -178,6 +179,16 @@ pub fn View.set_side_tab(mut v: View, tab: SidebarTab) { v.files.tab = tab }
 
 /// El panel lateral se ve: está pedido y la ventana le deja sitio.
 pub fn View.has_side(v: View) -> bool { frame_of(v).side.w > 0.0 }
+
+/// Pliega o despliega una carpeta de la lista. `key` es su ruta desde la raíz.
+pub fn View.toggle_dir(mut v: View, key: str) { v.files.toggle_dir(key) }
+
+/// Despliega todas las carpetas: la lista va a ser de otra raíz.
+pub fn View.unfold_all(mut v: View) { v.files.collapsed = Set.new() }
+
+/// El botón de la barra superior que hay bajo un punto. `.None` con la paleta abierta, que se cierra con
+/// un clic fuera de ella.
+pub fn View.toolbar_at(v: View, x: f32, y: f32) -> ChromeAction { if v.palette.open { .None } else { v.chrome.hit_action(x, y) } }
 
 /// El punto está sobre la pista `F1 atajos` de la barra inferior.
 pub fn View.hit_help(v: View, x: f32, y: f32) -> bool { v.chrome.hit_help(x, y) }
