@@ -682,3 +682,222 @@ test "abrir, guardar y resolver conflictos de principio a fin" {
         Platform.close()
     }
 }
+
+test "cerrar sin guardar pide dos pulsaciones seguidas, y mantener la tecla no cuenta" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("cerrar", 800, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "uno")?
+        let s = Session.new("uno", .Some(file.clone()), .None)
+        s.editor.render()
+        push(mut s, EV_TEXT, 0, 0, "x")
+
+        // Escribir, un clic, una tecla muerta o una edición por código anulan la primera pulsación.
+        for i in 0..4u64 {
+            push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+            assert s.editor.quit_armed && s.editor.hinting
+            match i {
+                0 => { push(mut s, EV_TEXT, 0, 0, "y") }
+                1 => { s.handle(Event { kind: EV_MOUSE_DOWN, x: 400.0, y: 100.0, clicks: 1 }) }
+                2 => { push(mut s, EV_PREEDIT, 0, 0, "´") }
+                _ => { s.editor.replace(0, 0, "z") }
+            }
+            assert !s.editor.quit_armed && !s.editor.hinting
+            push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+            assert !s.editor.quit
+            push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        }
+        // Un aviso del archivo sustituye al de cerrar, así que también lo anula.
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        outside(mut s, file, "ajeno")?
+        assert s.tracker.state == .Conflict && !s.editor.quit_armed
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.quit
+
+        // La repetición de la tecla no contesta por la persona.
+        assert s.editor.quit_armed
+        for _ in 0..3 { push(mut s, EV_KEY, 'q', MOD_CTRL | MOD_REPEAT, "") }
+        assert !s.editor.quit && s.editor.quit_armed
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        let mine = content(s)
+        push(mut s, EV_KEY, 'd', MOD_ALT | MOD_REPEAT, "")
+        assert content(s) == mine && s.tracker.state == .Conflict
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        push(mut s, EV_KEY, 'd', MOD_ALT | MOD_REPEAT, "")
+        assert content(s) == mine
+        // Y sigue esperando la respuesta de verdad.
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert content(s) == "" && s.editor.path.is_none()
+
+        // Las demás teclas sí se repiten.
+        push(mut s, EV_TEXT, 0, 0, "abc")
+        push(mut s, EV_KEY, KEY_BACKSPACE, MOD_REPEAT, "")
+        assert content(s) == "ab"
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert s.editor.quit
+        Platform.close()
+    }
+}
+
+test "si no se puede guardar, cerrar vuelve a preguntar" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("solo lectura", 800, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "protegido")?
+        set_mode(file, 0o444)?
+        // La carpeta sí admite escribir: renombrar encima habría funcionado.
+        assert save_code(file, "x") == std.os.EACCES
+        assert holds(file, "protegido")? && mode_of(file)? == 0o444
+
+        let s = Session.new("protegido", .Some(file.clone()), .None)
+        s.editor.render()
+        push(mut s, EV_TEXT, 0, 0, "x")
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert s.editor.unsaved() && holds(file, "protegido")?
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.quit
+        assert save_problem(file, std.os.EACCES).contains("No hay permiso") && save_problem(file, std.os.EIO).contains("error 5")
+
+        // «Guardar como» funciona, y con el permiso devuelto también guardar.
+        let copy = dir.join("b.md")?
+        push(mut s, EV_DIALOG_SAVE, 0, 0, copy)
+        assert holds(copy, "xprotegido")? && !s.editor.unsaved()
+        set_mode(file, 0o644)?
+        assert save_code(file, "y") == 0
+        Platform.close()
+    }
+}
+
+test "recargar con un arrastre a medias suelta el ratón y ajusta lo que apuntaba al texto" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("arrastre", 1000, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let text = "Una línea con más de cincuenta y cuatro bytes, para arrastrar."
+        put(file, text)?
+        let s = Session.new(text, .Some(file.clone()), .None)
+        s.editor.selection = bemd_core.Selection.at(54)
+        s.editor.render()
+        let caret = s.editor.view.caret_rect()
+        let y = caret.y + caret.h / 2.0
+        s.handle(Event { kind: EV_MOUSE_DOWN, x: caret.x, y, clicks: 1 })
+        s.editor.origin = 54
+        assert s.editor.selection.head == 54 && s.editor.drag.is_some()
+
+        outside(mut s, file, "a")?
+        assert content(s) == "a" && s.editor.drag.is_none()
+        assert s.editor.selection.anchor <= 1 && s.editor.selection.head <= 1
+        assert s.editor.clicked.0 <= 1 && s.editor.clicked.1 <= 1 && s.editor.origin <= 1
+        // Lo que sigue del gesto, sin dibujar entre medias.
+        s.handle(Event { kind: EV_MOUSE_MOVE, x: 900.0, y })
+        push(mut s, EV_KEY, 'c', MOD_CTRL, "")
+        s.handle(Event { kind: EV_MOUSE_DOWN, x: 200.0, y, clicks: 2 })
+        s.handle(Event { kind: EV_MOUSE_MOVE, x: 900.0, y })
+        push(mut s, EV_KEY, 'c', MOD_CTRL, "")
+        s.handle(Event { kind: EV_MOUSE_UP, x: 900.0, y })
+        s.editor.render()
+        assert content(s) == "a" && s.editor.selection.end() <= 1
+
+        // Borrar entre los dos clics de un doble clic tampoco deja un sitio que ya no existe.
+        push(mut s, EV_TEXT, 0, 0, "bcdef")
+        s.editor.render()
+        s.handle(Event { kind: EV_MOUSE_DOWN, x: 900.0, y, clicks: 1 })
+        s.handle(Event { kind: EV_MOUSE_UP, x: 900.0, y })
+        push(mut s, EV_KEY, 'a', MOD_CTRL, "")
+        push(mut s, EV_KEY, KEY_BACKSPACE, 0, "")
+        for clicks in [2u32, 3] { s.handle(Event { kind: EV_MOUSE_DOWN, x: 900.0, y, clicks }) }
+        assert content(s) == "" && s.editor.selection == bemd_core.Selection.at(0)
+        Platform.close()
+    }
+}
+
+test "marcar una casilla con el ratón cuenta para el autoguardado" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("casilla", 1000, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let text = "Fin\n\n- [ ] uno\n"
+        put(file, text)?
+        let s = Session.new(text, .Some(file.clone()), .None)
+        s.configure(Config.parse("autosave = true\nautosave_ms = 300"))
+        s.editor.render()
+        let box: Option<(f32, f32)> = .None
+        for y in 0..150u64 {
+            for x in 0..250u64 {
+                let p = ((x * 4).to_f32(), (y * 4).to_f32())
+                if box.is_none() && s.editor.view.checkbox_at(s.editor.doc, p.0, p.1).is_some() { box = .Some(p) }
+            }
+        }
+        assert box.is_some()
+        let (x, y) = box ?? (0.0, 0.0)
+        s.handle(Event { kind: EV_MOUSE_DOWN, x, y, clicks: 1 })
+        s.handle(Event { kind: EV_MOUSE_UP, x, y, clicks: 1 })
+        assert content(s) == "Fin\n\n- [x] uno\n"
+        let now = std.perf.now_ns()
+        let wait = s.timeout_ms(now)
+        assert wait > 0 && wait <= 300
+        s.tick(now + 300_000_000)
+        assert holds(file, "Fin\n\n- [x] uno\n")? && !s.editor.unsaved()
+        Platform.close()
+    }
+}
+
+test "la configuración se aplica al arrancar y sigue al abrir otro archivo" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("configuración", 1200, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "otro")?
+        let text = "# Uno\n\nUn párrafo del cuerpo."
+        let plain = Session.new(text, .None, .None)
+        plain.editor.render()
+        let before = snapshot(dir.join("a.png")?)?
+
+        // Con los valores por defecto no cambia ni un píxel.
+        let same = Session.new(text, .None, .None)
+        same.configure(Config.default())
+        same.editor.render()
+        assert std.slice.eq(before.view_of(), snapshot(dir.join("b.png")?)?.view_of())
+        assert !same.tracker.autosave_enabled && same.tracker.autosave_delay_ns == AUTOSAVE_DELAY_NS
+
+        let s = Session.new(text, .None, .None)
+        s.configure(Config.parse("font_body = 'JetBrainsMono Nerd Font'"))
+        s.editor.render()
+        assert !std.slice.eq(before.view_of(), snapshot(dir.join("c.png")?)?.view_of())
+
+        s.configure(Config.parse("mode = 'split'\nzoom = 1.5\nfont_size = 27\nzen = true\nsidebar = true\nautosave = true\nautosave_ms = 2000"))
+        s.editor.render()
+        let v = s.editor.view
+        assert v.mode() == .Split && v.zoom == 1.5 && v.scale == 2.25 && v.zen && v.index
+        // Sin archivo no hay dónde autoguardar: el bucle tiene que dormir.
+        push(mut s, EV_TEXT, 0, 0, "x")
+        assert s.editor.unsaved() && s.timeout_ms(std.perf.now_ns() + 9_000_000_000) == -1
+        // «Guardar como» y abrir otro conservan el retardo.
+        push(mut s, EV_DIALOG_SAVE, 0, 0, dir.join("nuevo.md")?)
+        assert s.tracker.autosave_enabled && s.tracker.autosave_delay_ns == 2_000_000_000
+        push(mut s, EV_DROP_FILE, 0, 0, file)
+        assert content(s) == "otro" && s.editor.view.mode() == .Split && s.editor.view.scale == 2.25
+        assert s.tracker.autosave_enabled && s.tracker.autosave_delay_ns == 2_000_000_000
+        push(mut s, EV_TEXT, 0, 0, "x")
+        let wait = s.timeout_ms(std.perf.now_ns())
+        assert wait > 1000 && wait <= 2000
+        push(mut s, EV_KEY, '0', MOD_CTRL, "")
+        assert s.editor.view.zoom == 1.0 && s.editor.view.scale == 1.5
+
+        // La fuente dura todo el proceso.
+        Platform.set_body_font("")
+        let last = Session.new(text, .None, .None)
+        last.editor.render()
+        assert std.slice.eq(before.view_of(), snapshot(dir.join("d.png")?)?.view_of())
+        Platform.close()
+    }
+}

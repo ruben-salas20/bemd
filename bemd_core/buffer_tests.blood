@@ -355,10 +355,14 @@ test "el límite de memoria descarta lo más antiguo" {
     assert k.undo() == "<nada>" && !k.h.is_saved()
     assert k.redo() == "abc" && k.h.is_saved()
     assert k.redo() == "abcd" && k.redo() == "abcde" && k.redo() == "<nada>"
-    // Una edición que no cabe ni sola vacía el historial.
+    // Una edición que no cabe ni sola echa a las demás, pero se puede deshacer.
     k.type_text(std.text.repeat("z", 1000), 700 * MS)
-    assert k.h.done.len() == 0 && k.h.bytes == 0 && !k.h.is_saved()
-    assert k.undo() == "<nada>"
+    assert k.h.done.len() == 1 && !k.h.is_saved()
+    assert k.undo() == "abcde" && k.undo() == "<nada>"
+    k.redo()
+    // La siguiente ocupa su sitio, y el tamaño vuelve a cumplirse.
+    k.type_text("y", 700 * MS)
+    assert k.h.done.len() == 1 && k.h.bytes == ENTRY_COST + 1
 }
 
 test "guardar sobrevive a que se descarte lo anterior" {
@@ -474,4 +478,16 @@ test "10 000 ediciones dan lo mismo que ui.doc" (seed: u64) {
     }
     // Que la prueba haya pasado de verdad por lo que dice probar.
     assert grouped > 500 && replays > 1000
+}
+
+test "elegir una palabra larguísima sin espacios ni ASCII no se atasca" {
+    // Recorrerla letra a letra desde un corte seguro costaría miles de millones de pasos.
+    let word = std.text.repeat("ñe\u{301}漢", 60_000)
+    let b = Buffer.from_bytes("uno $word, dos")
+    let begin = std.perf.now_ns()
+    let whole = Selection { anchor: 4, head: 4 + word.len() }
+    for at in [4u64, 4 + word.len() / 2, 4 + word.len()] {
+        assert Selection.word_at(b, at) == whole
+    }
+    assert std.perf.now_ns() - begin < 2_000_000_000
 }

@@ -62,7 +62,12 @@ enum {
 };
 
 /* BpEvent.mods */
-enum { BP_SHIFT = 1u, BP_CTRL = 2u, BP_ALT = 4u };
+enum {
+    BP_SHIFT = 1u,
+    BP_CTRL = 2u,
+    BP_ALT = 4u,
+    BP_REPEAT = 8u, /* solo en bp_inject: sale como BpEvent.repeat, no en mods */
+};
 
 typedef struct {
     uint32_t width, height;
@@ -74,6 +79,7 @@ typedef struct {
     float x, y; /* posición, o desplazamiento en BP_EV_WHEEL */
     uint32_t text_len; /* bytes que devolverá bp_event_text */
     int32_t cursor;    /* cursor dentro de la composición, en caracteres; -1 si no consta */
+    uint32_t repeat;   /* BP_EV_KEY: 1 si llega por mantener la tecla pulsada */
 } BpEvent;
 
 typedef struct {
@@ -113,6 +119,8 @@ uint32_t bp_error(uint8_t *out, size_t cap);
 uint32_t bp_driver(uint8_t *out, size_t cap);
 void bp_window(BpWindow *out);
 void bp_set_title(const uint8_t *title, size_t len);
+/* Familia para la fuente 1, la del cuerpo. Vacía, la de siempre. Lo ya compuesto hay que volver a componerlo. */
+void bp_set_body_font(const uint8_t *name, size_t len);
 
 /* timeout_ms: -1 espera sin consumir CPU, 0 no espera. Devuelve 1 si hay evento. */
 int32_t bp_next_event(BpEvent *out, int32_t timeout_ms);
@@ -149,7 +157,8 @@ uint32_t bp_range_rects(uint32_t slot, uint32_t from, uint32_t to, BpRect *out, 
 /* Byte donde empieza cada línea. Devuelve cuántas escribió. */
 uint32_t bp_lines(uint32_t slot, uint32_t *out, size_t cap);
 
-/* Pinta la zona [y0, y0+h) del texto, desplazada pad a la derecha, en la imagen de trabajo. */
+/* Pinta la zona [y0, y0+h) del texto, desplazada pad a la derecha, en la imagen de trabajo. Si no hay memoria o
+ * un lado pasa de 32767, no pinta, y el bp_upload siguiente no hace nada. */
 void bp_paint(uint32_t slot, float pad, uint32_t y0, uint32_t w, uint32_t h);
 int32_t bp_page(uint32_t page, uint32_t w, uint32_t h);
 void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
@@ -157,7 +166,9 @@ void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 /* ---- imágenes PNG locales ---- */
 
 /* Lee un PNG y lo guarda en una caché pequeña, que descarta primero la imagen que lleva más tiempo sin
- * usarse. Devuelve su número, >= 0, y su tamaño en píxeles. Si el archivo no ha cambiado, el número es el de
+ * usarse, pero nunca una del último bp_draw ni cargada después. Una imagen grande se guarda reducida; out_w y
+ * out_h son los del archivo. También recuerda los PNG que no se pueden leer, para no repetir el trabajo
+ * mientras no cambien. Devuelve su número, >= 0, y su tamaño en píxeles. Si el archivo no ha cambiado, el número es el de
  * antes; un número nunca pasa a otra imagen. Devuelve < 0 si no es un archivo local, no es un PNG
  * válido o un lado pasa de 8192 píxeles. Una ruta relativa parte de la carpeta del proceso. No necesita
  * ventana. */

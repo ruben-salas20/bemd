@@ -21,6 +21,8 @@ pub struct Event {
     pub y: f32 = 0.0
     pub text_len: u32 = 0
     pub cursor: i32 = -1
+    /// En `EV_KEY`: 1 si llega por mantener la tecla pulsada.
+    pub repeat: u32 = 0
 }
 
 pub const EV_QUIT: u32 = 1
@@ -58,6 +60,8 @@ pub const KEY_F11: u32 = 0x10d
 pub const MOD_SHIFT: u32 = 1
 pub const MOD_CTRL: u32 = 2
 pub const MOD_ALT: u32 = 4
+/// Solo para `Platform.inject`: el evento sale con `repeat`, y no aparece en `mods`.
+pub const MOD_REPEAT: u32 = 8
 
 pub extern service Platform {
     fn open(title: [u8], w: i32, h: i32, scale: f32, flags: u32) -> i32 = "bp_open"
@@ -66,6 +70,7 @@ pub extern service Platform {
     fn driver(mut out: [u8]) -> u32 = "bp_driver"
     fn window(mut out: Window) = "bp_window"
     fn set_title(title: [u8]) = "bp_set_title"
+    fn set_body_font(name: [u8]) = "bp_set_body_font"
     fn next_event(mut out: Event, timeout_ms: i32) -> i32 = "bp_next_event"
     fn event_text(mut out: [u8]) -> u32 = "bp_event_text"
     fn text_area(x: f32, y: f32, h: f32) = "bp_text_area"

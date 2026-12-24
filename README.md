@@ -163,7 +163,7 @@ zen = false
 | Clave | Qué cambia | Valores | Por defecto |
 |---|---|---|---|
 | `font_body` | Fuente del cuerpo | Nombre de una fuente instalada | `"Noto Serif"` |
-| `font_size` | Tamaño del cuerpo, en píxeles | De 10 a 36 | `18.0` |
+| `font_size` | Tamaño del cuerpo, en píxeles. Los títulos y el código crecen en proporción | De 10 a 36 | `18.0` |
 | `zoom` | Ampliación de todo el texto | De 0.5 a 2.5 | `1.0` |
 | `autosave` | Guardar solo | `true` o `false` | `false` |
 | `autosave_ms` | Espera sin teclear antes de guardar solo, en milisegundos | De 200 a 60000 | `800` |
@@ -173,6 +173,7 @@ zen = false
 
 - Las secciones `[editor]` y `[ui]` son opcionales y admiten cualquiera de estas claves.
 - Un número fuera de rango pasa al límite más cercano.
+- Con una letra grande, el zoom máximo baja: el texto nunca pasa del triple de su tamaño normal.
 - `bemd` ignora sin avisar las claves que no conoce y los valores que no entiende.
 
 ## Desarrollo
@@ -195,13 +196,14 @@ Compilar necesita espacio temporal. Si `/tmp` está lleno, define `TMPDIR` en ot
 ```
 
 `--bench` mide lo que tarda cada tecla y cada paso de desplazamiento, sin mostrar ventana.
-Termina con error si la mediana por tecla llega a 0.40 ms.
+Termina con error si no se cumple alguno de estos límites:
 
-| Medida | Objetivo |
+| Medida | Límite |
 |---|---|
 | Mediana por tecla | Menos de 0.25 ms |
 | Percentil 99 por tecla (99 de cada 100 tardan menos) | Menos de 0.60 ms |
 | Percentil 99 al desplazarse | Menos de 1 ms |
+| Fotogramas dibujados en reposo | Ninguno |
 
 Cierra los programas pesados antes de medir: si la máquina va cargada, las cifras suben.
 

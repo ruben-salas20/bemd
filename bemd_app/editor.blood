@@ -20,6 +20,8 @@ pub struct Editor {
     /// Cuándo se quita la barra de scroll.
     priv scrollbar_until: Option<u64>
     pub quit: bool
+    /// Cuántas veces cambió el texto, deshacer incluido.
+    priv edits: u64
     priv drag: Option<Drag>
     /// Dónde cayó el último clic simple, a los dos lados de los marcadores ocultos.
     priv clicked: (u64, u64)
@@ -74,7 +76,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         history: bemd_core.History.new()
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
-        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, drag: .None, clicked: (0, 0), on_palette: false
+        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, clicked: (0, 0), on_palette: false
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
         origin: 0, pointer: (-1.0, -1.0)
     }
@@ -116,6 +118,9 @@ priv fn Editor.hint(mut e: Editor, text: str) {
 pub fn Editor.replace(mut e: Editor, at: u64, removed: u64, text: [u8]) { e.edit(at, removed, text, bemd_core.Selection.at(at + text.len())) }
 
 priv fn Editor.edit(mut e: Editor, at: u64, removed: u64, text: [u8], after: bemd_core.Selection) {
+    // «Cerrar sin guardar» se pidió para el texto de antes.
+    e.disarm()
+    e.edits += 1
     let old = std.bytes.Bytes.new()
     e.doc.buffer.copy_into(at, at + removed, mut old)
     let before = e.selection
@@ -254,12 +259,21 @@ pub fn Editor.paste_text(mut e: Editor, bytes: [u8]) {
 
 priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
     let .Some(s) = step else { return }
+    e.edits += 1
     e.selection = s.selection
     e.view.apply(s.change)
     e.refresh_title()
 }
 
+/// Ctrl+Q y Alt+D confirman algo que pierde texto, así que cada pulsación cuenta una vez: dejar la tecla
+/// apretada no puede preguntar y contestar.
+priv fn is_held_confirmation(ev: Event) -> bool {
+    ev.kind == EV_KEY && ev.repeat != 0 && (ev.key == 'q' && (ev.mods & MOD_CTRL) != 0 || ev.key == 'd' && (ev.mods & MOD_ALT) != 0)
+}
+
 pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    if is_held_confirmation(ev) { return }
+    if ev.kind == EV_TEXT || ev.kind == EV_MOUSE_DOWN || ev.kind == EV_PREEDIT && ev.text_len > 0 { e.disarm() }
     match ev.kind {
         EV_TEXT if e.view.typing() != .Document => {
             e.take_text(ev)
@@ -362,7 +376,7 @@ priv fn Editor.save(mut e: Editor) needs { std.sys.Fs, std.os.Libc } {
         write_document(path, e.doc.buffer)?
         ""
     } catch {
-        std.os.Errno { code } => "No se pudo guardar $path (error $code). El archivo anterior sigue intacto."
+        std.os.Errno { code } => save_problem(path, code)
     }
     e.view.set_notice(failed)
     if failed.len() == 0 { e.history.mark_saved() }
@@ -525,6 +539,9 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
     // El primer clic de un doble clic enseña los marcadores y mueve el texto: vale su sitio, no
     // lo que haya ahora debajo del puntero.
     if unit == .Letter { e.clicked = e.view.locate_edges(e.doc, ev.x, ev.y) }
+    // Entre dos clics se pudo borrar texto.
+    let end = e.doc.buffer.len()
+    e.clicked = (std.num.min(e.clicked.0, end), std.num.min(e.clicked.1, end))
     let from = e.unit_at(unit, e.clicked)
     let extend = unit == .Letter && (ev.mods & MOD_SHIFT) != 0
     if extend { from = bemd_core.Selection.at(e.selection.anchor) }
@@ -545,7 +562,7 @@ priv fn Editor.drag_to(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
 }
 
 /// Se soltó el botón, o el teclado interrumpe el arrastre.
-priv fn Editor.release(mut e: Editor) {
+pub fn Editor.release(mut e: Editor) {
     if e.drag.is_none() { return }
     e.drag = .None
     e.view.hold(false)

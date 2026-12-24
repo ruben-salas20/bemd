@@ -18,7 +18,7 @@ const MEMORY_LIMIT: u64 = 64 * 1024 * 1024
 const ENTRY_COST: u64 = 128
 
 /// Registro de cambios. Agrupa lo tecleado en un solo paso y descarta lo más antiguo al pasar
-/// del límite de memoria.
+/// del límite de memoria. La última edición se conserva siempre.
 pub struct History {
     priv done: std.VecDeque<Edit>
     priv undone: Vec<Edit>
@@ -55,7 +55,8 @@ pub fn History.record(mut h: History, move edit: Edit) {
         h.done.push_back(edit)
     }
     h.open = true
-    while h.bytes > h.limit && h.done.pop_front() is .Some(oldest) {
+    // La última se queda aunque no quepa: deshacer lo recién hecho tiene que funcionar siempre.
+    while h.bytes > h.limit && h.done.len() > 1 && h.done.pop_front() is .Some(oldest) {
         h.bytes -= cost(oldest)
         h.dropped += 1
     }

@@ -1,12 +1,19 @@
 /// Reparto de un bloque en hojas: los trozos que se componen y pintan de una vez.
 ///
 /// Una lista da una hoja por elemento, y una tabla, una por fila. El código, el frontmatter, las citas
-/// y demás bloques que conservan sus líneas se parten cada `LEAF_LINES`. El resto es una sola hoja.
+/// y demás bloques que conservan sus líneas se parten cada `LEAF_LINES`. Un párrafo se parte si pasa de
+/// `PARAGRAPH_MAX`. El resto es una sola hoja.
 namespace bemd_render
 
 priv const LEAF_LINES: u64 = 64
 /// Un trozo editado con menos líneas se une al siguiente, para que borrar no deje migajas.
 priv const FEW_LINES: u64 = 16
+/// Bytes de un párrafo que se componen de una vez. Con más, cada tecla se notaría.
+priv const PARAGRAPH_MAX: u64 = 4096
+/// Lo que mide, como mucho, cada trozo al partirlo: así puede crecer un rato sin partirse otra vez.
+priv const PARAGRAPH_PIECE: u64 = 3072
+/// Un trozo editado más corto se une al de al lado.
+priv const PARAGRAPH_FEW: u64 = 1024
 
 /// Lo que se dibuja delante de un elemento de lista.
 @derive(Copy, Eq)
@@ -49,7 +56,8 @@ priv fn looks_like(p: Part, other: Part) -> bool {
 
 priv fn fingerprint(text: [u8]) -> u64 { std.num.max(std.hash.wyhash(text, 0), 1) }
 
-/// El bloque cabe siempre en una hoja, porque sus líneas se recomponen juntas.
+/// Las líneas del bloque se recomponen juntas, así que va en una hoja. La excepción es un párrafo
+/// enorme: ver `split_paragraph`.
 priv fn is_single(kind: bemd_core.BlockKind) -> bool { kind is .Blank | .Paragraph | .Rule | .Heading(_) }
 
 /// Primera columna y primer byte que no son sangría. Un tabulador salta al siguiente múltiplo de 4.
@@ -161,6 +169,92 @@ priv fn split_lines(kind: bemd_core.BlockKind, text: [u8], body: u64, old: Vec<L
         out.push(Part { from: to, ..old[i].part })
         to += old[i].part.len
     }
+}
+
+/// Parte un párrafo de más de `PARAGRAPH_MAX` bytes, en un salto de línea o en un espacio si los hay. Ese
+/// carácter queda en la hoja, pero fuera de `body`. Los trozos de `old` que siguen intactos conservan
+/// sus límites, como en `split_lines`.
+///
+/// Un énfasis que cruce un corte pierde su estilo.
+priv fn split_paragraph(text: [u8], body: u64, prefix: u64, old: Vec<Leaf>, mut out: Vec<Part>) {
+    let at: u64 = 0
+    let head: u64 = 0
+    while head + 1 < old.len() {
+        let p = old[head].part
+        if !p.sits_at(text, at) { break }
+        out.push(Part { from: at, ..p })
+        at += p.len
+        head += 1
+    }
+    let to = text.len()
+    let tail = old.len()
+    while tail > head {
+        let p = old[tail - 1].part
+        if p.first || p.len >= to - at || !p.sits_at(text, to - p.len) || !is_letter_start(text, to - p.len) { break }
+        if to == text.len() && to - p.len + p.body != body { break }
+        to -= p.len
+        tail -= 1
+    }
+    while tail < old.len() && to - at < PARAGRAPH_FEW {
+        to += old[tail].part.len
+        tail += 1
+    }
+    while std.num.min(to, body) < at + PARAGRAPH_FEW && out.try_pop() is .Some(p) { at = p.from }
+
+    let end = std.num.min(to, body)
+    while at < to {
+        let left = end - at
+        let next = to
+        if left > PARAGRAPH_MAX {
+            next = cut_near(text, at, at + left / ((left + PARAGRAPH_PIECE - 1) / PARAGRAPH_PIECE))
+            if next >= end { next = to }
+        }
+        let content = if next == text.len() { body } else { next - separator(text, at, next) }
+        out.push(Part {
+            from: at, len: next - at, body: content - at, prefix: if at == 0 { prefix } else { 0 }
+            lines: count_lines(text[at..content]).to_u32(), first: at == 0, sum: fingerprint(text[at..next])
+        })
+        at = next
+    }
+    for i in tail..old.len() {
+        out.push(Part { from: to, ..old[i].part })
+        to += old[i].part.len
+    }
+}
+
+/// Bytes del salto de línea o del espacio que acaba en `end`.
+priv fn separator(text: [u8], from: u64, end: u64) -> u64 {
+    if end == from || text[end - 1] != '\n' && text[end - 1] != ' ' { return 0 }
+    if text[end - 1] == '\n' && end > from + 1 && text[end - 2] == '\r' { 2 } else { 1 }
+}
+
+/// Dónde cortar el texto que empieza en `from` para que el trozo llegue hasta `to`, más o menos.
+priv fn cut_near(text: [u8], from: u64, to: u64) -> u64 {
+    let marks: [u8; 2] = ['\n', ' ']
+    for c in marks {
+        let i = to
+        while i > to - PARAGRAPH_FEW {
+            if text[i - 1] == c { return i }
+            i -= 1
+        }
+    }
+    let at = std.text.next_grapheme_bytes(text, from)
+    while at < to {
+        let next = std.text.next_grapheme_bytes(text, at)
+        if next > to { break }
+        at = next
+    }
+    at
+}
+
+/// Entre los bytes `at - 1` y `at` se puede cortar sin partir una letra. Mira solo lo cercano: en una fila
+/// de banderas puede equivocarse, y entonces una se ve partida.
+priv fn is_letter_start(text: [u8], at: u64) -> bool {
+    if text[at - 1] <= ' ' || text[at - 1] < 0x80 && text[at] < 0x80 { return true }
+    let i = at.saturating_sub(64)
+    while (text[i] & 0xc0) == 0x80 { i += 1 }
+    while i < at { i = std.text.next_grapheme_bytes(text, i) }
+    i == at
 }
 
 priv fn Part.sits_at(p: Part, text: [u8], at: u64) -> bool {

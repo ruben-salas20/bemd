@@ -3,7 +3,7 @@
 `bemd` (Blood Editor Markdown) es un editor de Markdown que parece una página impresa en tinta sobre obsidiana.
 Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
 
-**Estado:** fase 0 terminada. El contrato de la sección 5 queda congelado durante la fase 1.
+**Estado:** v1 completa. Las fases 0 a 4 están hechas, incluida la corrección de la revisión independiente.
 
 | Si buscas | Ve a |
 |---|---|
@@ -202,7 +202,8 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 - **Byte a byte:** abrir y guardar sin editar deja el archivo idéntico. Se conservan `\r\n`, espacios finales y la falta de salto de línea al final.
 - **Guardar:** escribe un temporal, lo asegura en disco y lo renombra. Conserva los permisos y, si la ruta es un enlace simbólico, escribe en su destino.
 - **Archivo que no es UTF-8:** muestra un error y no lo abre, para no dañarlo.
-- **Autoguardado:** desactivado. Al activarlo, guarda tras 800 ms sin teclear.
+- **Archivo de solo lectura:** se abre, pero guardar avisa y no lo sustituye. `Ctrl+Shift+S` lo guarda en otro sitio.
+- **Autoguardado:** desactivado. Al activarlo, guarda tras 800 ms sin teclear, o lo que diga `autosave_ms`.
 - **Cambio externo sin ediciones tuyas:** se recarga y conserva la posición.
 - **Cambio externo con ediciones tuyas:** una barra ofrece «Conservar lo mío» o «Cargar lo del disco». Nunca decide solo.
 - **Arrastrar un `.md`:** lo abre. Si hay cambios sin guardar, pregunta antes.
@@ -277,7 +278,7 @@ La fase 0 encontró dos casos en los que tres bloques no bastan. Ambos están re
 
 ### 4.5 Scroll
 
-- Cada hoja se pinta en franjas de hasta 512 px de alto, dentro de cuatro texturas de 2048 px de alto (el atlas).
+- Cada hoja se pinta en franjas de hasta 160 px de alto (una línea más alta ocupa una entera), dentro de cuatro texturas de 2048 px de alto (el atlas).
 - Desplazarse solo cambia la posición de las franjas.
 - Las franjas son transparentes. Selección, búsqueda y cursor son rectángulos aparte.
 - Cuando el atlas se llena, se descarta primero lo que lleva más tiempo sin verse (fase 1).
@@ -289,7 +290,8 @@ La fase 0 encontró dos casos en los que tres bloques no bastan. Ambos están re
 
 - **Al abrir:** se analiza todo y se compone solo lo visible. El resto usa alturas estimadas.
 - **Posición:** se guarda como «hoja + desplazamiento». Corregir una altura no mueve lo que lees.
-- **Más de 10 MB:** se abre en Markdown crudo, con aviso.
+- **Más de 10 MB:** se abre igual que los demás, con un aviso de que editar puede ir lento.
+- **Párrafos de más de 4096 bytes:** se parten en trozos de unos 3 KB, que se componen por separado. Un énfasis que cruce un corte pierde su estilo en pantalla; el archivo no cambia.
 
 ### 4.7 Pruebas
 
@@ -432,18 +434,18 @@ El agente A es el único que añade dependencias, porque necesita `ui.doc` para 
 | Fase | Entrega | Se aprueba si |
 |---|---|---|
 | **0** (hecha) | Paquetes, C, párrafo editable, medidas e interfaces | Mediana < 0.40 ms, texto nítido, acentos |
-| **1 A** | Búfer, historial y selección | Coincide con `ui.doc` en 10 000 ediciones aleatorias |
-| **1 B** | Bloques por ventana y marcadores | Pasa las comparaciones con `md` |
-| **1 C** | Estilos, hojas y franjas | Las imágenes de referencia coinciden con la sección 2 |
-| **2 A** | Vista viva: revelado, correspondencias, ratón | Cada clic lleva al byte correcto |
-| **2 B** | Abrir, guardar, diálogos, arrastrar, vigilancia | Interrumpir el guardado no daña el archivo |
-| **2 C** | Scroll, barras y modo zen | Scroll con percentil 99 < 1 ms en 1.46 MB |
+| **1 A** (hecha) | Búfer, historial y selección | Coincide con `ui.doc` en 10 000 ediciones aleatorias |
+| **1 B** (hecha) | Bloques por ventana y marcadores | Pasa las comparaciones con `md` |
+| **1 C** (hecha) | Estilos, hojas y franjas | Las imágenes de referencia coinciden con la sección 2 |
+| **2 A** (hecha) | Vista viva: revelado, correspondencias, ratón | Cada clic lleva al byte correcto |
+| **2 B** (hecha) | Abrir, guardar, diálogos, arrastrar, vigilancia | Interrumpir el guardado no daña el archivo |
+| **2 C** (hecha) | Scroll, barras y modo zen | Scroll con percentil 99 < 1 ms en 1.46 MB |
 | **3 A** (hecha) | Modos Lectura y Doble | Scroll sincronizado |
 | **3 B** (hecha) | Búsqueda, ir a título, índice | – |
 | **3 C** (hecha) | Tablas, código coloreado, casillas, notas, imágenes PNG | – |
-| **4 A** | Ajuste de rendimiento | `bemd --bench` es prueba obligatoria |
-| **4 B** | Lanzador, icono, asociación con `.md`, configuración TOML | – |
-| **4** | Revisión independiente | Sin pérdida de datos con archivos corruptos o extremos |
+| **4 A** (hecha) | Ajuste de rendimiento | `bemd --bench` es prueba obligatoria |
+| **4 B** (hecha) | Lanzador, icono, asociación con `.md`, configuración TOML | – |
+| **4 C** (hecha) | Revisión independiente | Sin pérdida de datos con archivos corruptos o extremos |
 
 Al terminar la fase 2 ya se puede escribir a diario con `bemd`.
 
@@ -484,12 +486,12 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | Límite | Cuándo se resuelve |
 |---|---|
 | Sin método de entrada (por ejemplo sin fcitx5), el acento pendiente no se ve. La letra acentuada sí sale bien. SDL no avisa de la tecla pendiente | Sin plan: el escritorio usa fcitx5, y ahí sí se ve |
-| La selección no se dibuja y no hay portapapeles | Fase 2 |
-| Los marcadores en línea se ven siempre | Fase 2 |
-| No se detecta si otro programa cambió el archivo; guardar lo sobrescribe | Fase 2 |
-| Cerrar con cambios avisa en la barra y exige una segunda pulsación, sin diálogo | Fase 2 |
+| La selección no se dibuja y no hay portapapeles | Resuelto en la fase 2 |
+| Los marcadores en línea se ven siempre | Resuelto en la fase 2 |
+| No se detecta si otro programa cambió el archivo; guardar lo sobrescribe | Resuelto en la fase 2 |
+| Cerrar con cambios avisa en la barra y exige una segunda pulsación, sin diálogo | Resuelto en la fase 2 |
 | Las tablas se ven como texto monoespaciado | Resuelto en la fase 3 |
-| Cada tecla pide memoria una vez en Blood; el objetivo es cero | Fase 4 |
+| Cada tecla pide memoria una o dos veces en Blood: el historial guarda lo tecleado. Editar, componer y pintar ya no piden | Sin plan |
 
 ### 7.4 Decisión por confirmar
 

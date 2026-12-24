@@ -109,10 +109,11 @@ test "rechaza lo que no existe, no es PNG, no es local o es gigante" {
     }
 }
 
-test "si el archivo cambia, la imagen es otra; y la caché descarta la menos usada" {
+test "si el archivo cambia, la imagen es otra; y la caché descarta la menos usada, nunca una a la vista" {
     provide { std.sys.Host, std.os.Libc, Platform } {
         let dir = std.r#test.TempDir.with_prefix("bemd")?
         defer std.r#test.TempDir.close_quiet(move dir)
+        assert Platform.open("caché", 200, 200, 1.0, HIDDEN | OFFSCREEN) == 0
         let file = dir.join("a.png")?
         std.sys.Fs.write(file, std.sys.Fs.read(H1_PNG)?)?
         let first = load_code(file)
@@ -124,14 +125,26 @@ test "si el archivo cambia, la imagen es otra; y la caché descarta la menos usa
 
         let png = std.sys.Fs.read("bemd_app/reference/cita.png")?
         let kept = load_code(H1_PNG)
+        let ids: Vec<i32> = []
         for i in 0..40u64 {
             let other = dir.join("$i.png")?
+            std.sys.Fs.write(other, png.slice(0, png.len()))?
+            ids.push(load_code(other))
+            assert ids[i] >= 0
+        }
+        // Todas son del mismo fotograma: aunque pasen del máximo, no se echan unas a otras.
+        for i in 0..40u64 { assert load_code(dir.join("$i.png")?) == ids[i] }
+        assert load_code(file) == second && load_code(H1_PNG) == kept
+        // En los siguientes solo se usa una, así que las demás dejan sitio.
+        for i in 0..40u64 {
+            Platform.draw([], bemd_render.VACIO)
+            let other = dir.join("nueva-$i.png")?
             std.sys.Fs.write(other, png.slice(0, png.len()))?
             assert load_code(other) >= 0
             assert load_code(H1_PNG) == kept
         }
         assert load_code(file) != second
-        Platform.image_clear_cache()
+        Platform.close()
     }
 }
 
@@ -256,5 +269,42 @@ test "el superíndice sube el texto sin cambiar el alto de la línea" {
         assert boxes[0].count > 0 && boxes[1].h == boxes[0].h
         let rise = boxes[0].y - boxes[1].y
         assert rise >= 5 && rise <= 7
+    }
+}
+
+test "un PNG enorme se guarda reducido, y uno roto no se vuelve a leer hasta que cambia" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert Platform.open("enorme", 3200, 2000, 1.0, HIDDEN | OFFSCREEN) == 0
+        let color: u32 = 0x3264c8ff
+        Platform.draw([bemd_render.Draw { color: 0xff0000ff, x: 1600.0, y: 0.0, w: 1600.0, h: 2000.0 }], color)
+        let file = dir.join("enorme.png")?
+        assert Platform.snapshot(file) == 0
+        let png = std.sys.Fs.read(file)?
+
+        // Se informa del tamaño del archivo, y se dibuja entera en su rectángulo.
+        let image = loaded(file)
+        assert image.width == 3200 && image.height == 2000
+        for w in [3200.0f32, 800.0] {
+            Platform.draw([bemd_render.image_draw(image.id, 0.0, 0.0, w, w * 0.625)], bemd_render.VACIO)
+            let shown = picture_now(dir)?
+            let (right, bottom) = (w.to_u64() - 10, (w * 0.625).to_u64() - 10)
+            assert color_at(shown, 10, 10) == color && color_at(shown, 10, bottom) == color
+            assert color_at(shown, right, 10) == 0xff0000ff && color_at(shown, right, bottom) == 0xff0000ff
+        }
+
+        // Cortado, hay que descomprimir la mitad para saber que está roto. Solo la primera vez.
+        let broken = dir.join("roto.png")?
+        std.sys.Fs.write(broken, png.slice(0, png.len() / 2))?
+        let begin = std.perf.now_ns()
+        assert load_code(broken) < 0
+        let why = last_error()
+        let first = std.perf.now_ns() - begin
+        for _ in 0..20 { assert load_code(broken) < 0 && last_error() == why }
+        assert std.perf.now_ns() - begin - first < first
+        std.sys.Fs.write(broken, png)?
+        assert load_code(broken) >= 0
+        Platform.close()
     }
 }

@@ -32,15 +32,48 @@ pub fn Selection.word_at(b: Buffer, at: u64) -> Selection {
     let back = if caret > 0 { class_at(b, prev_boundary(b, caret)) } else { CLASS_BREAK }
     let class = if here == CLASS_BREAK || here != CLASS_WORD && back == CLASS_WORD { back } else { here }
     if class == CLASS_BREAK { return Selection.at(caret) }
+    Selection { anchor: b.run_start(caret, class), head: b.run_end(caret, class) }
+}
+
+/// Dónde empieza la tira de letras de `class` que acaba en `caret`. Cada trozo sin cortes seguros se
+/// recorre una sola vez: buscar letra a letra con `prev_boundary` lo repasaría entero cada vez.
+priv fn Buffer.run_start(b: Buffer, caret: u64, class: u8) -> u64 {
     let start = caret
+    // Fronteras de letra del trozo que faltan por mirar.
+    let marks: Vec<u64> = []
     while start > 0 {
-        let prev = prev_boundary(b, start)
+        let prev = start - 1
+        if marks.len() > 0 || !is_safe_cut(b, prev) {
+            if marks.len() == 0 {
+                let from = prev
+                while !is_safe_cut(b, from) { from -= 1 }
+                let text = b.text(from, start)
+                let at: u64 = 0
+                while at < text.len() {
+                    marks.push(from + at)
+                    at = std.text.next_grapheme_bytes(text, at)
+                }
+            }
+            prev = marks.try_pop() ?? 0
+        }
         if class_at(b, prev) != class { break }
         start = prev
     }
+    start
+}
+
+/// Dónde acaba la tira de letras de `class` que empieza en `caret`.
+priv fn Buffer.run_end(b: Buffer, caret: u64, class: u8) -> u64 {
     let end = caret
-    while class_at(b, end) == class { end = next_boundary(b, end) }
-    Selection { anchor: start, head: end }
+    while class_at(b, end) == class {
+        let to = end + 1
+        while !is_safe_cut(b, to) { to += 1 }
+        let text = b.text(end, to)
+        let from = end
+        while end < to && class_at(b, end) == class { end = from + std.text.next_grapheme_bytes(text, end - from) }
+        if end < to { break }
+    }
+    end
 }
 
 /// El renglón del archivo que contiene `at`, sin su salto de línea.

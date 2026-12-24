@@ -9,8 +9,11 @@ pub enum OpenError {
 /// Por encima de esto se avisa al abrir.
 pub const LARGE_FILE_LIMIT: u64 = 10 * 1024 * 1024
 
-/// Lo que se espera sin teclear antes de autoguardar.
+/// Lo que se espera sin teclear antes de autoguardar, si la configuración no dice otra cosa.
 pub const AUTOSAVE_DELAY_NS: u64 = 800_000_000
+
+/// `W_OK` de `access(2)`.
+const WRITE_ACCESS: i32 = 2
 
 /// Bytes exactos del archivo. Uno que no existe se abre vacío y se crea al guardar.
 pub fn read_document(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OpenError } {
@@ -23,7 +26,8 @@ pub fn read_document(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OpenErro
 }
 
 /// Escribe el búfer tal cual: temporal en la misma carpeta, `fsync` y renombrado. Conserva los
-/// permisos y, si `path` es un enlace simbólico, escribe en su destino en vez de sustituirlo.
+/// permisos y, si `path` es un enlace simbólico, escribe en su destino en vez de sustituirlo. Un archivo de
+/// solo lectura no se toca: falla con `EACCES`.
 ///
 /// Si falla, el archivo anterior sigue entero y el temporal se borra. Si el proceso muere a
 /// medias, también sigue entero, pero el temporal puede quedar en la carpeta.
@@ -37,6 +41,8 @@ priv fn replace_file(path: str, buffer: bemd_core.Buffer) needs { std.sys.Fs, st
     // Sin destino claro (un bucle de enlaces) no se escribe: renombrar encima rompería el enlace.
     let target = std.path.resolve(path)?
     let old_mode = regular_file_mode(target)?
+    // Renombrar encima solo pide permiso en la carpeta, así que lo sustituiría sin avisar.
+    if old_mode.is_some() && !can_write(target) { fail std.sys.io_of(std.os.EACCES, target) }
     // Mientras se escribe, nadie más puede leer la copia de un archivo privado.
     let f = std.sys.AtomicFile.create(target, if old_mode.is_some() { 0o600 } else { 0o666 })?
     let staged = try {
@@ -64,6 +70,22 @@ priv fn replace_file(path: str, buffer: bemd_core.Buffer) needs { std.sys.Fs, st
         | std.sys.AtomicCommitError.Rename { error } => .Some(error)
     }
     if failed is .Some(e) { fail e }
+}
+
+/// `target` es una ruta absoluta.
+priv fn can_write(target: str) -> bool needs { std.os.Libc } {
+    let root = try { std.os.DirFd.open_dir("/")? } catch { std.os.Errno { .. } => { return true } }
+    let ok = root.access_bytes(std.bytes.of_str(target), WRITE_ACCESS)
+    std.os.DirFd.close_quiet(move root)
+    ok
+}
+
+/// Por qué no se pudo guardar en `path`, para la barra superior.
+pub fn save_problem(path: str, code: i32) -> str {
+    if code == std.os.EACCES || code == std.os.EROFS {
+        return "No hay permiso para escribir $path. Ctrl+Shift+S lo guarda en otro sitio."
+    }
+    "No se pudo guardar $path (error $code). El archivo anterior sigue intacto."
 }
 
 /// Permisos del archivo, o `.None` si aún no existe. Solo se sustituyen archivos normales:
@@ -127,6 +149,8 @@ pub struct FileTracker {
     pub path: str
     pub state: FileState
     pub autosave_enabled: bool
+    /// Lo que se espera sin teclear antes de autoguardar.
+    pub autosave_delay_ns: u64
     /// Resumen de la última versión del disco que se dio por conocida.
     priv digest: [u8; 32]
     priv stamp: Option<Stamp>
@@ -137,7 +161,7 @@ pub struct FileTracker {
 /// `bytes` es lo que se leyó de `path`, vacío si no existía.
 pub fn FileTracker.new(path: str, bytes: [u8]) -> FileTracker {
     FileTracker {
-        path: path.clone(), state: .Synced, autosave_enabled: false
+        path: path.clone(), state: .Synced, autosave_enabled: false, autosave_delay_ns: AUTOSAVE_DELAY_NS
         digest: std.hash.blake3(bytes), stamp: .None, typed_at: .None
     }
 }
@@ -147,6 +171,12 @@ priv fn digest_of(buffer: bemd_core.Buffer) -> [u8; 32] {
     h.update(buffer.before())
     h.update(buffer.after())
     h.finish()
+}
+
+/// Autoguarda igual que `from`, que seguía otro archivo.
+pub fn FileTracker.copy_autosave(mut t: FileTracker, from: FileTracker) {
+    t.autosave_enabled = from.autosave_enabled
+    t.autosave_delay_ns = from.autosave_delay_ns
 }
 
 /// Apunta que `buffer` acaba de guardarse aquí.
@@ -237,7 +267,7 @@ pub fn FileTracker.typed(mut t: FileTracker, time_ns: u64, unsaved: bool) {
 pub fn FileTracker.autosave_wait(t: FileTracker, now_ns: u64) -> Option<u64> {
     if !t.autosave_enabled || t.state != .Synced { return .None }
     let .Some(at) = t.typed_at else { return .None }
-    let due = at + AUTOSAVE_DELAY_NS
+    let due = at + t.autosave_delay_ns
     .Some(if now_ns >= due { 0 } else { due - now_ns })
 }
 

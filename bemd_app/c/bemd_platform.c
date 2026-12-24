@@ -13,8 +13,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-_Static_assert(sizeof(BpWindow) == 12 && sizeof(BpEvent) == 32, "espejo de ffi.blood");
-_Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 && offsetof(BpEvent, cursor) == 28,
+_Static_assert(sizeof(BpWindow) == 12 && sizeof(BpEvent) == 36, "espejo de ffi.blood");
+_Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 && offsetof(BpEvent, cursor) == 28 &&
+                   offsetof(BpEvent, repeat) == 32,
                "espejo de ffi.blood");
 _Static_assert(BP_EV_DROP_FILE == 10 && BP_EV_GPU_RESET == 11 && BP_EV_DIALOG_OPEN == 12 && BP_EV_DIALOG_SAVE == 13 &&
                    BP_EV_FILE_CHANGED == 14, "constantes EV_* de ffi.blood");
@@ -25,7 +26,12 @@ _Static_assert(BP_SUPER == 16 && BP_IMAGE_PAGE == 1000, "constantes SUPERSCRIPT 
 _Static_assert((int)BP_PAGES <= (int)BP_IMAGE_PAGE, "una franja no se confunde con una imagen");
 
 enum { DESC_CACHE = 48, IMAGE_CACHE = 32, IMAGE_MAX_SIDE = 8192 };
-/* Lo que ocupan entre todas las imágenes decodificadas. La última cargada cabe siempre. */
+/* Cairo no crea imágenes más altas ni más anchas. */
+enum { CAIRO_MAX_SIDE = 32767 };
+/* Una imagen se guarda, como mucho, con este ancho y con los píxeles de un cuadrado de este lado. Limitar también
+ * el alto dejaría ilegible una captura larga. */
+static const double IMAGE_KEEP_SIDE = 1600;
+/* Lo que ocupan entre todas las imágenes decodificadas, salvo que las de un solo fotograma pidan más. */
 static const size_t IMAGE_MAX_BYTES = 256u << 20;
 /* Mesa tarda hasta siete veces más con una subida de entre 0.5 y 1 MB que con la misma a trozos. */
 static const uint32_t UPLOAD_BYTES = 256u << 10;
@@ -53,8 +59,9 @@ typedef struct {
     int32_t id;
     char *path;
     struct stat file; /* para saber si el archivo cambió */
-    cairo_surface_t *pixels;
-    int w, h;
+    cairo_surface_t *pixels; /* NULL si no se pudo leer */
+    const char *why;         /* entonces, el motivo; siempre un texto estático */
+    int w, h;                /* los del archivo; `pixels` puede estar reducida */
     SDL_Texture *texture; /* al tamaño con que se dibujó por última vez; NULL si falta */
     int tw, th;
     uint64_t used;
@@ -78,16 +85,18 @@ static struct {
     uint8_t *pixels;
     size_t pixels_cap;
     uint32_t scratch_w, scratch_h;
+    bool painted; /* la imagen de trabajo tiene lo último que se pidió pintar */
     GString *event_text;
     char error[256];
 } g;
 
 /* Fuera de `g`: se puede cargar una imagen sin ventana. Las primeras `count` están ocupadas. */
 static struct {
-    Image items[IMAGE_CACHE];
-    int count;
+    Image *items;
+    int count, cap;
     int32_t next_id;
     uint64_t clock;
+    uint64_t frame; /* `clock` al empezar el último bp_draw: lo usado después no se descarta */
 } images;
 
 /* Fuera de `g`: también los usan el hilo que vigila y el de los diálogos. */
@@ -102,6 +111,9 @@ static struct {
 
 static const char *const FAMILIES[] = {
     "Noto Serif Display", "Noto Serif", "Adwaita Sans", "JetBrainsMono Nerd Font"};
+enum { BODY_FONT = 1 };
+/* Fuera de `g`: se elige antes de abrir la ventana y dura todo el proceso. NULL: la de FAMILIES. */
+static char *body_family;
 
 static int32_t fail(const char *what, const char *why) {
     SDL_snprintf(g.error, sizeof g.error, "%s: %s", what, why && *why ? why : "sin detalle");
@@ -329,6 +341,7 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
     case SDL_EVENT_KEY_DOWN:
         out->key = key_from_sdl(e->key.key);
         out->mods = mods_from_sdl(e->key.mod);
+        out->repeat = e->key.repeat;
         /* Lo que escribe llega por TEXT_INPUT; aquí solo teclas de control y atajos. */
         if (!out->key || (out->key < 0x100 && !(out->mods & (BP_CTRL | BP_ALT)))) return false;
         out->kind = BP_EV_KEY;
@@ -428,6 +441,7 @@ void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, 
         e.type = SDL_EVENT_KEY_DOWN;
         e.key.windowID = id;
         e.key.down = true;
+        e.key.repeat = mods & BP_REPEAT;
         e.key.key = key_to_sdl(key);
         e.key.mod = (mods & BP_SHIFT ? SDL_KMOD_LSHIFT : 0) | (mods & BP_CTRL ? SDL_KMOD_LCTRL : 0) |
                     (mods & BP_ALT ? SDL_KMOD_LALT : 0);
@@ -580,21 +594,30 @@ int32_t bp_watch_file(const uint8_t *path, size_t len) {
 
 /* ---- composición ---- */
 
+static void drop_descs(void) {
+    for (int i = 0; i < BP_SLOTS; i++) g.slots[i].desc = NULL;
+    for (int i = 0; i < g.ndescs; i++) pango_font_description_free(g.descs[i].desc);
+    g.ndescs = 0;
+}
+
+void bp_set_body_font(const uint8_t *name, size_t len) {
+    drop_descs(); /* apuntan al nombre anterior */
+    for (int i = 0; i < BP_SLOTS; i++) g.slots[i].input_len = 0;
+    g_free(body_family);
+    body_family = len ? g_strndup((const char *)name, len) : NULL;
+}
+
 static Desc *find_desc(uint32_t font, uint32_t flags, float size) {
     uint32_t style = flags & (BP_BOLD | BP_ITALIC);
-    if (font >= SDL_arraysize(FAMILIES)) font = 1;
+    if (font >= SDL_arraysize(FAMILIES)) font = BODY_FONT;
     for (int i = 0; i < g.ndescs; i++) {
         Desc *d = &g.descs[i];
         if (d->font == font && d->style == style && d->size == size) return d;
     }
-    if (g.ndescs == DESC_CACHE) { /* solo pasa tras muchos cambios de tamaño */
-        for (int i = 0; i < BP_SLOTS; i++) g.slots[i].desc = NULL;
-        for (int i = 0; i < g.ndescs; i++) pango_font_description_free(g.descs[i].desc);
-        g.ndescs = 0;
-    }
+    if (g.ndescs == DESC_CACHE) drop_descs(); /* solo pasa tras muchos cambios de tamaño */
     Desc *d = &g.descs[g.ndescs++];
     *d = (Desc){.font = font, .style = style, .size = size, .desc = pango_font_description_new()};
-    pango_font_description_set_family_static(d->desc, FAMILIES[font]);
+    pango_font_description_set_family_static(d->desc, font == BODY_FONT && body_family ? body_family : FAMILIES[font]);
     pango_font_description_set_absolute_size(d->desc, size * PANGO_SCALE);
     pango_font_description_set_weight(d->desc, style & BP_BOLD ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
     pango_font_description_set_style(d->desc, style & BP_ITALIC ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
@@ -726,7 +749,8 @@ uint32_t bp_range_rects(uint32_t slot, uint32_t from, uint32_t to, BpRect *out, 
         PangoLayoutLine *line = it->data;
         int start = pango_layout_line_get_start_index(line), end = start + pango_layout_line_get_length(line);
         if ((int)to <= start) break;
-        if ((int)from >= end && end > start) continue;
+        /* También en las líneas vacías: con un tramo al revés, Pango avisa por stderr. */
+        if ((int)from >= end) continue;
         int *ranges = NULL, n = 0;
         pango_layout_line_get_x_ranges(line, SDL_max((int)from, start), SDL_min((int)to, end), &ranges, &n);
         for (int r = 0; r < n && count < cap; r++) {
@@ -746,26 +770,44 @@ static void source(uint32_t rgba) {
 }
 
 /* Las filas van seguidas, sin relleno: si no, SDL hace otra copia al subirlas a OpenGL ES. */
-static void fit_scratch(uint32_t w, uint32_t h) {
-    if (g.scratch && w == g.scratch_w && h <= g.scratch_h) return;
+static bool fit_scratch(uint32_t w, uint32_t h) {
+    if (g.scratch && w == g.scratch_w && h <= g.scratch_h) return true;
+    if (w > CAIRO_MAX_SIDE || h > CAIRO_MAX_SIDE) return false;
+    size_t need = (size_t)w * h * 4, cap = SDL_max(need, g.pixels_cap);
+    uint8_t *pixels = need > g.pixels_cap ? SDL_aligned_alloc(64, need) : g.pixels;
+    if (!pixels) return false;
+    /* Lo que sobre de una imagen ancha daría una estrecha más alta de lo que admite Cairo. */
+    uint32_t rows = (uint32_t)SDL_min(cap / 4 / w, (size_t)CAIRO_MAX_SIDE);
+    cairo_surface_t *s = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_ARGB32, (int)w, (int)rows, (int)w * 4);
+    cairo_t *cr = cairo_create(s);
+    bool ok = cairo_surface_status(s) == CAIRO_STATUS_SUCCESS && cairo_status(cr) == CAIRO_STATUS_SUCCESS;
+    if (!ok) {
+        cairo_destroy(cr);
+        cairo_surface_destroy(s);
+        if (pixels != g.pixels) SDL_aligned_free(pixels);
+        return false;
+    }
     if (g.cr) cairo_destroy(g.cr);
     if (g.scratch) cairo_surface_destroy(g.scratch);
-    size_t need = (size_t)w * h * 4;
-    if (need > g.pixels_cap) {
-        SDL_aligned_free(g.pixels);
-        g.pixels = SDL_aligned_alloc(64, need);
-        g.pixels_cap = need;
-    }
+    if (pixels != g.pixels) SDL_aligned_free(g.pixels);
+    g.pixels = pixels;
+    g.pixels_cap = cap;
+    g.scratch = s;
+    g.cr = cr;
     g.scratch_w = w;
-    g.scratch_h = (uint32_t)(g.pixels_cap / 4 / w);
-    g.scratch = cairo_image_surface_create_for_data(g.pixels, CAIRO_FORMAT_ARGB32, (int)w, (int)g.scratch_h, (int)w * 4);
-    g.cr = cairo_create(g.scratch);
+    g.scratch_h = rows;
+    return true;
 }
 
 void bp_paint(uint32_t slot, float pad, uint32_t y0, uint32_t w, uint32_t h) {
+    g.painted = false;
     if (!w || !h) return;
     Slot *s = &g.slots[slot % BP_SLOTS];
-    fit_scratch(w, h);
+    if (!fit_scratch(w, h)) {
+        fail("bp_paint", "no hay memoria o la imagen es demasiado grande");
+        return;
+    }
+    g.painted = true;
     cairo_surface_flush(g.scratch);
     memset(g.pixels, 0, (size_t)w * h * 4);
     cairo_surface_mark_dirty(g.scratch);
@@ -812,7 +854,7 @@ int32_t bp_page(uint32_t page, uint32_t w, uint32_t h) {
 }
 
 void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (page >= BP_PAGES || !g.pages[page] || !g.scratch || !w) return;
+    if (page >= BP_PAGES || !g.pages[page] || !g.painted || !w) return;
     cairo_surface_flush(g.scratch);
     const uint8_t *pixels = cairo_image_surface_get_data(g.scratch);
     int stride = cairo_image_surface_get_stride(g.scratch);
@@ -879,14 +921,18 @@ static cairo_surface_t *to_argb(cairo_surface_t *s, int w, int h, cairo_filter_t
     return out;
 }
 
-static cairo_surface_t *decode_png(int fd, const char **why) {
+static cairo_surface_t *decode_png(int fd, int *w, int *h, const char **why) {
     if ((*why = check_png(fd))) return NULL;
     cairo_surface_t *s = cairo_image_surface_create_from_png_stream(read_png, &fd);
     if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
         cairo_format_t format = cairo_image_surface_get_format(s);
-        if (format == CAIRO_FORMAT_ARGB32 || format == CAIRO_FORMAT_RGB24) return s;
-        cairo_surface_t *small = to_argb(s, cairo_image_surface_get_width(s), cairo_image_surface_get_height(s),
-                                         CAIRO_FILTER_NEAREST);
+        *w = cairo_image_surface_get_width(s);
+        *h = cairo_image_surface_get_height(s);
+        double keep = SDL_min(IMAGE_KEEP_SIDE / *w, IMAGE_KEEP_SIDE / sqrt((double)*w * *h));
+        if (keep >= 1 && (format == CAIRO_FORMAT_ARGB32 || format == CAIRO_FORMAT_RGB24)) return s;
+        keep = SDL_min(keep, 1.0);
+        cairo_surface_t *small = to_argb(s, SDL_max((int)(*w * keep), 1), SDL_max((int)(*h * keep), 1),
+                                         keep < 1 ? CAIRO_FILTER_GOOD : CAIRO_FILTER_NEAREST);
         cairo_surface_destroy(s);
         s = small;
     }
@@ -899,7 +945,7 @@ static cairo_surface_t *decode_png(int fd, const char **why) {
 static void drop_image(int i) {
     Image *m = &images.items[i];
     if (m->texture) SDL_DestroyTexture(m->texture);
-    cairo_surface_destroy(m->pixels);
+    if (m->pixels) cairo_surface_destroy(m->pixels);
     g_free(m->path);
     *m = images.items[--images.count];
     images.items[images.count] = (Image){0};
@@ -907,13 +953,18 @@ static void drop_image(int i) {
 
 void bp_image_clear_cache(void) {
     while (images.count) drop_image(images.count - 1);
+    g_free(images.items);
+    images.items = NULL;
+    images.cap = 0;
 }
 
 static size_t image_bytes(cairo_surface_t *s) {
+    if (!s) return 0;
     return (size_t)cairo_image_surface_get_stride(s) * (size_t)cairo_image_surface_get_height(s);
 }
 
-/* Descarta las que llevan más tiempo sin usarse hasta que quepa otra de `need` bytes. */
+/* Descarta las que llevan más tiempo sin usarse hasta que quepa otra de `need` bytes. Si las que quedan son todas
+ * del fotograma en curso, la caché crece: descartar una obligaría a leerla otra vez en cada fotograma. */
 static void make_room(size_t need) {
     while (images.count) {
         size_t total = need;
@@ -922,9 +973,13 @@ static void make_room(size_t need) {
             total += image_bytes(images.items[i].pixels);
             if (images.items[i].used < images.items[oldest].used) oldest = i;
         }
-        if (images.count < IMAGE_CACHE && total <= IMAGE_MAX_BYTES) return;
+        if (images.count < IMAGE_CACHE && total <= IMAGE_MAX_BYTES) break;
+        if (images.items[oldest].used > images.frame) break;
         drop_image(oldest);
     }
+    if (images.count < images.cap) return;
+    images.cap = SDL_max(images.cap * 2, (int)IMAGE_CACHE);
+    images.items = g_renew(Image, images.items, images.cap);
 }
 
 static bool same_file(const struct stat *a, const struct stat *b) {
@@ -943,12 +998,13 @@ static Image *load_image(const char *path, int fd, const char **why) {
         drop_image(i);
         break;
     }
-    cairo_surface_t *s = decode_png(fd, why);
-    if (!s) return NULL;
+    int w = 0, h = 0;
+    cairo_surface_t *s = decode_png(fd, &w, &h, why);
     make_room(image_bytes(s));
     Image *m = &images.items[images.count++];
-    *m = (Image){.id = images.next_id, .path = g_strdup(path), .file = file, .pixels = s,
-                 .w = cairo_image_surface_get_width(s), .h = cairo_image_surface_get_height(s)};
+    *m = (Image){.path = g_strdup(path), .file = file, .pixels = s, .why = *why, .w = w, .h = h, .id = -1};
+    if (!s) return m;
+    m->id = images.next_id;
     images.next_id = images.next_id == INT32_MAX - BP_IMAGE_PAGE ? 0 : images.next_id + 1;
     return m;
 }
@@ -971,6 +1027,7 @@ int32_t bp_image_load(const uint8_t *path, size_t len, uint32_t *out_w, uint32_t
     g_free(file);
     if (!m) return fail("imagen", why);
     m->used = ++images.clock;
+    if (!m->pixels) return fail("imagen", m->why);
     *out_w = (uint32_t)m->w;
     *out_h = (uint32_t)m->h;
     return m->id;
@@ -981,7 +1038,8 @@ int32_t bp_image_load(const uint8_t *path, size_t len, uint32_t *out_w, uint32_t
 static void fit_texture(Image *m, float w, float h) {
     Sint64 most = SDL_GetNumberProperty(SDL_GetRendererProperties(g.renderer), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0);
     if (most <= 0) most = 2048;
-    int tw = (int)SDL_min(SDL_min(w, (float)m->w), (float)most), th = (int)SDL_min(SDL_min(h, (float)m->h), (float)most);
+    int pw = cairo_image_surface_get_width(m->pixels), ph = cairo_image_surface_get_height(m->pixels);
+    int tw = (int)SDL_min(SDL_min(w, (float)pw), (float)most), th = (int)SDL_min(SDL_min(h, (float)ph), (float)most);
     if (m->texture && m->tw == tw && m->th == th) return;
     if (m->texture) SDL_DestroyTexture(m->texture);
     m->texture = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, tw, th);
@@ -1000,7 +1058,7 @@ static void draw_image(int32_t id, SDL_FRect dst) {
     if (!g.renderer || !(dst.w >= 1) || !(dst.h >= 1)) return;
     for (int i = 0; i < images.count; i++) {
         Image *m = &images.items[i];
-        if (m->id != id) continue;
+        if (m->id != id || !m->pixels) continue;
         m->used = ++images.clock;
         fit_texture(m, dst.w, dst.h);
         if (!m->texture) return;
@@ -1021,6 +1079,7 @@ void bp_image_draw(int32_t image_id, float x, float y, float w, float h) {
 void bp_draw(const BpDraw *draws, size_t n, uint32_t clear) {
     SDL_Renderer *r = g.renderer;
     if (!r) return;
+    images.frame = images.clock;
     SDL_SetRenderTarget(r, g.target);
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(r, clear >> 24, clear >> 16 & 255, clear >> 8 & 255, clear & 255);

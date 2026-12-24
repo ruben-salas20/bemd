@@ -393,3 +393,12 @@ test "planificar no pide memoria y mira solo lo cercano" {
     for i in 0..100 { p.update(spans, 900_000.0 + i.to_f32(), 1000.0, i % 2 == 0) }
     assert std.perf.heap_allocs() == before
 }
+
+test "el sitio de una hoja en el atlas se calcula con las franjas que tiene de verdad" {
+    let zone = Rect { y: 0.0, h: 3000.0 }
+    // Diez líneas de 81 px: en una franja de 160 solo cabe una, y cada una ocupa 128 del atlas.
+    let used = 10.0 * ((81 + STEP - 1) / STEP * STEP).to_f32()
+    assert atlas_cost(LeafSpan { top: 0.0, height: 810.0, ready: false }, zone) >= used
+    // Una hoja enorme solo cuenta por lo que asoma, con una franja de más por lado.
+    assert atlas_cost(LeafSpan { top: 0.0 - 50_000.0, height: 100_000.0, ready: false }, zone) < 2.0 * (3000.0 + 2.0 * SLICE_HEIGHT.to_f32())
+}

@@ -711,7 +711,9 @@ test "una selección larga cubre todas las líneas, vacías incluidas" {
         v.render(d, text.len(), "")
         assert v.groups[0].leaves.len() == 1 && v.groups[0].leaves[0].marks.len() == 62
         for r in v.groups[0].leaves[0].marks { assert r.w > 0.0 }
-        assert v.groups[1].leaves[0].marks.len() == 78
+        // El párrafo pasa de 4096 bytes, así que son dos hojas; la primera sola ya pide más de una tanda.
+        assert v.groups[1].leaves.len() == 2 && v.groups[1].leaves[0].marks.len() > MARK_LINES
+        assert v.groups[1].leaves[0].marks.len() + v.groups[1].leaves[1].marks.len() == 78
     }
     let _ = desk.into_inner()
 }
@@ -924,4 +926,126 @@ test "ediciones y cursores al azar: lo visible sale del archivo byte a byte" (se
         }
     }
     let _ = desk.into_inner()
+}
+
+/// Las hojas de `parts` cubren el párrafo exacto, en trozos manejables y sin partir letras.
+priv fn check_paragraph(text: str, body: u64, parts: Vec<Part>) needs { std.test.Asserts } {
+    let at: u64 = 0
+    for i in 0..parts.len() {
+        let p = parts[i]
+        assert p.from == at && p.first == (i == 0) && p.prefix <= p.body && p.body <= p.len
+        assert p.body <= PARAGRAPH_MAX + PARAGRAPH_FEW && text.is_char_boundary(at)
+        // Fuera de `body` solo queda lo que separa las hojas.
+        if i + 1 < parts.len() {
+            let gap = text[at + p.body..at + p.len]
+            assert gap == "" || gap == " " || gap == "\n" || gap == "\r\n"
+        }
+        at += p.len
+    }
+    assert at == text.len() && parts[parts.len() - 1].from + parts[parts.len() - 1].body == body
+}
+
+test "un párrafo de 100 KB se parte en hojas que lo cubren entero" {
+    let spaced = repeated("palabra ñu ", 9000)
+    let lines = repeated("una línea con acentos: áéí\r\n", 3500)
+    let solid = repeated("e\u{301}漢👩‍👩‍👧", 4500)
+    for text in [spaced, lines, solid, repeated("x", 100_000), "${repeated("y", 100_000)}\n\n\n"] {
+        assert text.len() >= 100_000
+        let body = text.trim_end().len()
+        let parts: Vec<Part> = []
+        split_paragraph(text, body, 0, [], mut parts)
+        check_paragraph(text, body, parts)
+        assert parts.len() >= body / PARAGRAPH_MAX && parts.len() <= body / 2000
+        let from: u64 = 0
+        for p in parts {
+            // Ningún corte cae dentro de una letra compuesta.
+            let i = from
+            while i < p.from { i = std.text.next_grapheme_bytes(text, i) }
+            assert i == p.from
+            from = p.from
+        }
+    }
+}
+
+test "teclear en un párrafo enorme solo recompone la hoja del cursor" (seed: u64) {
+    let rng = seed * 7919 + 29
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("${repeated("palabra ñu ", 5000)}\n\nFin.")
+        let v = View.new(920.0, 900.0, 1.0)
+        v.render(d, 30_000, "")
+        let count = v.groups[0].leaves.len()
+        assert count > 10
+        for i in 0..40u64 {
+            v.apply(d.splice(30_000 + i, 0, "x"))
+            sync_leaves(mut v, d)
+            let dirty: u64 = 0
+            for leaf in v.groups[0].leaves { if leaf.dirty { dirty += 1 } }
+            // La primera vez el cursor aún no había entrado en esa hoja.
+            assert v.groups[0].leaves.len() == count && dirty <= if i == 0 { v.groups[0].leaves.len() } else { 1 }
+            v.render(d, 30_001 + i, "")
+            for _ in 0..200 { if !v.prepare(d) { break } }
+        }
+        let pieces = ["x", " ", "\n", "ñ", "👩‍👩‍👧", "\r\n", repeated("z", 3000)]
+        for _ in 0..60 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            let at = bemd_core.floor_boundary(d.buffer, rng / 16 % (d.buffer.len() + 1))
+            let end = bemd_core.floor_boundary(d.buffer, std.num.min(at + rng / 7 % 5 * (rng / 3 % 1500), d.buffer.len()))
+            v.apply(d.splice(at, std.num.max(end, at) - at, pieces[rng / 32 % 7]))
+            v.render(d, bemd_core.floor_boundary(d.buffer, at), "")
+            place(mut v, .None)
+            check_stack(v)
+            let copy = std.bytes.Bytes.new()
+            d.buffer.copy_into(0, d.buffer.len(), mut copy)
+            let text = std.text.from_utf8_lossy(copy)
+            let start: u64 = 0
+            for g in 0..v.groups.len() {
+                let b = d.blocks.get(g)
+                if b.kind is .Paragraph && b.body > PARAGRAPH_MAX {
+                    let parts: Vec<Part> = []
+                    for leaf in v.groups[g].leaves { parts.push(leaf.part) }
+                    check_paragraph("${text[start..start + b.len]}", b.body, parts)
+                }
+                start += b.len
+            }
+        }
+    }
+}
+
+test "copiar en Lectura un párrafo partido en hojas da el texto seguido" {
+    provide { GridShaper, NoPainter } {
+        for (text, want) in [
+            (repeated("palabra ñu ", 1000).trim(), repeated("palabra ñu ", 1000).trim())
+            (repeated("漢字", 2000).trim(), repeated("漢字", 2000).trim())
+            (repeated("uno dos tres\r\n", 900).trim(), repeated("uno dos tres ", 900).trim())
+        ] {
+            let d = bemd_core.Document.from_bytes(text)
+            let v = View.new(920.0, 900.0, 1.0)
+            v.set_mode(.Read)
+            v.render(d, 0, "")
+            assert v.groups[0].leaves.len() > 1
+            assert (std.text.from_utf8_slice(v.plain_text(d, 0, text.len())) ?? "?") == want
+        }
+    }
+}
+
+test "el tamaño del cuerpo va aparte del zoom" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("Uno.\n\nDos.")
+        let v = View.new(920.0, 900.0, 1.0)
+        v.set_body_size(27.0)
+        v.render(d, 0, "")
+        assert v.zoom == 1.0 && v.scale == 1.5 && v.caret_rect().h == 20.0
+        v.set_zoom(2.0)
+        assert v.scale == 3.0
+        // El máximo cuenta los dos juntos: si no, las franjas no cabrían en una textura.
+        v.set_zoom(3.0)
+        assert v.zoom == 2.0
+        v.set_zoom(1.0)
+        assert v.scale == 1.5
+        v.resize(1840.0, 900.0, 2.0)
+        assert v.scale == 3.0
+        let other = View.new(1840.0, 900.0, 2.0)
+        other.copy_prefs(v)
+        assert other.scale == 3.0 && other.zoom == 1.0
+    }
 }

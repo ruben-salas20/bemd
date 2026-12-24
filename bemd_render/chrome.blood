@@ -475,10 +475,10 @@ priv fn first_below(spans: [LeafSpan], y: f32) -> u64 {
 /// Alto de atlas que ocupa, como mucho, lo que la hoja tiene dentro de la zona: sobresale hasta una
 /// franja por cada lado, y cada franja se redondea a `STEP`.
 priv fn atlas_cost(s: LeafSpan, zone: Rect) -> f32 {
-    let from = std.num.max(s.top, zone.y - STRIP_HEIGHT.to_f32())
-    let to = std.num.min(s.top + s.height, zone.y + zone.h + STRIP_HEIGHT.to_f32())
+    let from = std.num.max(s.top, zone.y - SLICE_HEIGHT.to_f32())
+    let to = std.num.min(s.top + s.height, zone.y + zone.h + SLICE_HEIGHT.to_f32())
     let h = std.num.max(to - from, 0.0)
-    // Una franja mide al menos tres cuartos de `STRIP_HEIGHT`, porque no corta líneas.
-    let strips = std.f32.ceil(h / (STRIP_HEIGHT.to_f32() * 0.75))
+    // Una franja no corta líneas: con líneas de algo más de media franja solo cabe una.
+    let strips = std.f32.ceil(h / (SLICE_HEIGHT.to_f32() * 0.5))
     h + strips * STEP.to_f32()
 }

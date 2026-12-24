@@ -319,6 +319,16 @@ priv fn join_cuts(a: Vec<Cut>, b: Vec<Cut>, mut out: Vec<Cut>) {
     }
 }
 
+/// Une en `out` dos hojas del mismo párrafo con lo que las separa, que acaba en `at`: nada, un espacio o un
+/// salto duro. `before` es la primera.
+priv fn push_joint(b: bemd_core.Buffer, at: u64, before: Part, mut out: Vec<u8>) {
+    if before.len == before.body { return }
+    let spaces = out.len() > 1 && out[out.len() - 1] == ' ' && out[out.len() - 2] == ' '
+    let hard = b.byte(at) == '\n' && (spaces || out[out.len() - 1] == '\\')
+    if hard { while out.len() > 0 && out[out.len() - 1] == ' ' { let _ = out.try_pop() } }
+    out.push(if hard { '\n' } else { ' ' })
+}
+
 /// Añade a `out` los bytes visibles `[from, to)` de una hoja compuesta en `text`, con los saltos de
 /// línea del documento y sin los retornos de carro. `start` es donde empieza la hoja.
 priv fn push_plain(text: [u8], map: TextMap, b: bemd_core.Buffer, start: u64, from: u64, to: u64, trim: bool, mut out: Vec<u8>) {

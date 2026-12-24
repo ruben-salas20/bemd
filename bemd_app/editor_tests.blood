@@ -1085,3 +1085,156 @@ test "cambiar los colores de las hojas de detrás deja los píxeles de pintar de
         Platform.close()
     }
 }
+
+/// Una tecla que llega antes de dibujar la anterior.
+priv fn queue(mut e: Editor, kind: u32, key: u32, mods: u32, text: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    Platform.inject(kind, key, mods, text)
+    let ev = Event {}
+    while Platform.next_event(mut ev, 0) == 1 { e.handle(ev) }
+}
+
+test "varias teclas en el mismo fotograma dan lo mismo que de una en una" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("ráfaga", 900, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("hola|")
+        e.render()
+        queue(mut e, EV_KEY, KEY_BACKSPACE, 0, "")
+        queue(mut e, EV_KEY, KEY_PAGE_DOWN, 0, "")
+        assert show_marked(e) == "hol|"
+        e.render()
+
+        e = load_marked("hola|")
+        e.render()
+        queue(mut e, EV_TEXT, 0, 0, " mundo")
+        queue(mut e, EV_KEY, KEY_END, 0, "")
+        queue(mut e, EV_TEXT, 0, 0, "!")
+        assert show_marked(e) == "hola mundo!|"
+        e.render()
+
+        // También si la edición cambia los bloques, y con el cursor movido sin editar.
+        e = load_marked("# Uno\n\nun párrafo|\n\núltimo")
+        e.render()
+        queue(mut e, EV_KEY, KEY_ENTER, 0, "")
+        queue(mut e, EV_KEY, KEY_ENTER, 0, "")
+        queue(mut e, EV_TEXT, 0, 0, "nuevo texto")
+        queue(mut e, EV_KEY, KEY_HOME, 0, "")
+        assert show_marked(e) == "# Uno\n\nun párrafo\n\n|nuevo texto\n\núltimo"
+        queue(mut e, EV_KEY, KEY_DOWN, 0, "")
+        queue(mut e, EV_KEY, KEY_DOWN, 0, "")
+        assert e.selection.head > text_of(e).find("nuevo texto")? + 11
+        // Un clic justo detrás de una edición.
+        e.selection = bemd_core.Selection.at(e.doc.buffer.len())
+        for _ in 0..6 { queue(mut e, EV_KEY, KEY_BACKSPACE, 0, "") }
+        for y in 0..60u64 { let _ = e.view.locate(e.doc, 800.0, (y * 10).to_f32()) }
+        e.render()
+        Platform.close()
+    }
+}
+
+priv fn Editor.type_over(mut e: Editor, text: str) { e.replace(e.selection.start(), e.selection.end() - e.selection.start(), text) }
+
+/// Teclea `events` y devuelve cómo queda tras cada una. Las que tienen texto escriben. Dibuja detrás de las
+/// que diga `draws`; `.None` es detrás de todas.
+priv fn replay(mode: bemd_render.ViewMode, events: Vec<(u32, u32, str)>, draws: Option<Vec<bool>>) -> Vec<str> needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    let text = "# Título\n\nUn *párrafo* con `código`\ny otra línea.\n\n- uno\n- dos\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nFin.\n"
+    let e = Editor.new(text, .None, window_size())
+    e.set_mode(mode)
+    e.render()
+    let out: Vec<str> = []
+    for i in 0..events.len() {
+        if events[i].2.len() > 0 { e.type_over(events[i].2) } else { e.handle(Event { kind: EV_KEY, key: events[i].0, mods: events[i].1 }) }
+        if draws is .None || draws is .Some(on) && on[i] { e.render() }
+        let head = e.selection.head
+        assert head <= e.doc.buffer.len() && bemd_core.floor_boundary(e.doc.buffer, head) == head
+        out.push(show_marked(e))
+    }
+    e.render()
+    out
+}
+
+/// En crudo se ve siempre lo mismo, así que los dos recorridos tienen que coincidir. En Viva, los marcadores
+/// ocultos dependen de lo dibujado: basta con que no falle.
+test "ráfagas de teclas al azar: dibujar entre medias no cambia el resultado" (seed: u64) {
+    let pieces = ["a", "ñ", " ", "**", "\n", "- ", "> ", "e\u{301}", "```\n", "| a |\n|---|\n"]
+    let keys = [KEY_BACKSPACE, KEY_DELETE, KEY_ENTER, KEY_HOME, KEY_END, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_TAB]
+    let rng = std.rand.seeded(seed)
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("ráfagas", 700, 500, 1.0, HIDDEN | OFFSCREEN) == 0
+        let modes: Vec<bemd_render.ViewMode> = [.Split, .Live, .Read]
+        for mode in modes {
+            let events: Vec<(u32, u32, str)> = []
+            let draws: Vec<bool> = []
+            for _ in 0..120 {
+                draws.push(rng.below(6) == 0)
+                if rng.below(3) == 0 {
+                    events.push((0, 0, pieces[rng.below(10)].clone()))
+                } else if rng.below(12) == 0 {
+                    events.push(('z', MOD_CTRL, ""))
+                } else if mode != .Split && rng.below(8) == 0 {
+                    // La página depende del desplazamiento, que se ajusta al dibujar.
+                    events.push((KEY_PAGE_DOWN, 0, ""))
+                } else {
+                    events.push((keys[rng.below(10)], 0, ""))
+                }
+            }
+            let steady = replay(mode, events, .None)
+            let burst = replay(mode, events, .Some(draws))
+            if mode == .Split { for i in 0..events.len() { assert steady[i] == burst[i] } }
+        }
+        Platform.close()
+    }
+}
+
+test "ampliar al 300 % y volver deja la misma imagen" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("zoom", 1200, 800, 1.25, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let e = load_marked("# Uno|\n\nUn **párrafo** con `código`.\n\n1. a\n2. b\n")
+        e.render()
+        let before = snapshot(dir.join("a.png")?)?
+        e.view.set_zoom(3.0)
+        e.render()
+        assert !std.slice.eq(before.view_of(), snapshot(dir.join("b.png")?)?.view_of())
+        tap(mut e, '0', MOD_CTRL)
+        e.view.forget_gpu()
+        e.render()
+        assert std.slice.eq(before.view_of(), snapshot(dir.join("c.png")?)?.view_of())
+
+        // Lo que sobra de una imagen ancha daría una estrecha de más de 32767 filas, que Cairo rechaza.
+        let para = bemd_render.Para { font: bemd_render.SERIF, size: 18.0, line: 30.0, color: 0xffffffff }
+        Platform.shape(bemd_render.SLOT_LABEL, "█", [], para, mut bemd_render.Extent {})
+        assert Platform.page(0, 1000, 1000) == 0
+        Platform.paint(bemd_render.SLOT_LABEL, 0.0, 0, 8000, 1024)
+        for impossible in [false, true] {
+            // Una petición imposible no estropea la siguiente.
+            if impossible {
+                Platform.paint(bemd_render.SLOT_LABEL, 0.0, 0, 40_000, 10)
+                Platform.paint(bemd_render.SLOT_LABEL, 0.0, 0, 10, 40_000)
+                assert last_error().starts_with("bp_paint")
+                Platform.upload(0, 0, 0, 10, 40_000)
+            }
+            Platform.paint(bemd_render.SLOT_LABEL, 0.0, 0, 10, 30)
+            Platform.upload(0, 0, 0, 10, 30)
+            Platform.draw([bemd_render.Draw { page: 0, x: 0.0, y: 0.0, w: 10.0, h: 30.0 }], 0x000000ff)
+            let shown = decode_png(snapshot(dir.join("d.png")?)?)?
+            assert color_at(shown, 4, 15) == 0xffffffff
+        }
+        Platform.close()
+    }
+}
+
+test "seleccionar por debajo de líneas vacías solo mide las seleccionadas" {
+    provide { Platform, PangoShaper } {
+        assert Platform.open("vacías", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let para = bemd_render.Para { font: bemd_render.MONO, size: 14.0, line: 20.0 }
+        let _ = bemd_render.Shaper.shape(bemd_render.SLOT_LEAF, "a\n\n\nbcd\n\nf", [], para)
+        let out: Vec<bemd_render.Rect> = []
+        bemd_render.Shaper.range_rects(bemd_render.SLOT_LEAF, 5, 7, mut out)
+        assert out.len() == 1 && out[0].y == 60.0 && out[0].x > 0.0 && out[0].w > 0.0
+        out.clear()
+        bemd_render.Shaper.range_rects(bemd_render.SLOT_LEAF, 0, 10, mut out)
+        assert out.len() == 3 && out[1].y == 60.0 && out[2].y == 100.0
+        Platform.close()
+    }
+}
