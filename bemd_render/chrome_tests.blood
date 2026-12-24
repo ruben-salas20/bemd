@@ -4,6 +4,12 @@ priv fn layout(width: f32, height: f32, scale: f32) -> ChromeLayout { ChromeLayo
 
 priv fn zen(width: f32, height: f32, scale: f32) -> ChromeLayout { ChromeLayout.new(width, height, scale, ChromeParts { zen: true }) }
 
+priv fn with_buttons(width: f32, height: f32, scale: f32) -> ChromeLayout {
+    ChromeLayout.new(width, height, scale, ChromeParts { toolbar: true })
+}
+
+const ALL_BUTTONS: [ChromeAction; 7] = [.ToggleSidebar, .OpenFile, .OpenFolder, .Save, .CycleMode, .Search, .Help]
+
 /// Ninguna barra real mide 0, así que las comprobaciones fallan si no hay.
 const NO_BAR: Draw = Draw { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
@@ -311,6 +317,161 @@ test "cada texto se coloca centrado en su barra y se recorta si no cabe" {
     assert cut.w == c.label(.Path).band.w + 12.0 && cut.sx == 900.0 - cut.w
     let position = c.label(.Position).draw(long, 1.0)
     assert position.sx == 0.0 && position.x + position.w - 6.0 <= c.label(.Stats).band.x
+}
+
+/// Los botones visibles van de izquierda a derecha sin pisarse, ni entre ellos ni con la ruta o el
+/// aviso, y cada punto de la barra es de uno o de ninguno.
+priv fn check_buttons(c: Chrome, l: ChromeLayout) {
+    let path = if c.label(.Notice).text.len() > 0 { c.label(.Notice).band } else { c.label(.Path).band }
+    let end: f32 = 0.0
+    for a in ALL_BUTTONS {
+        let r = c.button(a)
+        if r.w == 0.0 { continue }
+        assert r.x >= end && r.x + r.w <= l.width && r.y == 0.0 && r.h == l.top.h
+        assert r.x + r.w < path.x || r.x > path.x + path.w
+        assert c.hit_action(r.x, 0.0) == a && c.hit_action(r.x + r.w - 1.0, r.h - 1.0) == a
+        assert c.hit_action(r.x + r.w / 2.0, r.h) == .None
+        end = r.x + r.w
+    }
+    assert c.hit_action(path.x, 5.0) == .None && c.hit_action(path.x + path.w, 5.0) == .None
+}
+
+test "cada botón responde en su sitio y ninguno pisa a otro ni a la ruta" {
+    let c = Chrome.new()
+    c.set_file("/home/alguien/notas/${std.text.repeat("carpeta/", 20)}hemostasia.md", true)
+    assert c.hit_action(20.0, 18.0) == .None
+    for (width, height) in [(1536.0f32, 960.0f32), (800.0f32, 600.0f32)] {
+        for scale in [1.0f32, 1.25] {
+            let l = with_buttons(width * scale, height * scale, scale)
+            c.update(l, DocStats.new())
+            for a in ALL_BUTTONS {
+                let r = c.button(a)
+                assert r.w >= 28.0 * scale
+                assert c.hit_action(r.x + r.w / 2.0, r.y + r.h / 2.0) == a
+            }
+            check_buttons(c, l)
+        }
+    }
+    let l = with_buttons(1536.0, 960.0, 1.0)
+    c.update(l, DocStats.new())
+    // La ruta no se mueve de su columna si los botones caben en el margen.
+    assert c.label(.Path).band.x == l.page.x
+    assert shown_text(c, .Open) == "Abrir" && shown_text(c, .Folder) == "Carpeta" && shown_text(c, .Save) == "Guardar"
+    assert shown_text(c, .Mode) == "Viva" && shown_text(c, .Find) == "Buscar" && shown_text(c, .Keys) == "?"
+    // La barra inferior sigue como estaba.
+    assert shown_text(c, .Help) == "F1 atajos" && c.hit_help(1500.0, 940.0)
+    assert c.hit_action(1500.0, 940.0) == .None
+}
+
+test "sin botones o en modo zen ningún punto de la barra hace nada" {
+    let c = Chrome.new()
+    c.set_file("/tmp/notas.md", true)
+    for notice in ["", "Guardado."] {
+        c.set_notice(notice, false)
+        for parts in [ChromeParts { toolbar: true, zen: true }, ChromeParts {}] {
+            // Los de antes no pueden quedarse.
+            c.update(with_buttons(1536.0, 960.0, 1.0), DocStats.new())
+            assert c.hit_action(20.0, 18.0) == .ToggleSidebar
+            c.update(ChromeLayout.new(1536.0, 960.0, 1.0, parts), DocStats.new())
+            for x in 0..1536u32 { assert c.hit_action(x.to_f32(), 18.0) == .None }
+            for slot in [ChromeSlot.Open, ChromeSlot.Folder, ChromeSlot.Save, ChromeSlot.Find, ChromeSlot.Keys] { assert shown_text(c, slot) == "" }
+        }
+    }
+}
+
+test "al estrechar la ventana los botones se esconden por orden y la ruta conserva su sitio" {
+    let c = Chrome.new()
+    for scale in [1.0f32, 1.25] {
+        for index in [false, true] {
+            let shown: u64 = 7
+            for step in 0..190u64 {
+                let width = std.f32.round((1600.0 - step.to_f32() * 7.0) * scale)
+                let l = ChromeLayout.new(width, 600.0, scale, ChromeParts { index, toolbar: true })
+                c.update(l, DocStats.new())
+                check_buttons(c, l)
+                let now: u64 = 0
+                for a in ALL_BUTTONS { if c.button(a).w > 0.0 { now += 1 } }
+                assert now <= shown
+                shown = now
+                assert c.label(.Path).band.w >= 160.0 * scale
+                if width >= 600.0 * scale { assert now == 7 }
+                if width >= 360.0 * scale { assert c.button(.Save).w > 0.0 && c.button(.CycleMode).w > 0.0 }
+            }
+            assert shown < 7
+        }
+    }
+    // Sin sitio para nada, tampoco se sale ni se pisa.
+    c.update(with_buttons(60.0, 200.0, 1.0), DocStats.new())
+    for a in ALL_BUTTONS { assert c.button(a).w == 0.0 }
+}
+
+test "un aviso largo gana el sitio de los botones menos útiles, nunca el de Guardar" {
+    let c = Chrome.new()
+    c.set_file("/tmp/notas.md", true)
+    let l = with_buttons(800.0, 600.0, 1.0)
+    c.set_notice("Guardado.", false)
+    c.update(l, DocStats.new())
+    check_buttons(c, l)
+    for a in ALL_BUTTONS { assert c.button(a).w > 0.0 }
+    let short = c.label(.Notice).band.w
+    c.set_notice("Otro programa cambió este archivo. Alt+M: conservar lo mío. Alt+D: cargar lo del disco.", true)
+    c.update(l, DocStats.new())
+    check_buttons(c, l)
+    assert c.label(.Notice).band.w > short && c.button(.OpenFolder).w == 0.0
+    assert c.button(.Save).w > 0.0 && c.button(.CycleMode).w > 0.0
+}
+
+test "solo Guardar lleva acento, y solo con cambios sin guardar" {
+    let c = Chrome.new()
+    let l = with_buttons(1536.0, 960.0, 1.0)
+    c.set_file("/tmp/notas.md", false)
+    c.update(l, DocStats.new())
+    let saved = c.label(.Save).band
+    assert shown_text(c, .Drop) == ""
+    for x in c.labels { assert x.para.color == if x.slot is .Mode { HUESO } else if x.slot is .Drop { ARTERIAL } else { CENIZA } }
+
+    c.set_file("/tmp/notas.md", true)
+    c.update(l, DocStats.new())
+    let drop = c.label(.Drop).band
+    let button = c.button(.Save)
+    assert c.label(.Save).para.color == ARTERIAL && shown_text(c, .Drop) == "\u{f043}"
+    assert c.label(.Save).band == saved && saved.x + saved.w <= drop.x && drop.x + drop.w <= button.x + button.w
+    for x in c.labels { if x.para.color == ARTERIAL { assert x.slot is .Save | .Drop } }
+    // Dos barras, las tres rayas del panel lateral y los dos separadores.
+    assert c.draws.len() == 7
+    let marks: u64 = 0
+    for d in c.draws { if d.color == LINEA { marks += 1 } else { assert d.color == VACIO || d.color == CENIZA } }
+    assert marks == 2
+
+    // Sin botones vuelve todo a como estaba.
+    c.update(layout(1536.0, 960.0, 1.0), DocStats.new())
+    assert c.label(.Mode).para.color == CENIZA && !c.label(.Mode).centered && c.draws.len() == 2
+}
+
+test "el texto de un botón queda centrado y el modo no mueve a los demás" {
+    let c = Chrome.new()
+    let l = with_buttons(1536.0, 960.0, 1.0)
+    c.update(l, DocStats.new())
+    let open = c.button(.OpenFile)
+    let d = c.label(.Open).draw(Strip { page: 1, y: 64, w: 40, h: 18, id: 1 }, 1.0)
+    assert d.x - open.x == open.x + open.w - d.x - d.w && d.y == 9.0 && d.sx == 0.0
+    let mode = c.button(.CycleMode)
+    for (m, name) in [(ChromeMode.Read, "Lectura"), (ChromeMode.Split, "Doble")] {
+        c.mode = m
+        c.update(l, DocStats.new())
+        assert shown_text(c, .Mode) == name && c.button(.CycleMode) == mode
+    }
+}
+
+test "volver a dibujar los botones no pide memoria" {
+    let c = Chrome.new()
+    c.set_file("/home/alguien/notas/2026/hemostasia.md", true)
+    let l = with_buttons(1000.0, 800.0, 1.25)
+    let s = DocStats.new()
+    c.update(l, s)
+    let before = std.perf.heap_allocs()
+    for _ in 0..20u32 { c.update(l, s) }
+    assert std.perf.heap_allocs() == before
 }
 
 /// Hojas de 100 px pegadas, ninguna lista.
