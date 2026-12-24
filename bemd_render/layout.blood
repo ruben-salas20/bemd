@@ -250,15 +250,18 @@ pub struct Fragments {
     priv owner: Vec<u32>
     /// Fragmentos sin cerrar todavía.
     priv stack: Vec<u32>
+    /// Bytes de `[!NOTE]` si la hoja abre un callout, o 0. Su fragmento es el último de `items`.
+    priv callout: u64
 }
 
-pub fn Fragments.new() -> Fragments { Fragments { items: [], owner: [], stack: [] } }
+pub fn Fragments.new() -> Fragments { Fragments { items: [], owner: [], stack: [], callout: 0 } }
 
 /// Empareja los marcadores de `spans`, que son los tramos de `text`.
 pub fn Fragments.read(mut f: Fragments, text: [u8], spans: Vec<bemd_core.InlineSpan>) {
     f.items.clear()
     f.owner.clear()
     f.stack.clear()
+    f.callout = 0
     // Dentro de código o de `<...>` no hay más marcadores: el siguiente es el cierre.
     let sealed = false
     let bold: u32 = 0
@@ -365,6 +368,7 @@ pub fn Fragments.differ(f: Fragments, open: bool, lo: u64, hi: u64) -> bool {
 
 /// Los marcadores que no se enseñan, en orden.
 pub fn Fragments.hidden(f: Fragments, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Cut>) {
+    if f.callout_header_hidden() { out.push(Cut { at: 0, len: f.callout, inline: true }) }
     for i in 0..spans.len() {
         if f.owner[i] == NO_FRAGMENT { continue }
         let x = f.items[f.owner[i].to_u64()]
@@ -372,6 +376,42 @@ pub fn Fragments.hidden(f: Fragments, spans: Vec<bemd_core.InlineSpan>, mut out:
             out.push(Cut { at: spans[i].start.to_u64(), len: (spans[i].end - spans[i].start).to_u64(), inline: true })
         }
     }
+}
+
+// ---- Callouts y tareas ----
+
+/// Bytes de la línea `[!NOTE]` que abre un callout, sin su salto, o 0. `text` es la hoja que abre el
+/// bloque, ya sin el `> ` de cada línea.
+pub fn callout_tag_len(text: [u8]) -> u64 {
+    if text.len() < 4 { return 0 }
+    let at: u64 = 0
+    let end = std.bytes.next_line(text, mut at)
+    if end < 4 || text[0] != '[' || text[1] != '!' { return 0 }
+    let close = std.bytes.find_byte(text, 0, end, ']')
+    if close == end || skip_spaces(text, close + 1, end) != end { 0 } else { end }
+}
+
+/// Añade la línea `[!NOTE]` como un fragmento más, para que `reveal`, `differ` y `hidden` la traten
+/// igual: se ve si la toca el cursor. Va detrás de `read` y solo en la hoja que abre un callout.
+///
+/// Se oculta su texto, no su salto: en esa línea se dibuja la cabecera, y el cuerpo no se mueve
+/// al entrar.
+pub fn Fragments.add_callout_tag(mut f: Fragments, text: [u8]) {
+    f.callout = callout_tag_len(text)
+    if f.callout == 0 { return }
+    f.items.push(Fragment { from: 0, open: 0, close: f.callout, to: f.callout, style: 0, glyph: '!', shown: false })
+}
+
+/// La línea `[!NOTE]` está oculta y en su sitio va la cabecera dibujada.
+pub fn Fragments.callout_header_hidden(f: Fragments) -> bool { f.callout > 0 && !f.items[f.items.len() - 1].shown }
+
+/// Lo que cuelga en el margen junto a la hoja del cursor: `prefix`, sus bytes ocultos, sin espacios
+/// en los bordes. Nada en una tarea: la casilla dibujada ya es su marcador.
+pub fn gutter_marker(prefix: [u8]) -> [u8] {
+    if task_checkbox(prefix).is_some() { return prefix[0..0] }
+    let to = prefix.len()
+    while to > 0 && is_blank(prefix[to - 1]) { to -= 1 }
+    prefix[skip_spaces(prefix, 0, to)..to]
 }
 
 /// Marcadores y estilos de una hoja. `InlineScanner` solo ve las vallas que siguen a un `>` o a

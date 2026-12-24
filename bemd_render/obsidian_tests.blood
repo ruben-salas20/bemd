@@ -1,0 +1,140 @@
+/// Tareas, callouts y bloques de código como los enseña Obsidian: sin su Markdown a la vista.
+namespace bemd_render
+
+/// Compone la hoja que abre `text` como hace la vista viva. `caret`, si lo hay, cuenta desde el
+/// principio de la hoja. Devuelve lo que se ve y su mapa.
+priv fn composed(text: str, caret: Option<u64>) -> (str, TextMap, bool) {
+    let block = bemd_core.Document.from_bytes(text).blocks.get(0)
+    let levels: Vec<u64> = []
+    let parts: Vec<Part> = []
+    if block.kind is .List { split_list(text, block.body, mut levels, mut parts) } else { split_lines(block.kind, text, block.body, [], mut parts) }
+    let part = parts[0]
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text[part.prefix..part.body])
+    let lines: Vec<Cut> = []
+    hide_line_starts(block.kind, part.margin.to_u64(), mut bytes, mut lines)
+    let scanner = bemd_core.InlineScanner.new()
+    let piece: Vec<bemd_core.InlineSpan> = []
+    let spans: Vec<bemd_core.InlineSpan> = []
+    scan_leaf(block.kind, mut scanner, bytes, mut piece, mut spans)
+    let f = Fragments.new()
+    f.read(bytes, spans)
+    if block.kind is .Callout { .. } { f.add_callout_tag(bytes) }
+    let at = (caret ?? 0).saturating_sub(part.prefix)
+    f.reveal(TextMap { shown: bytes.len(), cuts: lines.clone() }, caret.is_some(), at, at)
+    let hide: Vec<Cut> = []
+    f.hidden(spans, mut hide)
+    let map = TextMap { hidden: part.prefix }
+    merge_cuts(lines, hide, mut map.cuts)
+    fold_text(hide, mut bytes)
+    map.shown = bytes.len()
+    (std.text.from_utf8_lossy(bytes), map, f.callout_header_hidden())
+}
+
+/// Pulsar en cada letra visible da su byte del archivo, y ese byte se dibuja donde se pulsó.
+priv fn check_map(source: str, seen: str, map: TextMap) needs { std.test.Asserts } {
+    for i in 0..seen.len() {
+        if seen.byte(i) == '\n' { continue }
+        let at = map.to_source(i)
+        assert source.byte(at) == seen.byte(i)
+        assert map.to_visible(at) == i
+    }
+}
+
+test "una tarea no repite su marcador en el margen" {
+    for prefix in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "+ [x] ", "1. [ ] ", "12) [x] ", "  - [ ] "] { assert gutter_marker(prefix).len() == 0 }
+    for (prefix, want) in [("- ", "-"), ("  * ", "*"), ("1. ", "1."), ("## ", "##"), ("> ", ">"), ("    ", ""), ("", ""), ("- [y] ", "- [y]")] {
+        assert (std.text.from_utf8_slice(gutter_marker(prefix)) ?? "?") == want
+    }
+}
+
+test "de una tarea solo se ve el texto, y cada letra es su byte" {
+    for (text, prefix) in [("- [ ] Medir **ya**", 6u64), ("- [x] Texto", 6), ("- [X] ñu", 6), ("* [ ] a", 6), ("1. [ ] a", 7), ("- [x] uno\n  dos", 6)] {
+        for caret in prefix..text.len() + 1 {
+            let (seen, map, _) = composed(text, .Some(caret))
+            assert !seen.contains("[") && map.hidden == prefix
+            check_map(text, seen, map)
+        }
+        let (_, map, _) = composed(text, .None)
+        assert map.to_source(0) == prefix && map.to_visible(prefix) == 0
+    }
+    assert composed("- [x] Texto", .Some(6)).0 == "Texto"
+}
+
+test "escribir y borrar al principio de una tarea toca los bytes justos" {
+    let d = bemd_core.Document.from_bytes("- [x] Texto")
+    d.splice(composed("- [x] Texto", .Some(6)).1.to_source(0), 0, "á")
+    let bytes = std.bytes.Bytes.new()
+    d.buffer.copy_into(0, d.buffer.len(), mut bytes)
+    assert (bytes.to_str() ?? "") == "- [x] áTexto"
+    // Sin el espacio deja de ser una tarea: vuelven los corchetes y el guion.
+    let (seen, map, _) = composed("- [x]Texto", .Some(5))
+    assert seen == "[x]Texto" && map.hidden == 2 && gutter_marker("- ").len() == 1
+    check_map("- [x]Texto", seen, map)
+}
+
+test "la línea del tipo de un callout solo se ve con el cursor en ella" {
+    let text = "> [!NOTE]\n> El **archivo** es\n> sagrado"
+    //          0 2      9 10 12
+    for caret in 0..text.len() + 1 {
+        let (seen, map, hidden) = composed(text, .Some(caret))
+        assert hidden == (caret > 9)
+        assert seen.starts_with(if hidden { "\nEl " } else { "[!NOTE]\nEl " })
+        check_map(text, seen, map)
+    }
+    let (seen, map, hidden) = composed(text, .None)
+    assert hidden && seen == "\nEl archivo es\nsagrado"
+    check_map(text, seen, map)
+    // Pulsar la primera letra del cuerpo da su byte; pulsar la cabecera, el final de `[!NOTE]`.
+    assert map.to_source(1) == 12 && map.to_source(0) == 9
+}
+
+test "todos los tipos de callout, con retornos de carro, espacios o sin cuerpo" {
+    for tone in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION", "note"] {
+        for text in ["> [!$tone]\n> x", ">[!$tone]  \r\n> x", "> [!$tone]"] {
+            let (seen, map, hidden) = composed(text, .None)
+            assert hidden && !seen.contains("!")
+            check_map(text, seen, map)
+            assert composed(text, .Some(4)).0.starts_with("[!$tone]")
+        }
+    }
+    for text in ["", "x", "[!NOTE", "[!NOTE] x", "[NOTE]", "x\n[!NOTE]"] { assert callout_tag_len(text) == 0 }
+    // Una cita normal no tiene cabecera.
+    assert !composed("> a\n> b", .None).2
+}
+
+test "moverse dentro de un callout avisa de que su cabecera cambia" {
+    let f = Fragments.new()
+    f.read("[!TIP]\nx", [])
+    f.add_callout_tag("[!TIP]\nx")
+    f.reveal(TextMap { shown: 8 }, true, 7, 7)
+    assert f.callout_header_hidden() && !f.differ(true, 8, 8) && f.differ(true, 6, 6)
+    f.reveal(TextMap { shown: 8 }, true, 6, 6)
+    assert !f.callout_header_hidden() && f.differ(true, 7, 7)
+    f.read("x", [])
+    assert !f.callout_header_hidden() && f.items.len() == 0
+}
+
+/// Alto del panel del código que abre `text`, con el cursor en `caret`.
+priv fn panel_height(text: str, caret: u64) -> f32 {
+    provide { GridShaper, NoPainter } {
+        let v = View.new(920.0, 3000.0, 1.0)
+        v.render(bemd_core.Document.from_bytes(text), caret, "")
+        boxes(v, SUPERFICIE)[0].h
+    }
+}
+
+test "el panel del código no crece con las líneas vacías que siguen a la valla de cierre" {
+    let closed = "```\nx\n```"
+    let height = panel_height(closed, 9)
+    for n in 1..6u64 {
+        for tail in ["", "\nFin."] {
+            let text = "$closed${std.text.repeat("\n", n)}$tail"
+            // Una sola línea vacía ante otro bloque sigue siendo del código.
+            if n == 1 && tail.len() > 0 { continue }
+            for caret in 10..9 + n + 1 { assert panel_height(text, caret) == height }
+        }
+    }
+    // Dentro sí crece.
+    assert panel_height("```\nx\n\n```", 6) > height
+}

@@ -90,7 +90,7 @@ priv fn agrees(d: Document) -> bool {
             let first = d.blocks.find(at)
             let last = d.blocks.find(at + b.len - 1)
             if first.index != i || first.start != at || last.index != i || last.start != at { return false }
-        } else if d.buffer.len() > 0 { return false }
+        } else if d.buffer.len() > 0 && (b.kind != .Blank || i == 0 || i + 1 < full.len() || full.get(i - 1).kind != .Code) { return false }
         at += b.len
     }
     let end = d.blocks.find(at)
@@ -111,7 +111,7 @@ test "los callouts de GitHub van solos en la primera línea" {
 }
 
 test "vallas, tablas, listas y citas" {
-    assert shape("~~~yaml\n```\n\n---\n~~~\n") == "C"
+    assert shape("~~~yaml\n```\n\n---\n~~~\n") == "C_"
     assert shape("````md\n```\n````\nfin\n") == "CP"
     assert shape("```\nsin cerrar\n\n# no\n") == "C"
     assert shape("a | b\n--|--\n1 | 2\n\nfin\n") == "TP"
@@ -257,4 +257,55 @@ test "analizar por ventana equivale a analizar todo" (seed: u64) {
         let edited = d.blocks.find(at).index
         assert change.first <= edited && (edited < change.first + change.added || at == d.buffer.len())
     }
+}
+
+test "encuentra la valla que cierra un bloque de código" {
+    for (text, want) in [
+        ("```blood\ncode\n```", 14u64), ("```\n```", 4), ("```\nx\n```\n\n \n", 6), ("~~~\n```\n~~~~  ", 8), ("````\n```\n````\n", 9),
+        ("  ```\nx\n   ```", 8), ("```\r\nx\r\n```\r\n", 8),
+    ] {
+        assert code_closing_fence_start(text) == .Some(want)
+        assert is_closed_code_fence(text)
+    }
+    for text in ["", "```", "```\n", "```\nx", "```\nx\n``", "````\nx\n```", "```\nx\n~~~", "```\nx\n    ```", "```\nx\n``` y", "    x\n    ```", "```a`\nx\n```", "x\n```"] {
+        assert code_closing_fence_start(text) == .None
+    }
+}
+
+test "las líneas que siguen a una valla de cierre no son del bloque de código" {
+    assert kinds("```\nx\n```") == "código:0/9/9"
+    // El cursor detrás del salto final ya está en otro bloque, aunque mida 0.
+    assert kinds("```\nx\n```\n") == "código:0/9/10 vacío:0/0/0"
+    assert kinds("```\nx\n```\n\n\n") == "código:0/9/10 vacío:0/0/2"
+    assert kinds("```\r\nx\r\n```\r\n\r\n") == "código:0/11/13 vacío:0/0/2"
+    assert kinds("```\nx\n```\n  ") == "código:0/9/10 vacío:0/0/2"
+    assert kinds("```\nx\n```\ny") == "código:0/9/10 p:0/1/1"
+    // Una sola línea vacía es la separación normal; con más, forman un bloque.
+    assert kinds("```\nx\n```\n\ny") == "código:0/9/11 p:0/1/1"
+    assert kinds("```\nx\n```\n\n\ny") == "código:0/9/10 vacío:0/0/2 p:0/1/1"
+    // Sin cerrar, las líneas vacías son código.
+    assert shape("```\nx\n\n\n") == "C"
+    assert shape("```\nx\n~~~\n\n") == "C"
+    assert shape("    x\n\n\n") == "C"
+}
+
+test "Enter detrás de la valla de cierre no agranda el código" {
+    for tail in ["", "\n", "\n\nFin.\n"] {
+        let d = Document.from_bytes("```blood\ncode\n```$tail")
+        let at: u64 = 17
+        for _ in 0..5 {
+            d.splice(at, 0, "\n")
+            at += 1
+            assert agrees(d)
+            let code = d.blocks.get(0)
+            assert code.kind == .Code && code.body == 17 && code.len == 18
+            assert d.blocks.get(d.blocks.find(at).index).kind == .Blank
+        }
+        d.splice(at, 0, "y")
+        assert agrees(d) && d.blocks.get(d.blocks.find(at).index).kind == .Paragraph
+    }
+    // Delante de la valla sí es código.
+    let d = Document.from_bytes("```blood\ncode\n```\n")
+    d.splice(14, 0, "\n")
+    assert agrees(d) && d.blocks.get(0).body == 18
 }
