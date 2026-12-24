@@ -88,6 +88,8 @@ static struct {
     uint32_t scratch_w, scratch_h;
     bool painted; /* la imagen de trabajo tiene lo último que se pidió pintar */
     GString *event_text;
+    BpEvent wheel; /* sale justo después del BP_EV_MOUSE_MOVE que da su posición */
+    bool wheel_waiting;
     char error[256];
 } g;
 
@@ -370,10 +372,14 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
         out->y = e->motion.y * d;
         return true;
     case SDL_EVENT_MOUSE_WHEEL:
-        out->kind = BP_EV_WHEEL;
-        out->mods = mods_from_sdl(SDL_GetModState());
-        out->x = e->wheel.x;
-        out->y = e->wheel.y;
+        /* En la rueda, x e y son el desplazamiento, y los movimientos sin botón se descartan arriba para
+           no despertar a la aplicación. Sin este movimiento previo no se sabría sobre qué panel gira. */
+        g.wheel = (BpEvent){.kind = BP_EV_WHEEL, .mods = mods_from_sdl(SDL_GetModState()),
+                            .x = e->wheel.x, .y = e->wheel.y, .cursor = -1};
+        g.wheel_waiting = true;
+        out->kind = BP_EV_MOUSE_MOVE;
+        out->x = e->wheel.mouse_x * d;
+        out->y = e->wheel.mouse_y * d;
         return true;
     case SDL_EVENT_DROP_FILE: out->kind = BP_EV_DROP_FILE; set_text(out, e->drop.data); return true;
     case SDL_EVENT_RENDER_TARGETS_RESET:
@@ -387,6 +393,11 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
 }
 
 int32_t bp_next_event(BpEvent *out, int32_t timeout_ms) {
+    if (g.wheel_waiting) {
+        g.wheel_waiting = false;
+        *out = g.wheel;
+        return 1;
+    }
     SDL_Event e;
     Uint64 deadline = timeout_ms > 0 ? SDL_GetTicks() + (Uint64)timeout_ms : 0;
     for (;;) {

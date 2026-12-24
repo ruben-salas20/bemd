@@ -291,8 +291,7 @@ pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Head
     s.count = headings.len()
     let k = l.scale
     s.row = std.f32.round(SIDEBAR_ROW * k)
-    // Sin sitio para una fila no hay a dónde desplazar la lista.
-    if s.area.w <= 0.0 || s.area.h < s.row {
+    if s.area.w <= 0.0 || s.area.h <= 0.0 {
         s.area = Rect {}
         s.followed = .None
         return
@@ -301,7 +300,8 @@ pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Head
         s.followed = active
         if active is .Some(i) {
             let top = i.to_f32() * s.row
-            s.scroll = std.num.clamp(s.scroll, std.num.max(top + s.row - s.area.h, 0.0), top)
+            // Si no cabe una fila entera, se ve su parte de arriba.
+            s.scroll = std.num.clamp(s.scroll, std.num.clamp(top + s.row - s.area.h, 0.0, top), top)
         }
     }
     s.scroll_by(0.0)
