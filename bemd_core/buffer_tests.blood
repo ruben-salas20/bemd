@@ -15,6 +15,43 @@ test "abrir y volver a leer deja los bytes idénticos" {
     assert std.slice.eq(out.view_of(), raw)
 }
 
+test "escribir algo y borrarlo devuelve el hash y los bytes guardados" {
+    let disk: [u8] = "# ñandú\r\n\nuno dos\n"
+    let b = Buffer.from_bytes(disk)
+    let saved = b.content_hash()
+    assert saved == std.hash.fnv1a(disk) && b.equals_bytes(disk)
+    // En cada sitio, para que el hueco pase por todas partes.
+    for at in 0..=disk.len() {
+        if !b.is_char_boundary(at) { continue }
+        b.splice(at, 0, "xé")
+        assert b.content_hash() != saved && !b.equals_bytes(disk)
+        b.splice(at, 3, "")
+        assert b.content_hash() == saved && b.equals_bytes(disk)
+    }
+    // Cambiar una letra por otra no cambia la longitud.
+    b.splice(disk.len() - 2, 1, "z")
+    assert b.len() == disk.len() && b.content_hash() != saved && !b.equals_bytes(disk)
+    b.splice(disk.len() - 2, 1, "s")
+    assert b.content_hash() == saved && b.equals_bytes(disk)
+}
+
+test "comparar distingue el vacío, un prefijo y un texto más largo" {
+    let b = Buffer.new()
+    assert b.equals_bytes("") && !b.equals_bytes("a") && b.content_hash() == std.hash.fnv1a("")
+    b.splice(0, 0, "abc")
+    assert b.equals_bytes("abc") && !b.equals_bytes("ab") && !b.equals_bytes("abcd") && !b.equals_bytes("")
+}
+
+test "el hash y la comparación no piden memoria" {
+    let text = std.text.repeat("línea\n", 20_000)
+    let b = Buffer.from_bytes(text)
+    b.splice(text.len() / 7 * 3, 0, "")
+    assert unchanged(b, text)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unchanged(b: Buffer, text: [u8]) -> bool { b.equals_bytes(text) && b.content_hash() == std.hash.fnv1a(text) }
+
 test "editar en cualquier sitio equivale a editar un vector" (seed: u64) {
     let rng = seed * 2 + 1
     let b = Buffer.from_bytes("sangre")

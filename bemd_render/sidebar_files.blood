@@ -11,6 +11,8 @@ const FOLDER_BUTTON_HEIGHT: f32 = 28.0
 const FOLDER_BUTTON_GAP: f32 = 8.0
 const FOLDER_SHORTCUT_WIDTH: f32 = 76.0
 const FOLDER_NAME_HEIGHT: f32 = 24.0
+/// Sitio de la flecha de una carpeta. Es un paso de sangría: su nombre queda a la altura de su contenido.
+const ARROW_WIDTH: f32 = SIDEBAR_STEP
 
 @derive(Copy, Eq, Show)
 pub enum SidebarTab { Outline, Files }
@@ -32,7 +34,8 @@ pub enum SidebarHit {
     TabOutline
     TabFiles
     OpenFolder
-    /// Posición en la lista que recibió `update`. También puede ser una carpeta.
+    /// Posición en la lista que recibió `update`, contando lo que esconden las carpetas plegadas. También
+    /// puede ser una carpeta.
     FileIndex { index: u64 }
 }
 
@@ -44,10 +47,13 @@ pub struct FilesSidebar {
     /// Lo que queda bajo la cabecera: la lista de archivos o el índice de títulos. Mide 0 de alto si no
     /// cabe una fila.
     pub body: Rect
+    /// Las carpetas plegadas, por su `dir_key`.
+    pub collapsed: Set<str>
     priv tabs: Rect
     priv button: Rect
     priv row: f32
-    priv count: u64
+    /// Posición en la lista de cada fila que no esconde una carpeta plegada.
+    priv rows: Vec<u64>
     priv scroll: f32
     /// Último archivo activo: la lista solo se mueve sola cuando cambia.
     priv followed: Option<u64>
@@ -55,9 +61,49 @@ pub struct FilesSidebar {
 
 pub fn FilesSidebar.new() -> FilesSidebar {
     FilesSidebar {
-        tab: .Outline, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, body: Rect {}, tabs: Rect {}, button: Rect {}
-        row: 0.0, count: 0, scroll: 0.0, followed: .None
+        tab: .Outline, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, body: Rect {}, collapsed: Set.new(), tabs: Rect {}, button: Rect {}
+        row: 0.0, rows: [], scroll: 0.0, followed: .None
     }
+}
+
+/// La clave de la carpeta `items[at]`: su ruta desde la raíz de la lista, como `guías/api`. Es la misma que
+/// `FolderEntry.rel_path`.
+pub fn FilesSidebar.dir_key(items: [FileItem], at: u64) -> str {
+    let key = items[at].label.clone()
+    let depth = items[at].depth
+    let i = at
+    while i > 0 && depth > 0 {
+        i -= 1
+        if items[i].is_dir && items[i].depth < depth {
+            depth = items[i].depth
+            key = "${items[i].label}/$key"
+        }
+    }
+    key
+}
+
+pub fn FilesSidebar.is_collapsed(s: FilesSidebar, key: str) -> bool { s.collapsed.contains(key) }
+
+/// Pliega la carpeta `key`, o la despliega si ya lo estaba. Se nota en el siguiente `update`. Lo que
+/// hubiera plegado dentro sigue plegado al desplegarla.
+pub fn FilesSidebar.toggle_dir(mut s: FilesSidebar, key: str) {
+    if !s.collapsed.remove(key) { let _ = s.collapsed.insert(key.clone()) }
+}
+
+/// Rellena `rows`. Lo que cuelga de una carpeta plegada es lo que la sigue con más profundidad.
+priv fn FilesSidebar.find_rows(mut s: FilesSidebar, items: [FileItem]) {
+    s.rows.clear()
+    let folded: Option<u8> = .None
+    for i in 0..items.len() {
+        if folded is .Some(d) && items[i].depth > d { continue }
+        s.rows.push(i)
+        folded = if s.is_folded(items, i) { .Some(items[i].depth) } else { .None }
+    }
+}
+
+/// Si nada está plegado no compone ninguna clave, que pide memoria.
+priv fn FilesSidebar.is_folded(s: FilesSidebar, items: [FileItem], at: u64) -> bool {
+    items[at].is_dir && s.collapsed.len() > 0 && s.is_collapsed(FilesSidebar.dir_key(items, at))
 }
 
 /// Si el panel se ve lo decide `ChromeLayout.side`, igual que en `Sidebar`. `folder` es el nombre de
@@ -67,7 +113,7 @@ pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, it
     s.paint.used = 0
     s.area = l.side
     s.body = Rect {}
-    s.count = items.len()
+    s.find_rows(items)
     if s.area.w <= 0.0 || s.area.h <= 0.0 {
         s.followed = .None
         return
@@ -93,8 +139,7 @@ pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, it
     if s.body.h > 0.0 { s.list(Rect { w: inside.w, ..s.body }, items, k) }
 }
 
-/// Lo que queda de `a` por debajo de `y`. Si no cabe una fila mide 0: `Sidebar` necesita al menos una
-/// para seguir al título activo.
+/// Lo que queda de `a` por debajo de `y`. Si no cabe una fila mide 0: un trozo no sirve para elegir nada.
 priv fn below(a: Rect, y: f32, row: f32) -> Rect {
     let h = a.y + a.h - y
     if h < row { Rect { y: a.y + a.h, h: 0.0, ..a } } else { Rect { y, h, ..a } }
@@ -132,26 +177,40 @@ priv fn FilesSidebar.list(mut s: FilesSidebar, clip: Rect, items: [FileItem], k:
     for i in 0..items.len() { if items[i].active && active is .None { active = .Some(i) } }
     if active != s.followed {
         s.followed = active
-        if active is .Some(i) {
-            let top = i.to_f32() * s.row
+        // Dentro de una carpeta plegada no hay fila a la que ir.
+        if active is .Some(i) && s.row_of(i) is .Some(at) {
+            let top = at.to_f32() * s.row
             s.scroll = std.num.clamp(s.scroll, std.num.max(top + s.row - clip.h, 0.0), top)
         }
     }
     s.scroll_by(0.0)
 
     let inset = std.f32.round(INSET * k)
+    let arrow = std.f32.round(ARROW_WIDTH * k)
     let i = (s.scroll / s.row).to_u64()
-    while i < items.len() {
+    while i < s.rows.len() {
         let y = clip.y + i.to_f32() * s.row - s.scroll
         if y >= clip.y + clip.h { break }
-        let f = items[i]
+        let f = items[s.rows[i]]
         if f.active { fill_in(mut s.paint, SELECCION, Rect { y, h: s.row, ..clip }, clip) }
         let x = clip.x + inset + std.f32.round(f.depth.to_f32() * SIDEBAR_STEP * k)
+        if f.is_dir {
+            // Etiqueta aparte: tiene otro color, y el nombre se queda tal cual.
+            let mark = if s.is_folded(items, s.rows[i]) { "▸" } else { "▾" }
+            add_label(mut s.paint, mark, ui_para(12.5, CARMESI), .Start, Rect { x, y, w: arrow, h: s.row }, clip)
+            x += arrow
+        }
         let band = Rect { x, y, w: std.num.max(clip.x + clip.w - inset - x, 0.0), h: s.row }
         let color = if f.active { ARTERIAL } else if f.is_dir { CENIZA } else { HUESO_MEDIO }
         add_label(mut s.paint, f.label, ui_para(12.5, color), .Start, band, clip)
         i += 1
     }
+}
+
+/// La fila en la que sale `items[at]`, si no la esconde una carpeta plegada.
+priv fn FilesSidebar.row_of(s: FilesSidebar, at: u64) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i] == at { return .Some(i) } }
+    .None
 }
 
 /// Un rectángulo, sin lo que se salga de `clip`.
@@ -179,7 +238,7 @@ priv fn add_label(mut p: OverlayPaint, text: str, para: Para, align: LabelAlign,
 /// Desplaza la lista de archivos sin salirse. Con la pestaña «Títulos» no hace nada.
 pub fn FilesSidebar.scroll_by(mut s: FilesSidebar, dy: f32) {
     if s.tab is .Outline { return }
-    s.scroll = std.f32.round(std.num.clamp(s.scroll + dy, 0.0, std.num.max(s.count.to_f32() * s.row - s.body.h, 0.0)))
+    s.scroll = std.f32.round(std.num.clamp(s.scroll + dy, 0.0, std.num.max(s.rows.len().to_f32() * s.row - s.body.h, 0.0)))
 }
 
 /// Con la pestaña «Títulos», un punto de `body` da `.None`: ahí responde `Sidebar.hit_sidebar`.
@@ -189,5 +248,5 @@ pub fn FilesSidebar.hit(s: FilesSidebar, x: f32, y: f32) -> SidebarHit {
     if contains(s.button, x, y) { return .OpenFolder }
     if s.tab is .Outline || !contains(s.body, x, y) { return .None }
     let i = ((y - s.body.y + s.scroll) / s.row).to_u64()
-    if i < s.count { .FileIndex(i) } else { .None }
+    if i < s.rows.len() { .FileIndex(s.rows[i]) } else { .None }
 }

@@ -93,8 +93,10 @@ test "la lista sangra por carpeta y resalta el archivo abierto" {
     ]
     let s = files_panel()
     s.update(ov_frame_of(1536.0, 960.0, 1.0), "docs", items)
-    let rows = s.paint.labels()[5..9]
-    assert rows[0].band.x == 12.0 && rows[1].band.x == 24.0 && rows[2].band.x == 12.0 && rows[3].band.w == 0.0
+    // La carpeta lleva delante su flecha, y su nombre queda a la altura de su contenido.
+    assert label_text(s.paint, 5) == "▾" && s.paint.labels()[5].band.x == 12.0 && s.paint.labels()[5].para.color == CARMESI
+    let rows = s.paint.labels()[6..10]
+    assert rows[0].band.x == 24.0 && rows[1].band.x == 24.0 && rows[2].band.x == 12.0 && rows[3].band.w == 0.0
     assert rows[0].para.color == CENIZA && rows[1].para.color == ARTERIAL && rows[2].para.color == HUESO_MEDIO
     let lit = painted(s.paint, SELECCION)
     assert lit.len() == 1 && ov_is_box(lit[0], SELECCION, 0.0, 164.0, 247.0, 28.0)
@@ -172,4 +174,107 @@ test "a escala 1.25 el explorador cae en píxeles enteros" {
     s.update(ov_frame_of(1920.0, 1200.0, 1.25), "docs", files_of(60, .Some(40)))
     for d in s.paint.draws { assert whole_pixels(d) }
     assert s.hit(20.0, 50.0) == .TabOutline && s.hit(300.0, 50.0) == .TabFiles && s.hit(100.0, 110.0) == .OpenFolder
+}
+
+/// Dos carpetas llamadas `api`, una dentro de otra, y archivos a todos los niveles.
+priv fn nested(active: Option<u64>) -> Vec<FileItem> {
+    let out: Vec<FileItem> = []
+    for (label, depth, is_dir) in [
+        ("guías", 0u8, true), ("api", 1, true), ("a.md", 2, false), ("b.md", 1, false),
+        ("api", 0, true), ("c.md", 1, false), ("fin.md", 0, false)
+    ] {
+        out.push(FileItem { label: label.clone(), depth, is_dir, active: active == .Some(out.len()) })
+    }
+    out
+}
+
+/// Las filas que se ven, con la flecha pegada al nombre.
+priv fn shown_rows(s: FilesSidebar) -> str {
+    let out: Vec<str> = []
+    let mark = ""
+    for i in 5..s.paint.labels().len() {
+        let text = label_text(s.paint, i)
+        if text == "▸" || text == "▾" {
+            mark = text
+        } else {
+            out.push("$mark$text")
+            mark = ""
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "la clave de una carpeta es su ruta, aunque se repita el nombre" {
+    let items = nested(.None)
+    assert FilesSidebar.dir_key(items, 0) == "guías" && FilesSidebar.dir_key(items, 1) == "guías/api"
+    assert FilesSidebar.dir_key(items, 4) == "api"
+}
+
+test "plegar una carpeta esconde todo lo que cuelga de ella, y el clic sigue dando la posición original" {
+    let s = files_panel()
+    let l = ov_frame_of(1536.0, 960.0, 1.0)
+    let items = nested(.None)
+    s.update(l, "docs", items)
+    assert shown_rows(s) == "▾guías ▾api a.md b.md ▾api c.md fin.md"
+
+    s.toggle_dir("guías/api")
+    assert s.is_collapsed("guías/api") && !s.is_collapsed("api") && !s.is_collapsed("guías")
+    s.update(l, "docs", items)
+    assert shown_rows(s) == "▾guías ▸api b.md ▾api c.md fin.md"
+    for (row, index) in [(0u64, 0u64), (1, 1), (2, 3), (3, 4), (4, 5), (5, 6)] {
+        assert s.hit(20.0, 136.0 + row.to_f32() * 28.0) == .FileIndex(index)
+    }
+    assert s.hit(20.0, 136.0 + 6.0 * 28.0) == .None
+
+    // Plegar la de fuera también esconde la de dentro, que al volver sigue plegada.
+    s.toggle_dir("guías")
+    s.update(l, "docs", items)
+    assert shown_rows(s) == "▸guías ▾api c.md fin.md"
+    assert s.hit(20.0, 164.0) == .FileIndex(4) && s.hit(20.0, 220.0) == .FileIndex(6)
+    s.toggle_dir("guías")
+    s.update(l, "docs", items)
+    assert shown_rows(s) == "▾guías ▸api b.md ▾api c.md fin.md"
+    s.toggle_dir("guías/api")
+    s.update(l, "docs", items)
+    assert shown_rows(s) == "▾guías ▾api a.md b.md ▾api c.md fin.md" && s.hit(20.0, 192.0) == .FileIndex(2)
+}
+
+test "un archivo abierto dentro de una carpeta plegada no se resalta ni mueve la lista" {
+    let s = files_panel()
+    let l = ov_frame_of(1536.0, 960.0, 1.0)
+    s.toggle_dir("guías")
+    s.update(l, "docs", nested(.Some(2)))
+    assert shown_rows(s) == "▸guías ▾api c.md fin.md" && painted(s.paint, SELECCION).len() == 0
+    // El resalte va a la fila que se ve, no a la posición en la lista.
+    s.update(l, "docs", nested(.Some(5)))
+    let lit = painted(s.paint, SELECCION)
+    assert lit.len() == 1 && ov_is_box(lit[0], SELECCION, 0.0, 192.0, 247.0, 28.0)
+}
+
+test "plegar ajusta el desplazamiento a lo que queda, y el clic cuenta con los dos" {
+    // `grande` con 50 archivos y después 20 sueltos: 71 filas, y caben 10.
+    let items: Vec<FileItem> = [FileItem { label: "grande", depth: 0, is_dir: true, active: false }]
+    for i in 0..70u64 { items.push(FileItem { label: "f$i.md", depth: if i < 50 { 1 } else { 0 }, is_dir: false, active: false }) }
+    let s = files_panel()
+    let l = ov_frame_of(1000.0, 444.0, 1.0)
+    s.update(l, "docs", items)
+    s.scroll_by(99999.0)
+    assert s.scroll == 61.0 * 28.0 && s.hit(20.0, 415.0) == .FileIndex(70)
+
+    s.toggle_dir("grande")
+    s.update(l, "docs", items)
+    assert s.scroll == 11.0 * 28.0
+    assert s.hit(20.0, 136.0) == .FileIndex(61) && s.hit(20.0, 415.0) == .FileIndex(70)
+    s.scroll_by(99999.0)
+    assert s.scroll == 11.0 * 28.0
+    s.scroll_by(-10.0 * 28.0)
+    s.update(l, "docs", items)
+    assert s.hit(20.0, 136.0) == .FileIndex(51)
+    s.scroll_by(-28.0)
+    assert s.hit(20.0, 136.0) == .FileIndex(0) && s.hit(20.0, 164.0) == .FileIndex(51)
+
+    // Desplegar deja la carpeta donde estaba.
+    s.toggle_dir("grande")
+    s.update(l, "docs", items)
+    assert s.scroll == 0.0 && s.hit(20.0, 164.0) == .FileIndex(1)
 }

@@ -247,6 +247,29 @@ test "un índice largo sigue al título activo y se desplaza sin salirse" {
     assert s.hit_sidebar(20.0, 40.0) == .Some(0)
 }
 
+test "en un panel más bajo que una fila el índice sigue dibujando y se desplaza" {
+    let hs = many(5)
+    let s = Sidebar.new()
+    for h in [1.0f32, 10.0, 27.0, 28.0, 40.0] {
+        let l = ChromeLayout { side: Rect { x: 0.0, y: 100.0, w: 248.0, h }, ..ov_frame_of(1000.0, 624.0, 1.0) }
+        for at in 0..5u64 {
+            s.update(l, hs, .Some(at))
+            assert s.area.h == h && painted(s.paint, ARTERIAL).len() == 1
+            for d in s.paint.draws { assert d.h > 0.0 && d.y >= 100.0 && d.y + d.h <= 100.0 + h }
+        }
+        s.scroll_by(-99999.0)
+        assert s.hit_sidebar(20.0, 100.0) == .Some(0)
+        s.scroll_by(28.0)
+        assert s.hit_sidebar(20.0, 100.0) == .Some(1)
+        s.scroll_by(99999.0)
+        assert s.hit_sidebar(20.0, 100.0 + h - 1.0) == .Some(4) && s.hit_sidebar(20.0, 100.0 + h) is .None
+        s.update(l, hs, .None)
+        assert s.hit_sidebar(20.0, 100.0 + h - 1.0) == .Some(4)
+    }
+    s.update(ChromeLayout { side: Rect { w: 248.0 }, ..ov_frame_of(1000.0, 624.0, 1.0) }, hs, .Some(4))
+    assert s.paint.draws.len() == 0 && s.area.w == 0.0
+}
+
 test "una fila a medio salir se corta en el borde del índice" {
     let hs = many(200)
     let l = ov_frame_of(1000.0, 624.0, 1.0)

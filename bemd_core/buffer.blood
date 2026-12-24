@@ -33,6 +33,16 @@ pub fn Buffer.before(b: Buffer) -> [u8] { b.data.view_of()[0..b.gap_start] }
 
 pub fn Buffer.after(b: Buffer) -> [u8] { b.data.view_of()[b.gap_end..b.data.len()] }
 
+/// FNV-1a de 64 bits de todo el contenido. No depende de dónde esté el hueco: el mismo texto da siempre
+/// el mismo valor, también después de editar y deshacer a mano. Dos textos distintos podrían coincidir;
+/// para estar seguro, `equals_bytes`.
+pub fn Buffer.content_hash(b: Buffer) -> u64 { std.hash.fnv1a_from(std.hash.fnv1a(b.before()), b.after()) }
+
+/// Si el contenido es `other`, byte a byte. Con otra longitud no llega a comparar.
+pub fn Buffer.equals_bytes(b: Buffer, other: [u8]) -> bool {
+    other.len() == b.len() && std.slice.eq(b.before(), other[0..b.gap_start]) && std.slice.eq(b.after(), other[b.gap_start..other.len()])
+}
+
 /// Añade `[from, to)` a `out`.
 pub fn Buffer.copy_into(b: Buffer, from: u64, to: u64, mut out: std.bytes.Bytes) {
     let gap = b.gap_end - b.gap_start
