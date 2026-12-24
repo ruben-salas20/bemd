@@ -1,0 +1,246 @@
+namespace bemd_render
+
+const FX_MS: u64 = 1_000_000
+/// Un reloj cualquiera ya en marcha.
+const FX_START: u64 = 7_000_000_000
+const FX_TONES: [bemd_core.CalloutTone; 5] = [.Note, .Tip, .Important, .Warning, .Caution]
+
+priv fn fx_drawn(fx: BloodFx) -> Vec<Draw> {
+    let out: Vec<Draw> = []
+    fx.emit(1000.0, 45.0, 1.25, mut out)
+    out
+}
+
+/// Rectángulos de color, visibles y en píxeles enteros.
+priv fn fx_valid(draws: Vec<Draw>) -> bool {
+    for d in draws {
+        if d.page != -1 || (d.color & 0xff) == 0 { return false }
+        if !(d.w >= 1.0 && d.h >= 1.0) { return false }
+        for v in [d.x, d.y, d.w, d.h] { if !std.f32.is_finite(v) || std.f32.round(v) != v { return false } }
+    }
+    draws.len() > 0
+}
+
+/// Todos los colores salen de `allowed`, sin contar la opacidad.
+priv fn fx_only(draws: Vec<Draw>, allowed: [u32]) -> bool {
+    for d in draws {
+        let known = false
+        for c in allowed { if (c ^ d.color) >> 8 == 0 { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+/// Lo que ocupan: izquierda, arriba, derecha y abajo.
+priv fn fx_bounds(draws: Vec<Draw>) -> (f32, f32, f32, f32) {
+    let (x0, y0) = (draws[0].x, draws[0].y)
+    let (x1, y1) = (x0, y0)
+    for d in draws {
+        x0 = std.f32.min(x0, d.x)
+        y0 = std.f32.min(y0, d.y)
+        x1 = std.f32.max(x1, d.x + d.w)
+        y1 = std.f32.max(y1, d.y + d.h)
+    }
+    (x0, y0, x1, y1)
+}
+
+priv fn fx_same(a: Vec<Draw>, b: Vec<Draw>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].color != b[i].color || a[i].x != b[i].x || a[i].y != b[i].y || a[i].w != b[i].w || a[i].h != b[i].h { return false }
+    }
+    true
+}
+
+/// Avanza a 60 fotogramas por segundo hasta que no queda nada. Devuelve los milisegundos.
+priv fn fx_until_asleep(mut fx: BloodFx, start: u64) -> u64 {
+    let ms: u64 = 0
+    while ms < 5000 {
+        ms += 16
+        if !fx.step(start + ms * FX_MS) { return ms }
+    }
+    ms
+}
+
+test "en reposo no hay nada que animar ni que dibujar" {
+    let fx = BloodFx.new()
+    assert !fx.is_active() && fx_drawn(fx).len() == 0
+    assert !fx.step(FX_START) && !fx.is_active()
+}
+
+test "una tecla suelta una o dos gotas que caen desde el pie del cursor y mueren" {
+    let fx = BloodFx.new()
+    fx.on_type(300.0, 200.0, 30.0, FX_START)
+    assert fx.is_active() && fx.drops.len() >= 1 && fx.drops.len() <= 2
+    let first = fx_drawn(fx)
+    assert fx_valid(first) && fx_only(first, [SANGRE_BRILLO, SANGRE_FRESCA, SANGRE_VENA])
+    assert fx_bounds(first).3 == 230.0
+
+    assert fx.step(FX_START + 120 * FX_MS)
+    let later = fx_drawn(fx)
+    assert fx_valid(later) && fx_bounds(later).3 > 230.0
+    // Al coger velocidad se alarga.
+    assert later[0].h > first[0].h
+    // Y no se va lejos: poco más de una línea.
+    assert fx.step(FX_START + 250 * FX_MS)
+    let last = fx_bounds(fx_drawn(fx))
+    assert last.3 < 280.0 && last.0 > 285.0 && last.2 < 315.0
+
+    assert !fx.step(FX_START + 400 * FX_MS) && !fx.is_active() && fx_drawn(fx).len() == 0
+}
+
+test "la salpicadura suelta las gotas pedidas, ocho como mucho" {
+    for (asked, want) in [(0u32, 0u64), (5, 5), (8, 8), (200, 8)] {
+        let fx = BloodFx.new()
+        fx.on_burst(300.0, 200.0, asked, FX_START)
+        assert fx.drops.len() == want && fx.is_active() == (want > 0)
+        if want == 0 { continue }
+        assert fx.step(FX_START + 100 * FX_MS)
+        assert fx_valid(fx_drawn(fx)) && fx_only(fx_drawn(fx), [SANGRE_BRILLO, SANGRE_FRESCA, SANGRE_VENA])
+        assert !fx.step(FX_START + 400 * FX_MS) && !fx.is_active()
+    }
+}
+
+test "el pulso recorre la barra de izquierda a derecha, sin salirse, y se apaga" {
+    let fx = BloodFx.new()
+    fx.on_save(FX_START)
+    assert fx.is_active()
+    let reach: f32 = 0.0
+    for ms in [16u64, 60, 120, 180, 230] {
+        assert fx.step(FX_START + ms * FX_MS)
+        let draws = fx_drawn(fx)
+        assert fx_valid(draws)
+        let (x0, y0, x1, y1) = fx_bounds(draws)
+        assert x0 >= 0.0 && x1 <= 1000.0 && x1 >= reach && y0 == 45.0 && y1 <= 53.0
+        reach = x1
+    }
+    assert reach == 1000.0
+    assert !fx.step(FX_START + 260 * FX_MS) && !fx.is_active() && fx_drawn(fx).len() == 0
+}
+
+test "la cabeza del pulso es arterial y la cola acaba en carmesí" {
+    assert blend(SANGRE_BRILLO, SANGRE_FRESCA, 0.0) == SANGRE_BRILLO
+    assert blend(SANGRE_BRILLO, SANGRE_FRESCA, 1.0) == SANGRE_FRESCA
+    let fx = BloodFx.new()
+    fx.on_save(FX_START)
+    let _ = fx.step(FX_START + 60 * FX_MS)
+    assert fx_only([fx_drawn(fx)[0]], [SANGRE_BRILLO])
+    assert faded(SANGRE_RESPLANDOR, 1.0) == SANGRE_RESPLANDOR && faded(SANGRE_FRESCA, 0.0) == 0xdc1f3a00
+}
+
+test "una ráfaga de 500 teclas no pasa de 64 gotas, y luego se duerme" {
+    let fx = BloodFx.new()
+    for i in 0..500u64 {
+        fx.on_type(300.0, 200.0, 30.0, FX_START + i * 100_000)
+        assert fx.drops.len() <= MAX_DROPS
+    }
+    assert fx.drops.len() == MAX_DROPS
+    fx.on_burst(300.0, 200.0, 8, FX_START + 50 * FX_MS)
+    fx.on_save(FX_START + 50 * FX_MS)
+    assert fx.drops.len() == MAX_DROPS && fx_valid(fx_drawn(fx))
+    assert fx_until_asleep(mut fx, FX_START + 50 * FX_MS) <= 400 && !fx.is_active()
+}
+
+test "el resultado no depende de los fotogramas, y un reloj desordenado no lo rompe" {
+    let smooth = BloodFx.new()
+    let jumpy = BloodFx.new()
+    smooth.on_burst(300.0, 200.0, 6, FX_START)
+    jumpy.on_burst(300.0, 200.0, 6, FX_START)
+    for ms in 1..=200u64 { let _ = smooth.step(FX_START + ms * FX_MS) }
+    let _ = jumpy.step(FX_START + 200 * FX_MS)
+    assert fx_same(fx_drawn(smooth), fx_drawn(jumpy))
+    assert jumpy.step(FX_START) && fx_same(fx_drawn(smooth), fx_drawn(jumpy))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fx_without_heap(mut fx: BloodFx, mut draws: Vec<Draw>, start: u64) {
+    draws.clear()
+    for i in 0..100u64 { fx.on_type(300.0, 200.0, 30.0, start + i * FX_MS) }
+    fx.on_burst(300.0, 200.0, 8, start + 100 * FX_MS)
+    fx.on_save(start + 100 * FX_MS)
+    let _ = fx.step(start + 150 * FX_MS)
+    fx.emit(1000.0, 45.0, 1.25, mut draws)
+    emit_blood_bar_edge(0.0, 45.0, 1000.0, 1.25, mut draws)
+    for tone in FX_TONES { emit_callout_icon(tone, 10.0, 10.0, 20.0, callout_color(tone), mut draws) }
+    let _ = fx.step(start + 1000 * FX_MS)
+}
+
+test "animar no pide memoria" {
+    let fx = BloodFx.new()
+    let draws: Vec<Draw> = Vec.with_capacity(1024)
+    for i in 0..3u64 {
+        fx_without_heap(mut fx, mut draws, FX_START + i * 2000 * FX_MS)
+        assert fx_valid(draws)
+    }
+}
+
+test "el borde de la barra: línea de 1 px, resplandor de 3 y cuatro hilos cortos en las esquinas" {
+    let draws: Vec<Draw> = []
+    emit_blood_bar_edge(0.0, 36.0, 1000.0, 1.0, mut draws)
+    assert fx_valid(draws) && fx_only(draws, [SANGRE_FRESCA, SANGRE_VENA])
+    assert ov_is_box(draws[0], SANGRE_FRESCA, 0.0, 36.0, 1000.0, 1.0)
+    assert draws[1].color == SANGRE_RESPLANDOR && draws[1].y == 37.0 && draws[3].y + draws[3].h == 40.0
+    assert draws.len() == 4 + 4 * 4
+    let (x0, y0, x1, y1) = fx_bounds(draws)
+    assert x0 == 0.0 && y0 == 36.0 && x1 == 1000.0 && y1 <= 48.0
+    for i in 4..draws.len() { assert draws[i].x + draws[i].w < 40.0 || draws[i].x > 960.0 }
+
+    let narrow: Vec<Draw> = []
+    emit_blood_bar_edge(0.0, 36.0, 100.0, 1.0, mut narrow)
+    assert narrow.len() == 4
+}
+
+test "la gota es simétrica, con la punta arriba, la base redonda y un brillo dentro" {
+    for size in [1.0f32, 2.0, 5.0, 8.0, 10.0, 15.0, 24.0, 60.0] {
+        let draws: Vec<Draw> = []
+        emit_blood_droplet(100.0, 50.0, size, SANGRE_BRILLO, mut draws)
+        assert fx_valid(draws)
+        let (x0, y0, x1, y1) = fx_bounds(draws)
+        assert y1 - y0 == size && x0 + x1 == 201.0
+        assert draws[0].w == 1.0
+        if size < 8.0 { continue }
+        // Lo más ancho queda por debajo del centro, y la base se cierra.
+        let widest = draws[0]
+        for d in draws { if d.w > widest.w { widest = d } }
+        assert widest.y + widest.h / 2.0 > 50.0 && draws[draws.len() - 2].w < widest.w
+        let shine = draws[draws.len() - 1]
+        assert shine.color != SANGRE_BRILLO && shine.x > widest.x && shine.y + shine.h < y1
+    }
+    let none: Vec<Draw> = []
+    emit_blood_droplet(100.0, 50.0, 0.0, SANGRE_BRILLO, mut none)
+    assert none.len() == 0
+}
+
+test "cada callout tiene su icono, dentro de la caja y centrado" {
+    for size in [12.0f32, 15.0, 16.0, 20.0, 25.0, 32.0] {
+        let seen: Vec<Vec<Draw>> = []
+        for tone in FX_TONES {
+            let draws: Vec<Draw> = []
+            emit_callout_icon(tone, 40.0, 60.0, size, 0x11223344, mut draws)
+            assert fx_valid(draws)
+            let (x0, y0, x1, y1) = fx_bounds(draws)
+            // De lado par, el eje cae medio píxel a la derecha y puede sobresalir uno.
+            assert x0 >= 40.0 && y0 >= 60.0 && x1 <= 41.0 + size && y1 <= 60.0 + size
+            assert y1 - y0 >= size * 0.75
+            for other in seen { assert !fx_same(other, draws) }
+            seen.push(move draws)
+        }
+    }
+}
+
+test "cada callout tiene su título y su fondo, y el texto se lee encima" {
+    let titles = ["NOTA", "CONSEJO", "IMPORTANTE", "AVISO", "PRECAUCIÓN"]
+    let fills = [0x101419ffu32, 0x101712ff, 0x181016ff, 0x191610ff, 0x1c0e11ff]
+    for i in 0..5u64 {
+        assert callout_title(FX_TONES[i]) == titles[i]
+        assert callout_bg(FX_TONES[i]) == fills[i]
+    }
+}
+
+test "el relleno de la tarjeta cabe en los márgenes del callout" {
+    for tone in FX_TONES {
+        let style = block_style(.Callout(tone))
+        assert style.before > CALLOUT_PAD && style.after > CALLOUT_PAD
+        assert style.indent == CALLOUT_INDENT && style.decor == .Bar(callout_color(tone))
+    }
+}

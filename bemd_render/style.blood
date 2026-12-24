@@ -11,6 +11,12 @@ pub const ITALIC: u32 = 2
 pub const UNDERLINE: u32 = 4
 pub const STRIKEOUT: u32 = 8
 
+/// Relleno de la tarjeta de un callout, por encima y por debajo de sus líneas. Ya va contado en el
+/// `before` y el `after` de su estilo: pintar la tarjeta no invade los bloques vecinos.
+pub const CALLOUT_PAD: f32 = 14.0
+/// Sangría del texto del callout. A su izquierda caben la barra y el icono de la cabecera.
+pub const CALLOUT_INDENT: f32 = 42.0
+
 /// Estilo base de un texto. Espejo de `BpPara`.
 @repr(C) @derive(Copy, Eq)
 pub struct Para {
@@ -78,7 +84,8 @@ pub fn block_style(kind: bemd_core.BlockKind) -> BlockStyle {
         }
         .Callout { tone } => BlockStyle {
             para: body
-            before: 4.0, after: 22.0, indent: 26.0, decor: .Bar(callout_color(tone)), keep_breaks: true
+            before: CALLOUT_PAD + 6.0, after: CALLOUT_PAD + 22.0, indent: CALLOUT_INDENT
+            decor: .Bar(callout_color(tone)), keep_breaks: true
         }
         .List => BlockStyle { para: body, before: 0.0, after: 18.0, gap: 4.0, indent: 32.0, keep_breaks: true }
         .Code => BlockStyle { para: code, before: 18.0, after: 34.0, decor: .Panel, inline: false, keep_breaks: true }
