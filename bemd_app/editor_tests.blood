@@ -725,3 +725,192 @@ test "Lectura y Doble, píxel a píxel: sin cursor ni marcadores donde no tocan,
         Platform.close()
     }
 }
+
+// ---- Fase 3 dentro del editor ----
+
+priv fn write(mut e: Editor, text: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    for c in text.chars() {
+        let one = ""
+        std.text.push_char(mut one, c)
+        send(mut e, EV_TEXT, 0, 0, one)
+    }
+}
+
+test "Ctrl+F busca al teclear, recorre con Enter y no toca el documento" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("busca", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("Sal gorda\n\nca|sa\n\nsal y SAL\n\n**salmón**\n")
+        let before = text_of(e)
+        e.render()
+        tap(mut e, 'f', MOD_CTRL)
+        assert e.view.typing() == .Search
+        // Desde el cursor hacia delante, sin distinguir mayúsculas.
+        write(mut e, "salm")
+        assert show_marked(e).contains("**^salm|ón**")
+        tap(mut e, KEY_BACKSPACE, 0)
+        assert e.view.query() == "sal" && show_marked(e).contains("^sal| y SAL")
+        tap(mut e, KEY_ENTER, 0)
+        assert show_marked(e).contains("sal y ^SAL|")
+        tap(mut e, KEY_ENTER, 0)
+        tap(mut e, KEY_ENTER, 0)
+        assert show_marked(e).starts_with("^Sal| gorda")
+        tap(mut e, KEY_ENTER, MOD_SHIFT)
+        assert show_marked(e).contains("**^sal|món**")
+        // Las teclas de editar son de la búsqueda.
+        for key in [KEY_DELETE, KEY_TAB, KEY_LEFT, KEY_END] { tap(mut e, key, 0) }
+        assert text_of(e) == before && show_marked(e).contains("**^sal|món**")
+
+        // Una letra entera por cada Backspace.
+        write(mut e, "ñ")
+        assert e.view.query() == "salñ"
+        tap(mut e, KEY_BACKSPACE, 0)
+        assert e.view.query() == "sal"
+
+        // Al cerrar, el teclado vuelve al documento.
+        tap(mut e, KEY_ESCAPE, 0)
+        assert !e.view.is_searching() && e.view.typing() == .Document
+        write(mut e, "x")
+        assert text_of(e) != before
+        tap(mut e, 'z', MOD_CTRL)
+        assert text_of(e) == before
+
+        // Sin resultados el cursor vuelve a donde estaba.
+        let n = load_marked("uno\n\nd|os\n\nuno")
+        n.render()
+        tap(mut n, 'f', MOD_CTRL)
+        write(mut n, "u")
+        assert show_marked(n) == "uno\n\ndos\n\n^u|no"
+        write(mut n, "z")
+        assert show_marked(n) == "uno\n\nd|os\n\nuno"
+        Platform.close()
+    }
+}
+
+test "Ctrl+O salta a un título y Esc deja el cursor donde estaba" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("paleta", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("# Uno\n\nA|\n\n## Búsqueda\n\nB\n\n## Dos\n")
+        let before = show_marked(e)
+        e.render()
+        tap(mut e, 'o', MOD_CTRL)
+        assert e.view.typing() == .Palette
+        write(mut e, "busqueda")
+        tap(mut e, KEY_ENTER, 0)
+        assert show_marked(e) == "# Uno\n\nA\n\n## |Búsqueda\n\nB\n\n## Dos\n" && e.view.typing() == .Document
+
+        tap(mut e, 'o', MOD_CTRL)
+        assert e.view.query() == ""
+        for key in [KEY_DOWN, KEY_DOWN, KEY_UP, KEY_DOWN] { tap(mut e, key, 0) }
+        tap(mut e, KEY_ENTER, 0)
+        assert show_marked(e).ends_with("## |Dos\n")
+
+        let s = load_marked(before)
+        s.render()
+        tap(mut s, 'o', MOD_CTRL)
+        write(mut s, "dos")
+        tap(mut s, KEY_ESCAPE, 0)
+        assert show_marked(s) == before && s.view.typing() == .Document
+        Platform.close()
+    }
+}
+
+test "Ctrl+Shift+O enseña el índice, y pulsar un título salta a él" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("índice", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let text = "# Uno\n\nA\n\n## Dos\n\n${std.text.repeat("Un párrafo.\n\n", 60)}## Tres\n\nFin|\n"
+        let e = load_marked(text)
+        e.render()
+        let left = e.view.caret_rect().x
+        tap(mut e, 'o', MOD_CTRL | MOD_SHIFT)
+        assert e.view.index && e.view.caret_rect().x > left
+        // La segunda fila es «Dos». El título queda en lo alto.
+        let y: f32 = 0.0
+        for i in 0..200u64 {
+            let at = (i * 3).to_f32()
+            if y == 0.0 && e.view.hit_panel(e.doc, 60.0, at) is .Heading { at: to } && to > 10 { y = at + 4.0 }
+        }
+        assert y > 0.0
+        click(mut e, 60.0, y, 1)
+        assert show_marked(e).contains("## |Dos\n") && e.view.caret_rect().y < 200.0
+        tap(mut e, 'o', MOD_CTRL | MOD_SHIFT)
+        assert !e.view.index
+        Platform.close()
+    }
+}
+
+test "pulsar una casilla la marca, se deshace, y en Lectura no cambia nada" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("casillas", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("Fin|\n\n- [ ] uno\n- [x] dos\n")
+        e.render()
+        let boxes: Vec<(f32, f32, u64)> = []
+        for y in 0..200u64 {
+            for x in 0..200u64 {
+                let p = ((x * 4).to_f32(), (y * 3).to_f32())
+                if e.view.checkbox_at(e.doc, p.0, p.1) is .Some(b) && (boxes.len() == 0 || boxes[boxes.len() - 1].2 != b.0) { boxes.push((p.0 + 2.0, p.1 + 4.0, b.0)) }
+            }
+        }
+        assert boxes.len() == 2
+        click(mut e, boxes[0].0, boxes[0].1, 1)
+        assert show_marked(e) == "Fin|\n\n- [x] uno\n- [x] dos\n" && e.unsaved()
+        click(mut e, boxes[1].0, boxes[1].1, 1)
+        assert show_marked(e) == "Fin|\n\n- [x] uno\n- [ ] dos\n"
+        tap(mut e, 'z', MOD_CTRL)
+        tap(mut e, 'z', MOD_CTRL)
+        assert show_marked(e) == "Fin|\n\n- [ ] uno\n- [x] dos\n"
+
+        e.set_mode(.Read)
+        e.render()
+        let before = text_of(e)
+        for y in 0..60u64 { click(mut e, boxes[0].0, (y * 5).to_f32(), 1) }
+        assert text_of(e) == before
+        Platform.close()
+    }
+}
+
+test "las imágenes parten de la carpeta del documento" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("imágenes", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("sub")?)?
+        std.sys.Fs.write(dir.join("sub/foto.png")?, std.sys.Fs.read("bemd_app/reference/notas.png")?)?
+        let e = Editor.new("![pie](sub/foto.png)\n\nFin", .None, window_size())
+        e.selection = bemd_core.Selection.at(e.doc.buffer.len())
+        e.render()
+        let without = e.view.caret_rect().y
+        e.set_path(dir.join("nota.md")?)
+        e.render()
+        assert e.view.caret_rect().y > without + 200.0
+        Platform.close()
+    }
+}
+
+test "cambiar los colores de las hojas de detrás deja los píxeles de pintar de cero" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("colores", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let e = Editor.new("```rust\n\n${std.text.repeat("let a = \"b\"; // c\n", 200)}```\n\n| a | b |\n|---|---|\n| c | d |\n", .None, window_size())
+        e.selection = bemd_core.Selection.at(8)
+        e.render()
+        for text in ["/*", "x", "*/", "\""] {
+            // Se teclea arriba y se mira más abajo, donde ya estaba pintado.
+            for down in [900.0f32, 0.0 - 900.0, 4000.0, 0.0 - 4000.0] {
+                e.view.scroll_by(down)
+                e.render()
+            }
+            send(mut e, EV_TEXT, 0, 0, text)
+            for down in [1500.0f32, 3000.0] {
+                e.view.scroll_by(down)
+                e.render()
+                let partial = snapshot(dir.join("a.png")?)?
+                e.view.forget_gpu()
+                e.render()
+                let full = snapshot(dir.join("b.png")?)?
+                assert std.slice.eq(partial.view_of(), full.view_of())
+            }
+        }
+        Platform.close()
+    }
+}

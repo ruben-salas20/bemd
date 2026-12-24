@@ -23,7 +23,16 @@ pub const SLOT_ACTIVE: u32 = 0
 pub const SLOT_LEAF: u32 = 1
 pub const SLOT_LABEL: u32 = 2
 
-/// Mide texto. La app lo cumple con Pango; los tests, con una rejilla.
+/// Una imagen que se puede dibujar con `image_draw`. `id` es negativo si no se pudo abrir.
+@derive(Copy, Eq, Show)
+pub struct ImageInfo {
+    pub id: i32 = -1
+    /// Sus píxeles.
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// Mide texto e imágenes. La app lo cumple con Pango y Cairo; los tests, con una rejilla.
 pub service Shaper {
     /// Compone `text` (UTF-8 válido, sin bytes de control salvo `\n` y `\t`) en `slot`.
     fn shape(slot: u32, text: [u8], runs: [Run], para: Para) -> Extent;
@@ -35,6 +44,8 @@ pub service Shaper {
     fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>);
     /// Deja en `out` el byte donde empieza cada una de las `count` líneas.
     fn lines(slot: u32, count: u32, mut out: Vec<u32>);
+    /// La imagen de `path`. Se pide en cada fotograma que la dibuja: así se ve si el archivo cambió.
+    fn image(path: str) -> ImageInfo;
 }
 
 /// Pinta lo compuesto y habla con la GPU.

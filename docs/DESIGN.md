@@ -69,13 +69,13 @@ Los colores viven en `bemd_render/theme.blood` y en ningún otro sitio.
 | `hueso_medio` | `#c9c5be` | Citas, valores del frontmatter | 11.5 |
 | `ceniza` | `#9a958d` | Interfaz, H6, tareas hechas | 6.7 |
 | `ceniza_baja` | `#787570` | Solo adornos | 4.3 |
-| `carmesi` | `#dc1f3a` | Regla del H1, viñetas, casillas, citas | 4.1 |
+| `carmesi` | `#dc1f3a` | Regla del H1, viñetas, casillas, citas, borde de la coincidencia activa | 4.1 |
 | `arterial` | `#ff4258` | Cursor, foco, gota de «sin guardar» | 5.8 |
 | `enlace` | `#ff5a6c` | Enlaces, palabras clave | 6.5 |
 | `marcador` | `#cf6377` | `#`, `**`, `` ` ``, `[ ]( )` | 5.4 |
 | `coagulo` | `#7a1020` | Bordes, subrayados y barra de scroll; nunca texto | 1.8 |
 | `seleccion` | `#3d121a` | Selección (texto encima: 12.4) | – |
-| `hallazgo` | `#5c1a26` | Coincidencias de búsqueda (texto encima: 9.9) | – |
+| `hallazgo` | `#5c1a26` | Coincidencias de búsqueda (texto encima: 9.9). La activa añade un borde `carmesi` | – |
 
 **Estados:** correcto `#8fb573`, aviso `#d1bc8c`, error `arterial`.
 El error lleva siempre texto, para no confundirlo con el acento.
@@ -90,7 +90,7 @@ El error lleva siempre texto, para no confundirlo con el acento.
 | `WARNING` | `#d1bc8c` |
 | `CAUTION` | `#ff4258` |
 
-**Código** (tonos de `pkg/syntax`, fase 3)
+**Código** (tonos de `pkg/syntax`)
 
 | Tono | Color |
 |---|---|
@@ -167,6 +167,9 @@ La columna mide 720 px.
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
 - **Frontmatter:** siempre visible y completo, porque en un `SKILL.md` es contenido.
 - **Tablas:** al entrar se muestra la tabla en Markdown monoespaciado. Editar celdas compuestas queda fuera de la v1.
+- **Tablas enormes:** con más de 4000 celdas, o una fila de más de 1024 píxeles físicos de alto, se ven siempre en Markdown.
+- **Notas al pie:** la llamada y su definición enseñan `[^1]` solo si el cursor lo toca.
+- **Imágenes:** solo PNG locales, con la ruta contada desde la carpeta del documento. Se ven con el cursor fuera; dentro se ve el Markdown. Si falta el archivo, se ve el texto alternativo.
 - **Casillas:** un clic alterna `[ ]` y `[x]` como una edición normal que se puede deshacer.
 
 Revelar un marcador en línea puede cambiar el salto de línea del párrafo.
@@ -364,6 +367,7 @@ pub service Shaper {
     fn hit(slot: u32, x: f32, y: f32) -> u32
     fn range_rects(slot: u32, from: u32, to: u32, mut out: Vec<Rect>)
     fn lines(slot: u32, count: u32, mut out: Vec<u32>)
+    fn image(path: str) -> ImageInfo                // tamaño e id; id < 0 si no se puede leer
 }
 pub service Painter {
     fn paint(slot: u32, pad: f32, y0: u32, w: u32, h: u32)
@@ -391,6 +395,9 @@ TextMap.to_visible(u64) -> u64 / to_source(u64) -> u64
 | `SLOT_ACTIVE` (0) | Siempre el bloque del cursor |
 | `SLOT_LEAF` (1) | Cualquier otra hoja, de usar y tirar |
 | `SLOT_LABEL` (2) | Textos de la interfaz |
+
+`Shaper.image` carga la imagen la primera vez y después responde de memoria.
+Se llama antes de dibujar el fotograma. La imagen se dibuja con un `Draw` cuya página es `IMAGE_PAGE + id`.
 
 ### 5.4 Frontera con C
 
@@ -431,9 +438,9 @@ El agente A es el único que añade dependencias, porque necesita `ui.doc` para 
 | **2 A** | Vista viva: revelado, correspondencias, ratón | Cada clic lleva al byte correcto |
 | **2 B** | Abrir, guardar, diálogos, arrastrar, vigilancia | Interrumpir el guardado no daña el archivo |
 | **2 C** | Scroll, barras y modo zen | Scroll con percentil 99 < 1 ms en 1.46 MB |
-| **3 A** | Modos Lectura y Doble | Scroll sincronizado |
-| **3 B** | Búsqueda, ir a título, índice | – |
-| **3 C** | Tablas, código coloreado, casillas, notas, imágenes PNG | – |
+| **3 A** (hecha) | Modos Lectura y Doble | Scroll sincronizado |
+| **3 B** (hecha) | Búsqueda, ir a título, índice | – |
+| **3 C** (hecha) | Tablas, código coloreado, casillas, notas, imágenes PNG | – |
 | **4 A** | Ajuste de rendimiento | `bemd --bench` es prueba obligatoria |
 | **4 B** | Lanzador, icono, asociación con `.md`, configuración TOML | – |
 | **4** | Revisión independiente | Sin pérdida de datos con archivos corruptos o extremos |
@@ -481,7 +488,7 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | Los marcadores en línea se ven siempre | Fase 2 |
 | No se detecta si otro programa cambió el archivo; guardar lo sobrescribe | Fase 2 |
 | Cerrar con cambios avisa en la barra y exige una segunda pulsación, sin diálogo | Fase 2 |
-| Las tablas se ven como texto monoespaciado | Fase 3 |
+| Las tablas se ven como texto monoespaciado | Resuelto en la fase 3 |
 | Cada tecla pide memoria una vez en Blood; el objetivo es cero | Fase 4 |
 
 ### 7.4 Decisión por confirmar

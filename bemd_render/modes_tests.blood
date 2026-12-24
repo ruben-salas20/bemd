@@ -527,17 +527,17 @@ test "en los ratos libres el modo Doble prepara los dos lados y después duerme"
 }
 
 test "editar al azar en Doble y en Lectura deja lo mismo que abrir de nuevo" (seed: u64) {
-    let pieces = ["**", "*", "`", "](u)", "\n", "\n\n", "- ", "> ", "```\n", "a", "b c", "ñ", "\r\n", "# ", "\n---\n", "| a |\n"]
+    let pieces = ["**", "*", "`", "](u)", "\n", "\n\n", "- ", "> ", "```\n", "a", "b c", "ñ", "\r\n", "# ", "\n---\n", "| a |\n", "|---|\n", "[^1]", "[^1]: ", "- [x] ", "![p](foto.png)", "/*"]
     let rng = seed * 7919 + 29
     let desk = Mutex.new(new_desk())
     provide { Book(desk), CountPaints(desk) } {
-        let d = bemd_core.Document.from_bytes(hard_cases()[seed % 7])
+        let d = bemd_core.Document.from_bytes(hard_cases()[seed % 9])
         let v = in_mode(d, 0, 1500.0, 6000.0, .Split)
         for step in 0..60u64 {
             rng = (rng * 1103515245 + 12345) % 2147483648
             let at = bemd_core.floor_boundary(d.buffer, rng / 64 % (d.buffer.len() + 1))
             let to = bemd_core.floor_boundary(d.buffer, std.num.min(at + rng / 7 % 9, d.buffer.len()))
-            v.apply(d.splice(at, std.num.max(to, at) - at, pieces[rng / 32 % 16]))
+            v.apply(d.splice(at, std.num.max(to, at) - at, pieces[rng / 32 % 22]))
             if step % 7 == 6 {
                 v.set_mode(.Read)
                 v.render(d, 0, "")

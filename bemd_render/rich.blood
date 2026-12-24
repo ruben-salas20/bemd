@@ -1,5 +1,5 @@
-/// Tablas, casillas, notas al pie, imágenes y colores del código. Son piezas sueltas: `scene` decide
-/// cuándo se usan.
+/// Tablas, casillas, notas al pie, imágenes y colores del código. Aquí están sus medidas y su dibujo;
+/// `scene` decide cuándo se usan.
 ///
 /// Los offsets cuentan desde el principio del texto que recibe cada función.
 namespace bemd_render
@@ -87,6 +87,16 @@ pub fn footnotes(text: [u8], spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Foot
             let to = std.bytes.find_byte(text, id, text.len(), ']')
             if to < text.len() { out.push(FootnoteSpan { from, to: to + 1, id_from: id, id_to: to, definition: false }) }
         }
+    }
+}
+
+/// Une las líneas de un bloque de definiciones, salvo las que abren otra nota: dos notas seguidas son
+/// un solo bloque para `bemd_core`. Los saltos duros se quedan.
+pub fn join_note_lines(mut text: [u8]) {
+    for i in 0..text.len() {
+        if text[i] != '\n' || footnote_definition(text[i + 1..text.len()]).is_some() { continue }
+        let hard = i > 1 && text[i - 1] == ' ' && text[i - 2] == ' ' || i > 0 && text[i - 1] == '\\'
+        if !hard { text[i] = ' ' }
     }
 }
 
@@ -251,6 +261,93 @@ pub fn image_size(pixels_w: u32, pixels_h: u32, width: f32, scale: f32) -> (f32,
     (std.num.max(std.f32.round(w), 1.0), std.num.max(std.f32.round(w * pixels_h.to_f32() / pixels_w.to_f32()), 1.0))
 }
 
+/// Una imagen de una hoja: lo que respondió `Shaper.image` y su sitio, desde donde empiezan las
+/// imágenes de la hoja.
+priv struct LeafImage {
+    path: str
+    info: ImageInfo
+    area: Rect
+}
+
+/// Las rutas de las imágenes de `text`, cuyos marcadores están en `spans`. Verdadero si no hay nada
+/// más que ver. Una imagen por referencia, `![a][b]`, no sale.
+priv fn image_targets(text: [u8], spans: Vec<bemd_core.InlineSpan>, mut fragments: Fragments, mut out: Vec<str>) -> bool {
+    out.clear()
+    fragments.read(text, spans)
+    let alone = true
+    let inside: Vec<Cut> = []
+    for f in fragments.items {
+        if !f.is_closed() || text[f.from] != '!' { continue }
+        inside.push(Cut { at: f.from, len: f.to - f.from })
+        if image_target(text[f.close..f.to]) is .Some(path) { out.push(path) } else { alone = false }
+    }
+    if out.len() == 0 { return false }
+    let next: u64 = 0
+    for i in 0..text.len() {
+        if text[i] <= ' ' { continue }
+        while next < spans.len() && spans[next].end.to_u64() <= i { next += 1 }
+        if next < spans.len() && spans[next].start.to_u64() <= i && (spans[next].style & bemd_core.MARKER) != 0 { continue }
+        let covered = false
+        for c in inside { if i >= c.at && i < c.at + c.len { covered = true } }
+        if !covered { return false }
+    }
+    alone
+}
+
+/// La ruta de `](ruta "título")`, sin escapes.
+priv fn image_target(close: [u8]) -> Option<str> {
+    if close.len() < 4 || close[1] != '(' { return .None }
+    let end = close.len() - 1
+    let i: u64 = 2
+    while i < end && close[i] <= ' ' { i += 1 }
+    let quoted = i < end && close[i] == '<'
+    if quoted { i += 1 }
+    let out = std.bytes.Bytes.new()
+    while i < end && (if quoted { close[i] != '>' } else { close[i] > ' ' }) {
+        if close[i] == '\\' && i + 1 < end && close[i + 1] < 127 && !std.text.is_ascii_alnum(close[i + 1]) {
+            i += 1
+        } else if close[i] == '%' && i + 2 < end && hex(close[i + 1]) is .Some(high) && hex(close[i + 2]) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            i += 3
+            continue
+        }
+        out.push_byte(close[i])
+        i += 1
+    }
+    if out.len() == 0 || !std.bytes.is_valid_utf8(out) { return .None }
+    .Some(out.into_str_lossy())
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = c | 32
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+/// Entre dos imágenes, y entre el texto y la primera.
+const IMAGE_GAP: f32 = 8.0
+
+/// Pone las imágenes de izquierda a derecha, en tantas filas como hagan falta. Devuelve el alto.
+priv fn flow_images(mut images: Vec<LeafImage>, width: f32, scale: f32) -> f32 {
+    let gap = std.f32.round(IMAGE_GAP * scale)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let row: f32 = 0.0
+    for m in mut images {
+        if m.info.id < 0 { continue }
+        let (w, h) = image_size(m.info.width, m.info.height, width, scale)
+        if x > 0.0 && x + w > width {
+            x = 0.0
+            y += row + gap
+            row = 0.0
+        }
+        m.area = Rect { x, y, w, h }
+        x += w + gap
+        row = std.num.max(row, h)
+    }
+    y + row
+}
+
 pub fn image_draw(id: i32, x: f32, y: f32, w: f32, h: f32) -> Draw {
     Draw { page: IMAGE_PAGE + id, x: std.f32.round(x), y: std.f32.round(y), w, h }
 }
@@ -298,6 +395,8 @@ priv struct CellText {
     notes: Vec<FootnoteSpan>
     fragments: Fragments
     hide: Vec<Cut>
+    /// Las barras de `\|`, que no se ven.
+    bars: Vec<Cut>
     runs: Vec<Run>
     rects: Vec<Rect>
     starts: Vec<u32>
@@ -310,7 +409,7 @@ pub fn TableLayout.new() -> TableLayout {
         aligns: [], cells: [], lefts: [], widths: [], tops: [], fills: [], scale: 1.0
         cell: CellText {
             text: std.bytes.Bytes.new(), scanner: bemd_core.InlineScanner.new(), spans: [], notes: [], fragments: Fragments.new()
-            hide: [], runs: [], rects: [], starts: [], shifts: []
+            hide: [], bars: [], runs: [], rects: [], starts: [], shifts: []
         }
     }
 }
@@ -409,9 +508,8 @@ pub fn table_para(header: bool) -> Para {
 /// Lo que separa el texto de una fila de sus bordes, arriba y abajo.
 priv fn table_pad(header: bool) -> f32 { if header { 8.0 } else { 4.0 } }
 
-/// Compone una celda en `SLOT_LEAF`, con los marcadores ocultos. `width` 0 no parte líneas.
-priv fn CellText.shape(mut c: CellText, source: [u8], cell: TableCell, header: bool, scale: f32, width: f32) -> Extent needs { Shaper } {
-    let para = table_para(header).scaled(scale, width)
+/// Lee lo que se ve de una celda, con los marcadores ocultos.
+priv fn read_cell(mut c: CellText, source: [u8], cell: TableCell) {
     cell.copy_into(source, mut c.text)
     c.scanner.scan_leaf(c.text, mut c.spans)
     footnotes(c.text, c.spans, mut c.notes)
@@ -423,6 +521,23 @@ priv fn CellText.shape(mut c: CellText, source: [u8], cell: TableCell, header: b
     c.fragments.hidden(c.spans, mut c.hide)
     fold_spans(c.hide, mut c.spans)
     fold_text(c.hide, mut c.text)
+}
+
+/// Correspondencia entre la celda recién leída y `source`, contando desde el principio de este.
+priv fn map_cell(mut c: CellText, source: [u8], cell: TableCell) -> TextMap {
+    c.bars.clear()
+    for i in cell.from..cell.to {
+        if source[i] == '\\' && i + 1 < cell.to && source[i + 1] == '|' { c.bars.push(Cut { at: i - cell.from, len: 1, inline: true }) }
+    }
+    let map = TextMap { hidden: cell.from, shown: c.text.len() }
+    merge_cuts(c.bars, c.hide, mut map.cuts)
+    map
+}
+
+/// Compone una celda en `SLOT_LEAF`. `width` 0 no parte líneas.
+priv fn CellText.shape(mut c: CellText, source: [u8], cell: TableCell, header: bool, scale: f32, width: f32) -> Extent needs { Shaper } {
+    let para = table_para(header).scaled(scale, width)
+    read_cell(mut c, source, cell)
     c.runs.clear()
     rich_runs(para, c.spans, mut c.runs)
     Shaper.shape(SLOT_LEAF, c.text, c.runs, para)
@@ -564,18 +679,116 @@ priv fn TableLayout.border(t: TableLayout, column: u64) -> f32 { t.lefts[column]
 
 /// Las líneas y los fondos de código, que van debajo del texto. `(x, y)` es la esquina de la tabla.
 pub fn TableLayout.emit(t: TableLayout, x: f32, y: f32, mut out: Vec<Draw>) {
+    for row in 0..t.rows() { t.emit_row(row, x, y + t.tops[row], mut out) }
+}
+
+/// Lo mismo de una sola fila, colocada en `(x, y)`.
+pub fn TableLayout.emit_row(t: TableLayout, row: u64, x: f32, y: f32, mut out: Vec<Draw>) {
     let k = t.scale
     let thick = std.num.max(std.f32.round(k), 1.0)
+    let top = t.tops[row]
+    let end = t.tops[row + 1]
     // Debajo de la cabecera y entre filas; la última no lleva.
-    for row in 0..t.rows().saturating_sub(1) {
-        out.push(Draw { color: if row == 0 { COAGULO } else { LINEA }, x, y: y + t.tops[row + 1] - thick, w: t.width(), h: thick })
+    if row == 0 || row + 1 < t.rows() {
+        out.push(Draw { color: if row == 0 { COAGULO } else { LINEA }, x, y: y + end - top - thick, w: t.width(), h: thick })
     }
-    if t.rows() == 1 { out.push(Draw { color: COAGULO, x, y: y + t.height() - thick, w: t.width(), h: thick }) }
-    for f in t.fills {
+    // Están por filas: así dibujar una fila no recorre los de toda la tabla.
+    let first = t.fills.view_of().partition_point({ f => f.y < top })
+    for i in first..t.fills.len() {
+        let f = t.fills[i]
+        if f.y >= end { break }
         out.push(Draw {
-            color: SUPERFICIE_ALTA, x: std.f32.round(x + f.x - 3.0 * k), y: std.f32.round(y + f.y + 4.0 * k)
+            color: SUPERFICIE_ALTA, x: std.f32.round(x + f.x - 3.0 * k), y: std.f32.round(y + f.y - top + 4.0 * k)
             w: std.f32.round(f.w + 6.0 * k), h: std.f32.round(f.h - 7.0 * k)
         })
+    }
+}
+
+/// Huella de lo que se pinta en una fila. Nunca es 0.
+pub fn TableLayout.row_sum(t: TableLayout, source: [u8], row: u64) -> u64 {
+    let h = mix(t.scale.to_bits().to_u64(), if row == 0 { 1 } else { 2 })
+    for k in 0..t.columns() {
+        let c = t.cell(row, k)
+        h = std.hash.wyhash(source[c.from..c.to], h)
+        h = mix(h, t.lefts[k].to_bits().to_u64() << 32 | t.widths[k].to_bits().to_u64())
+        h = mix(h, match t.aligns[k] {
+            .Left => 0
+            .Center => 1
+            .Right => 2
+        })
+    }
+    std.num.max(h, 1)
+}
+
+/// Deja en `SLOT_LEAF` una celda con el ancho de su columna, y en `cell.shifts` lo que se mueve cada
+/// línea para alinearla.
+priv fn TableLayout.shape_cell(mut t: TableLayout, source: [u8], row: u64, column: u64) -> Extent needs { Shaper } {
+    let extent = t.cell.shape(source, t.cell(row, column), row == 0, t.scale, 0.0)
+    if extent.width.to_f32() > t.widths[column] { extent = t.cell.shape(source, t.cell(row, column), row == 0, t.scale, t.widths[column]) }
+    t.cell.align(extent, t.aligns[column], t.widths[column])
+    extent
+}
+
+priv fn TableLayout.pad(t: TableLayout, row: u64) -> f32 { std.f32.round(table_pad(row == 0) * t.scale) }
+priv fn TableLayout.line(t: TableLayout, row: u64) -> f32 { std.f32.round(table_para(row == 0).line * t.scale) }
+
+/// Línea de la celda recién compuesta que hay a la altura `y` de su texto.
+priv fn TableLayout.line_at(t: TableLayout, row: u64, y: f32) -> u64 {
+    std.num.min((std.num.max(y, 0.0) / t.line(row)).to_u64(), t.cell.shifts.len() - 1)
+}
+
+/// Offsets de `source` bajo un punto de una fila, a los dos lados de lo oculto. Fuera de las celdas
+/// vale la más cercana. `(x, y)` cuenta desde la esquina de la fila.
+pub fn TableLayout.hit(mut t: TableLayout, source: [u8], row: u64, x: f32, y: f32) -> (u64, u64) needs { Shaper } {
+    let column: u64 = 0
+    while column + 1 < t.columns() && x >= t.border(column + 1) { column += 1 }
+    let _ = t.shape_cell(source, row, column)
+    let inside = y - t.pad(row)
+    let shift = t.cell.shifts[t.line_at(row, inside)]
+    let at = Shaper.hit(SLOT_LEAF, x - t.lefts[column] - shift, inside).to_u64()
+    let map = map_cell(mut t.cell, source, t.cell(row, column))
+    (map.to_source_start(at), map.to_source(at))
+}
+
+/// Dónde se dibuja el cursor de un offset de `source`, desde la esquina de la fila.
+pub fn TableLayout.caret(mut t: TableLayout, source: [u8], row: u64, offset: u64) -> Rect needs { Shaper } {
+    let column: u64 = 0
+    while column + 1 < t.columns() && t.cell(row, column + 1).from <= offset { column += 1 }
+    let _ = t.shape_cell(source, row, column)
+    let map = map_cell(mut t.cell, source, t.cell(row, column))
+    let r = Shaper.caret(SLOT_LEAF, map.to_visible(offset).to_u32())
+    Rect { x: t.lefts[column] + t.cell.shifts[t.line_at(row, r.y)] + r.x, y: t.pad(row) + r.y, ..r }
+}
+
+/// Añade a `out` los rectángulos del texto de `[from, to)` en una fila, desde la esquina de esta.
+pub fn TableLayout.range_rects(mut t: TableLayout, source: [u8], row: u64, from: u64, to: u64, mut out: Vec<Rect>) needs { Shaper } {
+    for k in 0..t.columns() {
+        let c = t.cell(row, k)
+        if c.from >= to || c.to <= from { continue }
+        let _ = t.shape_cell(source, row, k)
+        let map = map_cell(mut t.cell, source, c)
+        let a = map.to_visible(from)
+        let b = map.to_visible(to)
+        if a >= b { continue }
+        t.cell.rects.clear()
+        Shaper.range_rects(SLOT_LEAF, a.to_u32(), b.to_u32(), mut t.cell.rects)
+        for r in t.cell.rects { out.push(Rect { x: t.lefts[k] + t.cell.shifts[t.line_at(row, r.y)] + r.x, y: t.pad(row) + r.y, ..r }) }
+    }
+}
+
+/// Añade a `out` lo que se lee de `[from, to)` en una fila, con un tabulador entre celdas.
+pub fn TableLayout.push_plain(mut t: TableLayout, source: [u8], row: u64, from: u64, to: u64, mut out: Vec<u8>) {
+    let some = false
+    for k in 0..t.columns() {
+        let c = t.cell(row, k)
+        if c.from >= to || c.to < from { continue }
+        read_cell(mut t.cell, source, c)
+        let map = map_cell(mut t.cell, source, c)
+        if some { out.push('\t') }
+        some = true
+        let a = map.to_visible(from)
+        let b = map.to_visible(to)
+        if a < b { out.push_bytes(t.cell.text.view_range(a, b)) }
     }
 }
 
@@ -593,9 +806,7 @@ pub fn TableLayout.paint_row(mut t: TableLayout, source: [u8], row: u64, page: u
         let from = if k == 0 { 0 } else { (pad + t.border(k)).to_u32() }
         let to = if k + 1 == columns { width } else { std.num.min((pad + t.border(k + 1)).to_u32(), width) }
         if from >= to { return }
-        let extent = t.cell.shape(source, t.cell(row, k), header, t.scale, 0.0)
-        if extent.width.to_f32() > t.widths[k] { extent = t.cell.shape(source, t.cell(row, k), header, t.scale, t.widths[k]) }
-        t.cell.align(extent, t.aligns[k], t.widths[k])
+        let extent = t.shape_cell(source, row, k)
         // Más allá del texto no hay nada que pintar: borra.
         Painter.paint(SLOT_LEAF, 0.0, extent.height + line * 2, to - from, height)
         Painter.upload(page, from, y, to - from, height)

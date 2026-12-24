@@ -89,12 +89,13 @@ const CONSECUTIVE: u32 = 5
 const PREFIX: u32 = 16
 
 /// Los títulos que contienen las letras de `query` en orden, aunque no vayan seguidas y sin
-/// distinguir mayúsculas; primero el que mejor encaja. A igual puntuación, el más corto y después el
-/// que sale antes. Sin filtro salen todos, en el orden del archivo.
+/// distinguir mayúsculas ni acentos: `busqueda` encuentra `Búsqueda`. Primero el que mejor encaja. A
+/// igual puntuación, el más corto y después el que sale antes. Sin filtro salen todos, en el orden
+/// del archivo.
 pub fn fuzzy_filter_headings(headings: [Heading], query: str) -> Vec<HeadingHit> {
     let out: Vec<HeadingHit> = Vec.with_capacity(headings.len())
     let s = Scorer { query: [], title: [], row: [] }
-    lower_into(query.trim(), mut s.query)
+    fold_into(query.trim(), mut s.query)
     if s.query.len() == 0 {
         for index in 0..headings.len() { out.push(HeadingHit { index, score: 0 }) }
         return out
@@ -123,7 +124,7 @@ priv struct Scorer {
 /// La mejor puntuación entre todas las formas de repartir la consulta por el título, o 0 si no cabe.
 priv fn Scorer.score(mut s: Scorer, title: str) -> u32 {
     s.title.clear()
-    lower_into(title, mut s.title)
+    fold_into(title, mut s.title)
     let n = s.title.len()
     if s.query.len() > n { return 0 }
     s.row.clear()
@@ -159,6 +160,16 @@ priv fn Scorer.opens_word(s: Scorer, j: u64) -> bool {
     std.text.is_alphanumeric(s.title[j]) && (j == 0 || !std.text.is_alphanumeric(s.title[j - 1]))
 }
 
-priv fn lower_into(text: str, mut out: Vec<std.text.Char>) {
-    for c in text.chars() { out.push(std.text.lower_char(c)) }
+priv fn fold_into(text: str, mut out: Vec<std.text.Char>) {
+    for c in text.chars() { out.push(unaccented(std.text.lower_char(c))) }
 }
+
+/// Las letras acentuadas del español, sin su acento. `c` ya va en minúscula.
+priv fn unaccented(c: std.text.Char) -> std.text.Char {
+    for i in 0..ACCENTED.len() { if c == ACCENTED[i] { return PLAIN[i] } }
+    c
+}
+
+/// á, é, í, ó, ú, ü y ñ.
+const ACCENTED: [u32; 7] = [0xe1, 0xe9, 0xed, 0xf3, 0xfa, 0xfc, 0xf1]
+const PLAIN: [std.text.Char; 7] = ['a', 'e', 'i', 'o', 'u', 'u', 'n']

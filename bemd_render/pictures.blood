@@ -1,0 +1,81 @@
+/// Las imágenes locales dentro del documento. Con el cursor fuera se dibujan debajo del texto de su
+/// hoja, o en su lugar si la hoja no tiene nada más.
+namespace bemd_render
+
+/// La carpeta de la que parten las rutas relativas: la del documento.
+pub fn View.set_folder(mut v: View, folder: str) {
+    if v.folder.eq(folder) { return }
+    v.folder = folder.clone()
+    v.recheck_pictures()
+    flip(mut v)
+    v.recheck_pictures()
+    flip(mut v)
+}
+
+priv fn View.recheck_pictures(mut v: View) {
+    for g in mut v.groups {
+        for leaf in mut g.leaves { if leaf.pictures.len() > 0 { leaf.dirty = true } }
+    }
+}
+
+priv fn has_image(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        i = std.bytes.find_byte(text, i, text.len(), '!') + 1
+        if i < text.len() && text[i] == '[' { return true }
+    }
+    false
+}
+
+/// Deja en `v.pictures` las imágenes que enseña una hoja, sin colocar. Verdadero si la hoja no tiene otra
+/// cosa y se cargaron todas: entonces sobra su texto. Usa `v.text`.
+priv fn find_pictures(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64) -> bool needs { Shaper } {
+    v.pictures.clear()
+    let kind = v.groups[group].kind
+    if v.raw || kind is .Heading(_) || !block_style(kind).inline || is_focus(v, group, index) { return false }
+    let part = v.groups[group].leaves[index].part
+    v.text.clear()
+    d.buffer.copy_into(start + part.prefix, start + part.body, mut v.text)
+    if !has_image(v.text) { return false }
+    hide_line_starts(kind, part.margin.to_u64(), mut v.text, mut v.line_cuts)
+    scan_leaf(kind, mut v.scanner, v.text, mut v.piece, mut v.spans)
+    let alone = image_targets(v.text, v.spans, mut v.image_fragments, mut v.targets)
+    for target in v.targets {
+        let remote = target.contains("://")
+        let path = if remote || target.starts_with("/") || v.folder.is_empty() { target.clone() } else { std.path.join(v.folder, target) }
+        let info = if remote { ImageInfo {} } else { Shaper.image(path) }
+        if info.id < 0 { alone = false }
+        if !remote { v.pictures.push(LeafImage { path, info, area: Rect {} }) }
+    }
+    alone
+}
+
+/// Coloca en la hoja recién compuesta las imágenes que dejó `find_pictures`.
+priv fn place_pictures(mut v: View, group: u64, index: u64, alone: bool, width: f32) {
+    let text = v.groups[group].leaves[index].height
+    let tall = flow_images(mut v.pictures, width, v.scale)
+    let top = if alone || tall == 0.0 { 0.0 } else { text.to_f32() + std.f32.round(IMAGE_GAP * v.scale) }
+    for p in mut v.pictures { p.area.y += top }
+    v.groups[group].leaves[index].extra = (top + tall).to_u32().saturating_sub(text)
+    std.mem.swap(mut v.groups[group].leaves[index].pictures, mut v.pictures)
+}
+
+/// Pide las imágenes de una hoja que se va a dibujar. Si alguna cambió de tamaño, apareció o desapareció,
+/// hay que volver a componer la hoja.
+priv fn refresh_pictures(mut v: View, group: u64, index: u64) needs { Shaper } {
+    for i in 0..v.groups[group].leaves[index].pictures.len() {
+        let was = v.groups[group].leaves[index].pictures[i].info
+        let now = Shaper.image(v.groups[group].leaves[index].pictures[i].path)
+        v.groups[group].leaves[index].pictures[i].info = now
+        if (was.id < 0) != (now.id < 0) || was.width != now.width || was.height != now.height { v.groups[group].leaves[index].dirty = true }
+    }
+}
+
+priv fn emit_pictures(mut v: View, group: u64, index: u64, x: f32, y: f32) {
+    for i in 0..v.groups[group].leaves[index].pictures.len() {
+        let id = v.groups[group].leaves[index].pictures[i].info.id
+        let r = v.groups[group].leaves[index].pictures[i].area
+        if id < 0 || y + r.y > v.height || y + r.y + r.h < 0.0 { continue }
+        v.draws.push(image_draw(id, x + r.x, y + r.y, r.w, r.h))
+    }
+}

@@ -128,6 +128,11 @@ priv fn picture_with(name: str, markdown: str, selected: Option<bemd_core.Select
     let s = selected ?? bemd_core.Selection.at(d.buffer.len())
     v.set_selection(s.anchor, s.head)
     v.render(d, s.head, "")
+    compare_window(name, dir)?
+}
+
+/// La ventana tal como está, comparada con `name.png`.
+priv fn compare_window(name: str, dir: std.r#test.TempDir) -> Picture needs { Platform, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.compress.deflate.Error } {
     let shot = dir.join("$name.png") ?? "$name.png"
     assert Platform.snapshot(shot) == 0
     let bytes = std.sys.Fs.read(shot)?
@@ -223,6 +228,78 @@ test "cada elemento se ve como dice la sección 2 del diseño" {
         let line = picture_of("regla", "Antes.\n\n---", dir)?.find(bemd_render.COAGULO)
         assert line.x == LEFT + 375 && line.w == 150 && line.h == 1 && line.count == 150
 
+        Platform.close()
+    }
+}
+
+test "código, tablas, notas, casillas e imágenes se ven como dice la sección 2 del diseño" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("referencia", REFERENCE_WIDTH, REFERENCE_HEIGHT, REFERENCE_SCALE, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd-referencia")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Un tono por clase de palabra, y el diff en verde y rojo.
+        let code = "```rust\n// Un comentario\nfn sumar(a: u32) -> u32 { a + 12 }\nlet s = \"texto\";\n```\n\n```diff\n-antes\n+después\n```"
+        let toned = picture_of("codigo-lenguajes", code, dir)?
+        for color in [
+            bemd_render.TONO_PALABRA_CLAVE, bemd_render.TONO_TIPO, bemd_render.TONO_CADENA, bemd_render.TONO_NUMERO
+            bemd_render.TONO_FUNCION, bemd_render.TONO_COMENTARIO, bemd_render.TONO_ANADIDO,
+        ] { assert toned.find(color).count > 0 }
+
+        // Tabla: una línea `coagulo` bajo la cabecera, del ancho de sus columnas, y ni una barra a la vista.
+        let table = "| Pieza | Cuesta | Nota |\n|:--|--:|:-:|\n| Búfer | 0.005 | **fijo** |\n| Pango | 0.080 | con `runs` dentro |"
+        let drawn = picture_of("tabla", table, dir)?
+        let rule = drawn.find(bemd_render.COAGULO)
+        assert rule.x == LEFT && rule.h == 1 && rule.count == rule.w && rule.w > 300
+        assert drawn.find(bemd_render.LINEA).count == rule.w && drawn.find(bemd_render.MARCADOR).count == 0
+        // Con el cursor dentro es Markdown.
+        let raw = picture_with("tabla-activa", table, .Some(bemd_core.Selection.at(4)), dir)?
+        assert raw.find(bemd_render.COAGULO).count == 0 && raw.find(bemd_render.MARCADOR).count > 0
+        // Seleccionada desde fuera sigue dibujada, con la selección en sus celdas.
+        let lit = picture_with("tabla-seleccion", table, .Some(bemd_core.Selection { anchor: 2, head: table.len() + 5 }), dir)?
+        assert lit.find(bemd_render.SELECCION).count > 1000 && lit.find(bemd_render.COAGULO) == rule
+
+        // Notas: la llamada en `enlace`, y la definición más pequeña, sin corchetes ni dos puntos.
+        let notes = picture_of("notas", "Un dato con llamada[^1] y otra[^fuente].\n\n[^1]: Medido en la **máquina** de desarrollo.\n[^fuente]: Ver `--bench`.", dir)?
+        assert notes.find(bemd_render.ENLACE).count > 0 && notes.find(bemd_render.MARCADOR).count == 0
+
+        // Una imagen sola ocupa el sitio del párrafo; con texto, va debajo. Nunca pasa de la columna.
+        let image = picture_of("imagen", "Antes.\n\n![captura]($H1_PNG)\n\nDespués.", dir)?
+        let title = image.find(bemd_render.CARMESI)
+        assert title.count > 100 && title.x >= LEFT && title.x + title.w <= LEFT + 900
+        // Con el cursor en el párrafo se ve el Markdown y no la imagen.
+        let markdown = picture_with("imagen-activa", "Antes.\n\n![captura]($H1_PNG)\n\nDespués.", .Some(bemd_core.Selection.at(12)), dir)?
+        assert markdown.find(bemd_render.CARMESI).count == 0
+
+        Platform.close()
+    }
+}
+
+test "búsqueda, paleta e índice se ven como dice la sección 3 del diseño" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("referencia", REFERENCE_WIDTH, REFERENCE_HEIGHT, REFERENCE_SCALE, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd-referencia")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = "# Guía\n\nLa sangre y otra sangre, con **sangre** dentro.\n\n## Búsqueda\n\nTexto.\n\n### Atajos\n\nMás texto.\n\n## Índice\n\nFin.\n"
+
+        let e = Editor.new(text, .None, window_size())
+        send(mut e, EV_KEY, 'f', MOD_CTRL, "")
+        send(mut e, EV_TEXT, 0, 0, "sangre")
+        let search = compare_window("busqueda", dir)?
+        // Tres coincidencias con el mismo fondo; solo la activa lleva borde.
+        assert search.find(bemd_render.HALLAZGO).count > 3000
+        assert search.find(bemd_render.SELECCION).count == 0
+        send(mut e, EV_KEY, KEY_ESCAPE, 0, "")
+
+        send(mut e, EV_KEY, 'o', MOD_CTRL, "")
+        send(mut e, EV_TEXT, 0, 0, "busq")
+        let _ = compare_window("paleta", dir)?
+        send(mut e, EV_KEY, KEY_ENTER, 0, "")
+
+        send(mut e, EV_KEY, 'o', MOD_CTRL | MOD_SHIFT, "")
+        let index = compare_window("indice", dir)?
+        let bar = index.find(bemd_render.PANEL)
+        assert bar.x < 5 && bar.w > 300
         Platform.close()
     }
 }

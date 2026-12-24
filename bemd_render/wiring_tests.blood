@@ -1,0 +1,210 @@
+/// Lo que une la fase 3 con la vista: tablas, colores, notas, imágenes, casillas, búsqueda, paleta e
+/// índice dentro de un documento vivo.
+namespace bemd_render
+
+/// Dónde está `needle` en el documento.
+priv fn place_of(d: bemd_core.Document, needle: str) -> u64 {
+    let out = std.bytes.Bytes.new()
+    d.buffer.copy_into(0, d.buffer.len(), mut out)
+    (out.to_str() ?? "").find(needle) ?? std.u64.MAX
+}
+
+/// Las imágenes del último fotograma.
+priv fn images(v: View) -> Vec<Draw> {
+    let out: Vec<Draw> = []
+    for x in v.draws { if x.page >= IMAGE_PAGE { out.push(x) } }
+    out
+}
+
+test "una tabla se dibuja con el cursor fuera y vuelve a Markdown con el cursor dentro" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("Arriba\n\n| a | b |\n|---|---|\n| **c** | d |\n\nAbajo\n")
+        let v = in_mode(d, 0, 920.0, 900.0, .Live)
+        assert is_grid(v, 1) && boxes(v, COAGULO).len() > 0
+        let drawn = v.groups[1].height
+        v.render(d, place_of(d, "c**"), "")
+        assert !is_grid(v, 1) && boxes(v, COAGULO).len() == 0
+        assert v.groups[1].height != drawn
+        v.render(d, 0, "")
+        assert is_grid(v, 1) && v.groups[1].height == drawn
+        // En Lectura se dibuja esté donde esté el cursor.
+        v.set_mode(.Read)
+        v.render(d, place_of(d, "c**"), "")
+        assert is_grid(v, 1)
+    }
+    let _ = desk.into_inner()
+}
+
+test "entrar y salir de una tabla deja quieta la línea del cursor" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(repeated("Un párrafo.\n\n| a | b |\n|---|---|\n| c | d |\n| e | f |\n\n", 30))
+        let v = in_mode(d, 0, 920.0, 900.0, .Live)
+        v.scroll_by(1500.0)
+        v.render(d, 0, "")
+        let entered: u64 = 0
+        for i in 0..200u64 {
+            let x = 100.0 + (i * 97 % 700).to_f32()
+            let y = 200.0 + (i * 211 % 500).to_f32()
+            let at = v.locate(d, x, y)
+            v.hold(true)
+            v.render(d, at, "")
+            let pressed = v.caret_rect()
+            assert v.locate(d, x, y) == at
+            v.hold(false)
+            v.render(d, at, "")
+            if v.active is .Some(a) && v.groups[a.group].kind is .Table { entered += 1 }
+            assert std.f32.abs(v.caret_rect().y + v.caret_rect().h / 2.0 - pressed.y - pressed.h / 2.0) <= 12.0
+        }
+        assert entered > 50
+    }
+    let _ = desk.into_inner()
+}
+
+test "una tabla enorme se queda en Markdown" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        for text in ["| a | b |\n|---|---|\n${repeated("| c | d |\n", 2100)}\nFin", "| a |\n|---|\n| ${repeated("palabra ", 900)} |\n\nFin"] {
+            let d = bemd_core.Document.from_bytes(text)
+            let v = in_mode(d, d.buffer.len(), 920.0, 900.0, .Live)
+            v.scroll_by(-1000000.0)
+            v.render(d, d.buffer.len(), "")
+            assert v.groups[0].flat && !is_grid(v, 0)
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+test "los colores del código tras editar al azar son los de leerlo entero" (seed: u64) {
+    let pieces = ["/*", "*/", "\"", "\n", "let x = 1", "// y", "```", "\n\n", "'", "a"]
+    let rng = seed * 7919 + 41
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("---\na: \"b\"\n---\n\n```rust\n${repeated("let a = \"b\"; // c\n", 200)}```\n\nFin")
+        let v = in_mode(d, d.buffer.len(), 920.0, 60000.0, .Live)
+        for _ in 0..40 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            let at = bemd_core.floor_boundary(d.buffer, rng / 64 % (d.buffer.len() + 1))
+            let gone = std.num.min(rng / 7 % 5, d.buffer.len() - at)
+            v.apply(d.splice(at, gone, pieces[rng / 32 % 10]))
+            v.render(d, at, "")
+            for g in 0..v.groups.len() {
+                if !has_tones(v.groups[g].kind) { continue }
+                let last = v.groups[g].leaves.len() - 1
+                learn_tones(mut v, d, g, last, d.blocks.start_of(g))
+                let kept = v.groups[g].tones.clone()
+                v.groups[g].tones.clear()
+                learn_tones(mut v, d, g, last, d.blocks.start_of(g))
+                for n in 0..last + 1 { assert v.groups[g].tones[n] == kept[n] }
+            }
+        }
+    }
+}
+
+test "abrir un comentario recompone las hojas de detrás, y teclear sin más, solo la suya" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("```rust\n${repeated("let a = 1;\n", 200)}```\n\nFin")
+        let v = in_mode(d, 0, 920.0, 60000.0, .Live)
+        let count = v.groups[0].leaves.len()
+        assert count > 2
+        v.apply(d.splice(8, 0, "x"))
+        sync_leaves(mut v, d)
+        for n in 1..count { assert !v.groups[0].leaves[n].dirty }
+        v.render(d, 8, "")
+        v.apply(d.splice(8, 0, "/*"))
+        sync_leaves(mut v, d)
+        for n in 0..count { assert v.groups[0].leaves[n].dirty }
+    }
+}
+
+test "las notas al pie solo enseñan sus marcadores si el cursor los toca" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("Dato[^1].\n\n[^1]: Una nota.\n\nFin")
+        let v = in_mode(d, d.buffer.len(), 920.0, 900.0, .Live)
+        compose(mut v, SLOT_LEAF, d, 0, 0, 0, 0, "")
+        assert text_in(desk, SLOT_LEAF) == "Dato1."
+        compose(mut v, SLOT_LEAF, d, 1, 0, d.blocks.start_of(1), 0, "")
+        assert text_in(desk, SLOT_LEAF) == "1 Una nota." && v.groups[1].note
+        // 22 px de línea, frente a los 28 del párrafo.
+        assert v.groups[1].leaves[0].height == 22
+        // Con el cursor en el texto siguen ocultos; se ven al tocarlos.
+        v.render(d, place_of(d, "nota"), "")
+        assert text_in(desk, SLOT_ACTIVE).starts_with("1 Una nota.")
+        v.render(d, place_of(d, "1]:"), "")
+        assert text_in(desk, SLOT_ACTIVE).starts_with("[^1]: Una nota.")
+    }
+    let _ = desk.into_inner()
+}
+
+test "una imagen ocupa el sitio de su texto, y con el cursor dentro se ve el Markdown" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("![pie](foto.png)\n\nx ![pie](foto.png) y\n\n![pie](falta.png)\n\nFin")
+        let v = in_mode(d, d.buffer.len(), 920.0, 1500.0, .Live)
+        assert images(v).len() == 2
+        for x in images(v) { assert x.w == 400.0 && x.h == 200.0 && x.page == IMAGE_PAGE + 7 }
+        let first = v.groups[0].leaves[0]
+        assert first.height + first.extra == 200 && first.strips.len() == 0
+        // Junto a otro texto va debajo, y si falta el archivo se ve el texto alternativo.
+        let second = v.groups[1].leaves[0]
+        assert second.extra.to_f32() == 200.0 + IMAGE_GAP
+        compose(mut v, SLOT_LEAF, d, 2, 0, d.blocks.start_of(2), 0, "")
+        assert text_in(desk, SLOT_LEAF).contains("pie") && !text_in(desk, SLOT_LEAF).contains("falta")
+
+        v.render(d, 3, "")
+        assert text_in(desk, SLOT_ACTIVE).starts_with("![pie](foto.png)") && images(v).len() == 1
+        v.render(d, d.buffer.len(), "")
+        assert images(v).len() == 2
+    }
+    let _ = desk.into_inner()
+}
+
+test "las coincidencias se marcan en párrafos y en tablas, y siguen al documento" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("sal\n\n| a | sal |\n|---|---|\n| sal | d |\n\nFin")
+        let v = in_mode(d, d.buffer.len(), 920.0, 900.0, .Live)
+        v.open_search()
+        let .Some(m) = v.search_for(d, "SAL", 0) else {
+            assert false
+            return
+        }
+        assert m.start == 0
+        v.render(d, d.buffer.len(), "")
+        assert is_grid(v, 1) && boxes(v, HALLAZGO).len() == 3
+        // Solo la activa lleva borde.
+        let framed = boxes(v, CARMESI).len()
+        assert v.search_step(d, true) is .Some(last) && last.start == place_of(d, "sal | d")
+        v.render(d, d.buffer.len(), "")
+        assert boxes(v, HALLAZGO).len() == 3 && boxes(v, CARMESI).len() == framed
+
+        // Editar con la búsqueda abierta la repite.
+        v.apply(d.splice(d.buffer.len(), 0, " sal"))
+        v.render(d, d.buffer.len(), "")
+        assert boxes(v, HALLAZGO).len() == 4
+        v.close_search()
+        v.render(d, d.buffer.len(), "")
+        assert boxes(v, HALLAZGO).len() == 0 && !v.is_searching() && v.typing() == .Document
+    }
+    let _ = desk.into_inner()
+}
+
+test "el índice se esconde si la ventana es estrecha, y un clic da su título" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("# Uno\n\nA\n\n## Dos\n\nB")
+        let v = in_mode(d, 2, 1200.0, 900.0, .Live)
+        let left = v.caret_rect().x
+        v.set_index(true)
+        v.render(d, 2, "")
+        assert v.sidebar.area.w == 248.0 && v.caret_rect().x > left
+        let hit = v.hit_panel(d, v.sidebar.area.x + 40.0, v.sidebar.area.y + v.sidebar.row * 1.5)
+        assert hit == .Heading { at: place_of(d, "Dos") }
+        assert v.hit_panel(d, 800.0, 400.0) == .None
+        v.resize(859.0, 900.0, 1.0)
+        v.render(d, 2, "")
+        assert v.sidebar.area.w == 0.0 && v.index
+    }
+    let _ = desk.into_inner()
+}

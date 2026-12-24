@@ -362,11 +362,15 @@ pub fn mark_matches(search: bemd_core.SearchState, map: TextMap, slot: u32, star
 }
 
 /// Dibuja las marcas de una hoja colocada en `(x, y)`. Va antes que el texto, para quedar detrás.
-/// `view_h` es el alto de la ventana: lo que queda fuera no se emite.
-pub fn emit_matches(marks: [MatchMark], x: f32, y: f32, view_h: f32, mut out: Vec<Draw>) {
+/// La activa lleva el mismo fondo, que da contraste al texto, y un borde carmesí. `view_h` es el alto
+/// de la ventana: lo que queda fuera no se emite.
+pub fn emit_matches(marks: [MatchMark], x: f32, y: f32, view_h: f32, scale: f32, mut out: Vec<Draw>) {
+    let b = std.num.max(std.f32.round(1.5 * scale), 1.0)
     for m in marks {
-        let top = y + m.rect.y
-        if top >= view_h || top + m.rect.h <= 0.0 { continue }
-        out.push(Draw { color: if m.active { CARMESI } else { HALLAZGO }, x: x + m.rect.x, y: top, w: m.rect.w, h: m.rect.h })
+        let r = Rect { x: x + m.rect.x, y: y + m.rect.y, ..m.rect }
+        if r.y >= view_h || r.y + r.h <= 0.0 { continue }
+        if m.active { out.push(Draw { color: CARMESI, x: r.x - b, y: r.y, w: r.w + 2.0 * b, h: r.h }) }
+        let inset = if m.active { b } else { 0.0 }
+        out.push(Draw { color: HALLAZGO, x: r.x, y: r.y + inset, w: r.w, h: r.h - 2.0 * inset })
     }
 }

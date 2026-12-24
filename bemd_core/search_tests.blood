@@ -270,8 +270,11 @@ test "sin filtro salen todos en su orden" {
     assert ranked(["b", "a"], "  ") == "b | a"
 }
 
-test "el filtro exige las letras en orden y no distingue mayúsculas" {
-    assert ranked(["Instalación", "Uso", "Límites"], "ION") == ""
+test "el filtro exige las letras en orden y no distingue mayúsculas ni acentos" {
+    assert ranked(["Instalación", "Uso", "Límites"], "ION") == "Instalación"
+    assert ranked(["Búsqueda", "Uso"], "busqueda") == "Búsqueda" && ranked(["Busqueda"], "BÚSQUEDA") == "Busqueda"
+    assert ranked(["Año del pingüino: ávido, café, aquí, camión, tú"], "anodelpinguinoavidocafeaquicamiontu") != ""
+    assert ranked(["Uso"], "noi") == ""
     assert ranked(["Instalación", "Uso", "Límites"], "ALACIÓN") == "Instalación"
     assert ranked(["Instalación", "Uso", "Límites"], "itl") == "Instalación"
     assert ranked(["Uso"], "usos") == ""

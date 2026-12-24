@@ -25,6 +25,10 @@ pub struct Editor {
     priv clicked: (u64, u64)
     priv scanner: bemd_core.InlineScanner
     priv fragments: bemd_render.Fragments
+    /// Dónde estaba el cursor al empezar a buscar: cada letra nueva busca desde aquí.
+    priv origin: u64
+    /// Dónde está el puntero: la rueda no lo dice.
+    priv pointer: (f32, f32)
 }
 
 /// Lo que abarca cada paso de un arrastre: depende de si empezó con uno, dos o tres clics.
@@ -69,11 +73,24 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
         quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, drag: .None, clicked: (0, 0)
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
+        origin: 0, pointer: (-1.0, -1.0)
     }
     // El cursor empieza en el texto, no antes del `# ` oculto.
     e.selection = bemd_core.Selection.at(e.doc.blocks.get(0).prefix)
-    e.refresh_title()
+    e.follow_path()
     e
+}
+
+/// El documento pasa a ser el archivo `path`.
+pub fn Editor.set_path(mut e: Editor, move path: str) {
+    e.path = .Some(path)
+    e.follow_path()
+}
+
+/// La ruta decide el título y de dónde parten las imágenes.
+priv fn Editor.follow_path(mut e: Editor) {
+    e.view.set_folder(if e.path is .Some(p) { std.path.parent(p) ?? "" } else { "" })
+    e.refresh_title()
 }
 
 pub fn Editor.unsaved(e: Editor) -> bool { !e.history.is_saved() }
@@ -186,7 +203,8 @@ pub fn Editor.set_mode(mut e: Editor, mode: bemd_render.ViewMode) {
     e.view.set_mode(mode)
 }
 
-/// Conserva el tamaño del texto, el modo zen y el modo de vista de `from` al abrir otro archivo.
+/// Conserva el tamaño del texto, el modo zen, el índice y el modo de vista de `from` al abrir otro
+/// archivo.
 pub fn Editor.preserve_view_prefs(mut e: Editor, from: Editor) { e.view.copy_prefs(from.view) }
 
 /// Teclas que cambian el documento. Deshacer y rehacer también.
@@ -238,6 +256,12 @@ priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
 
 pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     match ev.kind {
+        EV_TEXT if e.view.typing() != .Document => {
+            e.take_text(ev)
+            e.set_query("${e.view.query()}${std.text.from_utf8_lossy(e.incoming)}")
+        }
+        // Una tecla muerta a medias no se ve en los paneles.
+        EV_PREEDIT if e.view.typing() != .Document => {}
         EV_TEXT | EV_PREEDIT if e.is_reading() => {}
         EV_TEXT => {
             e.release()
@@ -254,12 +278,15 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         }
         EV_KEY => { e.key(ev) }
         EV_MOUSE_DOWN => { e.press(ev) }
-        EV_MOUSE_MOVE => { e.drag_to(ev) }
+        EV_MOUSE_MOVE => {
+            e.pointer = (ev.x, ev.y)
+            e.drag_to(ev)
+        }
         EV_MOUSE_UP => { e.release() }
         EV_WHEEL => {
             if (ev.mods & MOD_CTRL) != 0 {
                 e.view.set_zoom(e.view.zoom * std.f32.pow(ZOOM_STEP, ev.y))
-            } else {
+            } else if !e.view.scroll_index(e.pointer.0, e.pointer.1, 0.0 - ev.y * 90.0 * e.view.ui_scale) {
                 e.view.scroll_by(0.0 - ev.y * 90.0 * e.view.scale)
                 e.show_scrollbar()
             }
@@ -345,10 +372,22 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
     e.release()
     if ctrl && ev.key == 'q' { return e.ask_quit() }
     e.disarm()
+    if e.view.typing() != .Document && e.panel_key(ev, ctrl, shift) { return }
     if e.is_reading() && edits(ev.key, ctrl) { return }
     match ev.key {
         'e' if ctrl && !shift => { e.set_mode(if e.is_reading() { .Live } else { .Read }) }
         'e' | '\\' if ctrl => { e.set_mode(if e.view.mode() == .Split { .Live } else { .Split }) }
+        'f' if ctrl => {
+            e.preedit.clear()
+            e.origin = s.start()
+            e.view.open_search()
+        }
+        'o' if ctrl && shift => { e.view.set_index(!e.view.index) }
+        'o' if ctrl => {
+            e.preedit.clear()
+            e.view.open_palette(e.doc)
+        }
+        KEY_ESCAPE => { if e.view.is_searching() { e.view.close_search() } }
         's' if ctrl => { e.save() }
         'z' if ctrl => {
             let step = if shift { e.history.redo(mut e.doc) } else { e.history.undo(mut e.doc) }
@@ -396,11 +435,74 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
     }
 }
 
+// ---- Paneles ----
+
+/// Una tecla con el teclado en la búsqueda o en la paleta. Falso si es un atajo de toda la ventana. Las
+/// demás se quedan aquí: ninguna toca el documento.
+priv fn Editor.panel_key(mut e: Editor, ev: Event, ctrl: bool, shift: bool) -> bool {
+    let choosing = e.view.typing() == .Palette
+    match ev.key {
+        'f' | 'o' | 'e' | '\\' | 's' | '0' | '+' | '=' | '-' if ctrl => { return false }
+        KEY_F11 => { return false }
+        KEY_BACKSPACE => {
+            let q = e.view.query()
+            if q.len() > 0 { e.set_query("${q[0..q.floor_char_boundary(q.len() - 1)]}") }
+        }
+        KEY_UP if choosing => { let _ = e.view.palette_key(e.doc, .Up) }
+        KEY_DOWN if choosing => { let _ = e.view.palette_key(e.doc, .Down) }
+        KEY_ENTER if choosing => { if e.view.palette_key(e.doc, .Enter) is .Some(at) { e.go_to_heading(at) } }
+        KEY_ESCAPE if choosing => { let _ = e.view.palette_key(e.doc, .Esc) }
+        KEY_ENTER => {
+            if e.view.search_step(e.doc, shift) is .Some(m) {
+                e.origin = m.start
+                e.show_match(m)
+            }
+        }
+        KEY_ESCAPE => { e.view.close_search() }
+        _ => {}
+    }
+    true
+}
+
+/// Filtra la paleta, o busca desde donde estaba el cursor. Sin resultados, el cursor vuelve allí.
+priv fn Editor.set_query(mut e: Editor, query: str) {
+    if e.view.typing() == .Palette { return e.view.filter_palette(query) }
+    if e.view.search_for(e.doc, query, e.origin) is .Some(m) { return e.show_match(m) }
+    e.origin = bemd_core.floor_boundary(e.doc.buffer, std.num.min(e.origin, e.doc.buffer.len()))
+    e.move_to(e.origin, false)
+    e.view.center_caret()
+}
+
+/// Selecciona la coincidencia: así se ve aunque esté en texto oculto, y al cerrar la búsqueda el cursor
+/// queda en ella.
+priv fn Editor.show_match(mut e: Editor, m: bemd_core.Match) {
+    e.select(bemd_core.Selection { anchor: m.start, head: m.end }, false)
+    e.view.center_caret()
+}
+
+priv fn Editor.go_to_heading(mut e: Editor, at: u64) {
+    e.view.type_in_document()
+    e.move_to(at, false)
+    e.view.pin_to_top()
+}
+
 // ---- Ratón ----
 
 priv fn Editor.press(mut e: Editor, ev: Event) needs { bemd_render.Shaper } {
     e.preedit.clear()
     e.release()
+    match e.view.hit_panel(e.doc, ev.x, ev.y) {
+        .None => {}
+        .Panel => { return }
+        .Heading { at } => { return e.go_to_heading(at) }
+    }
+    if !e.is_reading() && e.view.checkbox_at(e.doc, ev.x, ev.y) is .Some(box) {
+        // El cursor no se mueve, y la vista tampoco va a buscarlo.
+        let s = e.selection
+        e.edit_alone(box.0, 1, [box.1], s)
+        e.view.scroll_by(0.0)
+        return
+    }
     let unit: Unit = if ev.clicks >= 3 { .Block } else if ev.clicks == 2 { .Word } else { .Letter }
     // El primer clic de un doble clic enseña los marcadores y mueve el texto: vale su sitio, no
     // lo que haya ahora debajo del puntero.

@@ -1,0 +1,216 @@
+/// La búsqueda, la paleta de títulos y el índice lateral dentro de `View`: cuándo están abiertos, qué
+/// contienen y cómo se dibujan sobre el documento. Sus medidas están en `overlay.blood`.
+namespace bemd_render
+
+/// Quién recibe lo que se teclea.
+@derive(Copy, Eq, Show)
+pub enum Typing { Document, Search, Palette }
+
+/// Lo que hay bajo un clic, si no es el documento.
+@derive(Copy, Eq, Show)
+pub enum PanelHit {
+    /// Nada: el clic es del documento.
+    None
+    /// Un panel, en un sitio que no hace nada.
+    Panel
+    /// Una fila del índice. `at` es donde empieza el texto de su título.
+    Heading { at: u64 }
+}
+
+/// Lo que ya está pintado de cada panel, un texto por posición.
+priv struct Panels {
+    search: Vec<Label>
+    palette: Vec<Label>
+    index: Vec<Label>
+}
+
+pub fn View.typing(v: View) -> Typing { v.focused }
+
+/// El teclado vuelve al documento. La búsqueda sigue a la vista.
+pub fn View.type_in_document(mut v: View) {
+    v.palette.open = false
+    v.focused = .Document
+}
+
+// ---- Búsqueda ----
+
+pub fn View.is_searching(v: View) -> bool { v.search_bar.open }
+
+/// Abre la caja vacía, o vuelve a ella si ya estaba abierta.
+pub fn View.open_search(mut v: View) {
+    v.type_in_document()
+    if !v.search_bar.open { v.set_query("") }
+    v.search_bar.open = true
+    v.focused = .Search
+}
+
+pub fn View.close_search(mut v: View) {
+    v.set_query("")
+    v.search.matches.clear()
+    v.found_now += 1
+    v.unsearched = false
+    v.search_bar.open = false
+    if v.focused == .Search { v.focused = .Document }
+}
+
+pub fn View.query(v: View) -> str { if v.focused == .Palette { "${v.palette.query()}" } else { "${v.search.query()}" } }
+
+priv fn View.set_query(mut v: View, query: str) {
+    v.search.set_query(query)
+    v.unsearched = true
+}
+
+/// Busca `query` en todo el documento y activa la coincidencia de `near` o la primera que la sigue.
+pub fn View.search_for(mut v: View, d: bemd_core.Document, query: str, near: u64) -> Option<bemd_core.Match> {
+    v.set_query(query)
+    search_again(mut v, d)
+    v.search.jump_near(near)
+}
+
+/// La coincidencia siguiente, o la anterior si `back`.
+pub fn View.search_step(mut v: View, d: bemd_core.Document, back: bool) -> Option<bemd_core.Match> {
+    search_again(mut v, d)
+    v.found_now += 1
+    if back { v.search.prev() } else { v.search.next() }
+}
+
+/// Repite la búsqueda si cambió la consulta o el documento.
+priv fn search_again(mut v: View, d: bemd_core.Document) {
+    if !v.unsearched { return }
+    v.unsearched = false
+    v.found_now += 1
+    v.search.run(d.buffer)
+}
+
+/// Pone al día las coincidencias de una hoja. Solo la compone si las tiene, no están medidas y la hoja
+/// no está ya en su ranura.
+priv fn find_in_leaf(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64, active: bool, shaped: bool) needs { Shaper } {
+    if v.groups[group].leaves[index].found_at == v.found_now { return }
+    let len = v.groups[group].leaves[index].part.len
+    let some = v.search.matches_in_range(start, start + len).len() > 0
+    let grid = is_grid(v, group)
+    if some && !active && !shaped && !grid { compose(mut v, SLOT_LEAF, d, group, index, start, 0, "") }
+    v.groups[group].leaves[index].found_at = v.found_now
+    v.groups[group].leaves[index].found.clear()
+    if !some { return }
+    if !grid {
+        if active {
+            mark_matches(v.search, v.active_map, SLOT_ACTIVE, start, len, mut v.groups[group].leaves[index].found)
+        } else {
+            mark_matches(v.search, v.leaf_map, SLOT_LEAF, start, len, mut v.groups[group].leaves[index].found)
+        }
+        return
+    }
+    let block = start - v.groups[group].leaves[index].part.from
+    let now = v.search.active()
+    for i in 0..v.search.matches_in_range(start, start + len).len() {
+        let m = v.search.matches_in_range(start, start + len)[i]
+        v.rects.clear()
+        grid_rects(mut v.groups[group].grid[0], index, m.start.saturating_sub(block), m.end - block, mut v.rects)
+        for rect in v.rects { v.groups[group].leaves[index].found.push(MatchMark { rect, active: now == .Some(m) }) }
+    }
+}
+
+// ---- Títulos ----
+
+/// Pone al día la lista de títulos si cambió el documento.
+priv fn read_outline(mut v: View, d: bemd_core.Document) {
+    if !v.outline_stale { return }
+    v.outline_stale = false
+    v.headings = bemd_core.extract_outline(d.buffer, d.blocks)
+    if v.palette.open {
+        let query = "${v.palette.query()}"
+        v.palette.set_query(v.headings, query)
+    }
+}
+
+/// Abre la paleta con todos los títulos.
+pub fn View.open_palette(mut v: View, d: bemd_core.Document) {
+    read_outline(mut v, d)
+    v.palette.show(v.headings)
+    v.focused = .Palette
+}
+
+pub fn View.filter_palette(mut v: View, query: str) { v.palette.set_query(v.headings, query) }
+
+/// Una tecla de la paleta. Si elige un título, devuelve dónde empieza su texto.
+pub fn View.palette_key(mut v: View, d: bemd_core.Document, key: PaletteKey) -> Option<u64> {
+    let action = v.palette.key(key)
+    if !v.palette.open { v.focused = .Document }
+    if action is .Jump { heading } { .Some(v.heading_at(d, heading)) } else { .None }
+}
+
+priv fn View.heading_at(v: View, d: bemd_core.Document, i: u64) -> u64 { v.headings[i].byte_offset + d.blocks.get(v.headings[i].block_index).prefix }
+
+/// Muestra o quita el índice lateral. En una ventana estrecha o en el modo zen no se ve.
+pub fn View.set_index(mut v: View, on: bool) {
+    if v.index == on { return }
+    keep_place(mut v)
+    v.index = on
+    let _ = refit(mut v, false)
+}
+
+/// Desplaza el índice si el puntero está encima. Falso si no lo está.
+pub fn View.scroll_index(mut v: View, x: f32, y: f32, dy: f32) -> bool {
+    if !contains(v.sidebar.area, x, y) { return false }
+    v.sidebar.scroll_by(dy)
+    true
+}
+
+/// Deja el cursor, que acaba de moverse a un título, en lo alto de la ventana.
+pub fn View.pin_to_top(mut v: View) { v.pin = .Some(std.f32.round(TOP * v.scale)) }
+
+/// Si el cursor no se ve, el próximo fotograma lo deja hacia el centro y no pegado al borde.
+pub fn View.center_caret(mut v: View) { v.centered = true }
+
+/// Qué panel hay bajo un clic. Pulsar en la caja de búsqueda le da el teclado, y fuera de la paleta la
+/// cierra.
+pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> PanelHit {
+    if v.palette.open {
+        if !contains(v.palette.area, x, y) { v.type_in_document() }
+        return .Panel
+    }
+    if v.search_bar.open && contains(v.search_bar.area, x, y) {
+        v.focused = .Search
+        return .Panel
+    }
+    if !contains(v.sidebar.area, x, y) {
+        v.focused = .Document
+        return .None
+    }
+    // La lista tiene que ser la que se ve: los títulos se leen al dibujar.
+    if v.outline_stale { return .Panel }
+    if v.sidebar.hit_sidebar(x, y) is .Some(i) { .Heading { at: v.heading_at(d, i) } } else { .Panel }
+}
+
+// ---- Dibujo ----
+
+/// Dibuja los paneles abiertos encima de todo: índice, búsqueda y paleta. Falso si faltó sitio en el
+/// atlas.
+priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Painter } {
+    let k = v.ui_scale
+    v.sidebar.update(frame, v.headings, if frame.side.w > 0.0 { bemd_core.active_heading(v.headings, v.lit_caret) } else { .None })
+    if !emit_paint(v.sidebar.paint, mut v.panels.index, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
+    v.search_bar.update(frame, v.search)
+    if !emit_paint(v.search_bar.paint, mut v.panels.search, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Search) { return false }
+    v.palette.update(frame, v.headings)
+    emit_paint(v.palette.paint, mut v.panels.palette, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Palette)
+}
+
+/// `typing` dibuja un cursor detrás del primer texto, que es donde se escribe.
+priv fn emit_paint(p: OverlayPaint, mut labels: Vec<Label>, mut atlas: Atlas, mut cost: StageCost, mut draws: Vec<Draw>, scale: f32, typing: bool) -> bool needs { Shaper, Painter } {
+    draws.append_copy(p.draws)
+    let texts = p.labels()
+    for i in labels.len()..texts.len() { labels.push(new_label(texts[i].para)) }
+    for i in 0..texts.len() {
+        if labels[i].para != texts[i].para {
+            labels[i].para = texts[i].para
+            labels[i].dirty = true
+        }
+        set_label(mut labels[i], texts[i].text)
+        if !paint_label(mut labels[i], mut atlas, mut cost, scale) { return false }
+        if labels[i].strip is .Some(s) && texts[i].draw(s, scale) is .Some(d) { draws.push(d) }
+        if typing && i == 0 { draws.push(texts[i].caret(labels[i].strip, scale)) }
+    }
+    true
+}

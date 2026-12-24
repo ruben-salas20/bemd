@@ -86,7 +86,9 @@ pub fn block_style(kind: bemd_core.BlockKind) -> BlockStyle {
             para: Para { color: HUESO_MEDIO, ..code }
             before: 0.0, after: 44.0, decor: .Panel, inline: false, keep_breaks: true
         }
-        .Table | .Html | .Reference => BlockStyle {
+        // Solo mientras se edita: con el cursor fuera la dibuja `TableLayout`.
+        .Table => BlockStyle { para: code, before: 8.0, after: 26.0, inline: false, keep_breaks: true }
+        .Html | .Reference => BlockStyle {
             para: Para { color: CENIZA, ..code }
             before: 8.0, after: 26.0, inline: false, keep_breaks: true
         }
@@ -146,8 +148,8 @@ pub fn inline_runs(para: Para, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Ru
     }
 }
 
-/// Colorea lo que depende del bloque: etiqueta del callout, casillas, vallas y claves YAML.
-/// `opens` dice que la hoja abre el bloque o, en una lista, el elemento.
+/// Colorea lo que depende del bloque: etiqueta del callout, `>` de las citas anidadas,
+/// vallas y claves YAML. `opens` dice que la hoja abre el bloque.
 pub fn line_runs(kind: bemd_core.BlockKind, para: Para, text: [u8], opens: bool, mut out: Vec<Run>) {
     let at: u64 = 0
     // Columna de la clave cuyo valor sigue en las líneas de debajo (`clave: >`).
@@ -165,12 +167,6 @@ pub fn line_runs(kind: bemd_core.BlockKind, para: Para, text: [u8], opens: bool,
                 let i = start
                 while i < end && (text[i] == '>' || text[i] == ' ') { i += 1 }
                 if i > start { out.push(plain_run(para, start, i, MARCADOR)) }
-            }
-            .List => {
-                if opens && end >= 3 && text[0] == '[' && text[2] == ']' {
-                    out.push(Run { font: MONO, size: para.size * 0.85, ..plain_run(para, 0, 3, MARCADOR) })
-                }
-                return
             }
             .Frontmatter => {
                 if end - start >= 3 && text[start] == '-' && text[start + 1] == '-' {

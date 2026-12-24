@@ -1,0 +1,130 @@
+/// Las tablas dibujadas dentro del documento. Cada fila es una hoja: se compone, se pinta y se pulsa
+/// con `TableLayout`, no como un texto seguido. Con el cursor dentro, la tabla entera vuelve a ser
+/// Markdown y sus filas son hojas como las demás.
+namespace bemd_render
+
+/// Una fila más alta, en píxeles físicos, no se dibuja: la tabla se queda en Markdown.
+const GRID_ROW_MAX: f32 = 1024.0
+/// Con más celdas, repartir las columnas se notaría: componer cada una cuesta unos microsegundos.
+const GRID_CELLS_MAX: u64 = 4000
+/// Lo que suele medir la cabecera y lo que mide cualquier otra fila, en píxeles lógicos.
+const GRID_HEADER: f32 = 42.0
+const GRID_ROW: f32 = 34.0
+
+priv struct Grid {
+    layout: TableLayout
+    /// El bloque entero, que es donde `layout` busca sus celdas.
+    source: std.bytes.Bytes
+    /// Las columnas ya están repartidas con el ancho y la escala de ahora.
+    fitted: bool
+}
+
+priv fn Grid.fit(mut g: Grid, width: f32, scale: f32) needs { Shaper } {
+    if !g.fitted { g.layout.layout(g.source, width, scale) }
+    g.fitted = true
+}
+
+priv fn grid_hit(mut g: Grid, row: u64, x: f32, y: f32) -> (u64, u64) needs { Shaper } { g.layout.hit(g.source, row, x, y) }
+priv fn grid_caret(mut g: Grid, row: u64, offset: u64) -> Rect needs { Shaper } { g.layout.caret(g.source, row, offset) }
+priv fn grid_rects(mut g: Grid, row: u64, from: u64, to: u64, mut out: Vec<Rect>) needs { Shaper } { g.layout.range_rects(g.source, row, from, to, mut out) }
+priv fn grid_plain(mut g: Grid, row: u64, from: u64, to: u64, mut out: Vec<u8>) { g.layout.push_plain(g.source, row, from, to, mut out) }
+priv fn Grid.sum(g: Grid, row: u64) -> u64 { g.layout.row_sum(g.source, row) }
+priv fn Grid.paint(mut g: Grid, row: u64, s: Strip) needs { Shaper, Painter } { g.layout.paint_row(g.source, row, s.page, s.y, s.w) }
+
+/// El bloque se dibuja como tabla.
+priv fn is_grid(v: View, group: u64) -> bool {
+    if !(v.groups[group].kind is .Table) || v.raw || v.groups[group].flat { return false }
+    !(v.focus is .Some(f) && f.group == group)
+}
+
+/// Lee la tabla, sin medirla. Falso si no se puede dibujar: entonces pasa a verse en Markdown.
+priv fn load_grid(mut v: View, d: bemd_core.Document, group: u64) -> bool {
+    if v.groups[group].grid.len() == 1 { return true }
+    let start = d.blocks.start_of(group)
+    let g = Grid { layout: TableLayout.new(), source: std.bytes.Bytes.new(), fitted: false }
+    d.buffer.copy_into(start, start + d.blocks.get(group).len, mut g.source)
+    let good = g.layout.parse(g.source) && g.layout.rows() == v.groups[group].leaves.len() && g.layout.cells.len() <= GRID_CELLS_MAX
+    if good { v.groups[group].grid.push(g) } else { v.flatten(group) }
+    good
+}
+
+priv fn View.flatten(mut v: View, group: u64) {
+    v.groups[group].flat = true
+    redo_grid(mut v, group)
+}
+
+/// Mide la tabla si hace falta. Lo que se ve en la ventana no se mueve. Verdadero si cambió alguna
+/// altura.
+priv fn ready_grid(mut v: View, d: bemd_core.Document, group: u64) -> bool needs { Shaper } {
+    if !is_grid(v, group) { return false }
+    if v.groups[group].grid.len() == 1 && v.groups[group].grid[0].fitted && v.groups[group].leaves[0].whole { return false }
+    let (g, n) = leaf_above(v, 0.0)
+    if leaf_y(v, g, n) < 0.0 {
+        if n + 1 < v.groups[g].leaves.len() {
+            n += 1
+        } else if g + 1 < v.groups.len() {
+            g += 1
+            n = 0
+        }
+    }
+    let was = leaf_y(v, g, n)
+    if load_grid(mut v, d, group) {
+        let t0 = std.perf.now_ns()
+        v.groups[group].grid[0].fit(v.column, v.scale)
+        v.cost.shape_ns += std.perf.now_ns() - t0
+        let tallest: f32 = 0.0
+        for row in 0..v.groups[group].leaves.len() { tallest = std.num.max(tallest, v.groups[group].grid[0].layout.row_height(row)) }
+        if tallest > GRID_ROW_MAX {
+            v.flatten(group)
+        } else {
+            for row in 0..v.groups[group].leaves.len() {
+                v.groups[group].leaves[row].height = v.groups[group].grid[0].layout.row_height(row).to_u32()
+                v.groups[group].leaves[row].whole = true
+                v.groups[group].leaves[row].dirty = true
+            }
+            measure(mut v, group)
+        }
+    }
+    let moved = leaf_y(v, g, n) - was
+    v.scroll += moved
+    v.placed += moved
+    true
+}
+
+/// La tabla pasa de dibujada a Markdown, o al revés: lo pintado y medido no vale.
+priv fn redo_grid(mut v: View, group: u64) {
+    if !(v.groups[group].kind is .Table) { return }
+    let grid = is_grid(v, group)
+    for row in 0..v.groups[group].leaves.len() {
+        release_strips(mut v.atlas, v.groups[group].leaves[row])
+        forget_leaf(mut v.groups[group].leaves[row])
+        v.groups[group].leaves[row].guess = if !grid { 0.0 } else if row == 0 { GRID_HEADER } else { GRID_ROW }
+    }
+    if v.active is .Some(a) && a.group == group { v.active = .None }
+    measure(mut v, group)
+}
+
+/// Pinta la franja de una fila si se ve a menos de `reach` píxeles de la ventana y falta. Falso si no
+/// cabe en el atlas.
+priv fn paint_row(mut v: View, group: u64, row: u64, y: f32, reach: f32) -> bool needs { Shaper, Painter } {
+    if v.groups[group].leaves[row].dirty {
+        let sum = v.groups[group].grid[0].sum(row)
+        if sum != v.groups[group].leaves[row].picture || v.groups[group].leaves[row].strips.len() != 1 {
+            release_strips(mut v.atlas, v.groups[group].leaves[row])
+            v.groups[group].leaves[row].strips.clear()
+            v.groups[group].leaves[row].strips.push(.None)
+            v.groups[group].leaves[row].picture = sum
+        }
+        v.groups[group].leaves[row].dirty = false
+        forget_marks(mut v.groups[group].leaves[row])
+    }
+    if !wants_strip(mut v, group, row, 0, y, reach) { return true }
+    let pad = std.f32.round(PAD * v.scale)
+    let w = (v.groups[group].grid[0].layout.width() + 2.0 * pad).to_u32()
+    let .Some(s) = v.atlas.alloc(w, v.groups[group].leaves[row].height) else { return false }
+    let t0 = std.perf.now_ns()
+    v.groups[group].grid[0].paint(row, s)
+    v.cost.paint_ns += std.perf.now_ns() - t0
+    v.groups[group].leaves[row].strips[0] = .Some(s)
+    true
+}

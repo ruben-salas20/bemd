@@ -241,7 +241,7 @@ priv fn Session.save(mut s: Session) needs { Platform, bemd_render.Shaper, std.s
 priv fn Session.save_as(mut s: Session, path: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     if !s.write(path) { return }
     let autosave = s.tracker.autosave_enabled
-    s.editor.path = .Some(path.clone())
+    s.editor.set_path(path.clone())
     s.refresh_bar()
     s.tracker = FileTracker.new(path, "")
     s.tracker.autosave_enabled = autosave
@@ -293,9 +293,10 @@ priv fn Session.go(mut s: Session, next: Next) needs { Platform, std.sys.Fs } {
 
 /// Pone otro documento en la ventana.
 priv fn Session.replace_with(mut s: Session, bytes: [u8], move path: Option<str>) needs { Platform, std.sys.Fs } {
-    let autosave = s.tracker.autosave_enabled
-    s = Session.new(bytes, move path, s.home.clone())
-    s.tracker.autosave_enabled = autosave
+    let next = Session.new(bytes, move path, s.home.clone())
+    next.tracker.autosave_enabled = s.tracker.autosave_enabled
+    next.editor.preserve_view_prefs(s.editor)
+    s = next
 }
 
 priv fn Session.cancel(mut s: Session) {

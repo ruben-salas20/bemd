@@ -2,6 +2,7 @@ namespace bemd_render
 
 /// Cada letra mide 10 píxeles, y el texto se parte por donde toque al llenar el ancho.
 priv layer LetterShaper: Shaper {
+    fn image(path: str) -> ImageInfo { ImageInfo {} }
     fn shape(slot: u32, text: [u8], runs: [Run], para: Para) -> Extent {
         let letters: u32 = 0
         for c in text { if (c & 0xc0) != 0x80 { letters += 1 } }

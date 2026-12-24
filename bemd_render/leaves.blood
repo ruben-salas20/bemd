@@ -1,7 +1,7 @@
 /// Reparto de un bloque en hojas: los trozos que se componen y pintan de una vez.
 ///
-/// Una lista da una hoja por elemento. El código, el frontmatter, las citas y demás bloques que
-/// conservan sus líneas se parten cada `LEAF_LINES`. El resto es una sola hoja.
+/// Una lista da una hoja por elemento, y una tabla, una por fila. El código, el frontmatter, las citas
+/// y demás bloques que conservan sus líneas se parten cada `LEAF_LINES`. El resto es una sola hoja.
 namespace bemd_render
 
 priv const LEAF_LINES: u64 = 64
@@ -35,6 +35,8 @@ priv struct Part {
     depth: u32 = 1
     /// Columnas de sangría ocultas en las líneas que siguen a la primera de un elemento.
     margin: u32 = 0
+    /// La casilla que abre el elemento, contando desde el principio de la hoja. Está en `prefix`.
+    task: Option<TaskCheckbox> = .None
     /// Huella del texto; 0 si no se calculó.
     sum: u64 = 0
 }
@@ -315,7 +317,33 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
     for i in 0..out.len() {
         let p = out[i]
         out[i].first = i == 0
+        if p.mark != .None && task_checkbox(text[p.from..p.from + p.body]) is .Some(t) {
+            out[i].prefix = t.text
+            out[i].task = .Some(t)
+        }
         out[i].sum = fingerprint(text[p.from..p.from + p.len])
+    }
+}
+
+/// Parte una tabla en sus filas. La línea de guiones va con la cabecera.
+priv fn split_table(text: [u8], body: u64, mut out: Vec<Part>) {
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < body {
+        let start = at
+        let end = std.bytes.next_line(text[0..body], mut at)
+        if line == 1 {
+            out[0].len = at
+            out[0].body = end
+            out[0].lines = 2
+        } else {
+            out.push(Part { from: start, len: at - start, body: end - start, first: start == 0 })
+        }
+        line += 1
+    }
+    for i in 0..out.len() {
+        if i + 1 == out.len() { out[i].len = text.len() - out[i].from }
+        out[i].sum = fingerprint(text[out[i].from..out[i].from + out[i].len])
     }
 }
 

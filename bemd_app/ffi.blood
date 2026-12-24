@@ -116,6 +116,10 @@ pub layer PangoShaper: bemd_render.Shaper needs { Platform } {
         let n = Platform.lines(slot, mut out.slice_mut(0, out.len()))
         out.truncate(n.to_u64())
     }
+    fn image(path: str) -> bemd_render.ImageInfo {
+        let .Some(m) = load_image(path) else { return bemd_render.ImageInfo {} }
+        bemd_render.ImageInfo { id: m.id, width: m.width, height: m.height }
+    }
 }
 
 pub layer SdlPainter: bemd_render.Painter needs { Platform } {
