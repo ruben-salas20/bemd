@@ -1,0 +1,186 @@
+namespace bemd_app
+
+/// Todos los campos en una línea, para comparar la configuración entera de una vez.
+priv fn summary(c: Config) -> str {
+    "${c.font_body}|${c.font_size}|${c.zoom}|${c.autosave}|${c.autosave_ms}|${c.mode}|${c.sidebar}|${c.zen}"
+}
+
+priv fn read(text: str) -> str { summary(Config.parse(text)) }
+
+priv fn untouched(text: str) -> bool { read(text) == summary(Config.default()) }
+
+test "los valores por defecto son los de docs/DESIGN.md" {
+    let c = Config.default()
+    assert c.font_body == "Noto Serif" && c.font_size == 18.0 && c.zoom == 1.0
+    assert !c.autosave && c.autosave_ms * 1_000_000 == AUTOSAVE_DELAY_NS
+    assert c.mode == "live" && !c.sidebar && !c.zen
+}
+
+test "un archivo vacío o solo con comentarios deja los valores por defecto" {
+    for text in ["", "\n", "\r\n\r\n", "   \t", "# nada", "# zoom = 2.0\n\n  # zen = true", "[editor]", "[ui]\n", "\u{feff}"] {
+        assert untouched(text)
+    }
+}
+
+test "lee todas las claves, sueltas o en sus secciones" {
+    let keys = """
+        font_body = "iA Writer Quattro S"
+        font_size = 20.5
+        zoom = 1.25
+        autosave = true
+        autosave_ms = 1500
+        mode = "split"
+        sidebar = true
+        zen = true
+        """
+    let want = summary(Config {
+        font_body: "iA Writer Quattro S", font_size: 20.5, zoom: 1.25, autosave: true, autosave_ms: 1500
+        mode: "split", sidebar: true, zen: true
+    })
+    assert read(keys) == want
+    assert read("[editor]\n$keys") == want
+    assert read("[ui]\n$keys") == want
+    assert read("  [ ui ]  # aspecto\n$keys") == want
+    assert read("\u{feff}$keys") == want
+    assert read(keys.replace("\n", "\r\n")) == want
+    assert read("[editor]\nzoom = 2.0\n[ui]\nzen = true") == read("zoom=2\nzen=true")
+}
+
+test "los espacios y los comentarios no cambian el valor" {
+    for text in ["zoom=1.5", "  zoom\t =  1.5  ", "zoom = 1.5# pegado", "zoom = 1.5 # zoom = 2.0", "\"zoom\" = 1.5", "'zoom' = 1.5"] {
+        assert Config.parse(text).zoom == 1.5
+    }
+    assert Config.parse("font_body = \"A # B\" # C").font_body == "A # B"
+    assert Config.parse("mode = \"read\"").mode == "read"
+    assert Config.parse("mode = 'read'").mode == "read"
+}
+
+test "los números fuera de rango pasan al límite" {
+    assert Config.parse("font_size = 4").font_size == 10.0
+    assert Config.parse("font_size = -18").font_size == 10.0
+    assert Config.parse("font_size = 1e400").font_size == 36.0
+    assert Config.parse("font_size = 10").font_size == 10.0
+    assert Config.parse("font_size = 36.0").font_size == 36.0
+    assert Config.parse("zoom = 0").zoom == 0.5
+    assert Config.parse("zoom = 99.9").zoom == 2.5
+    assert Config.parse("autosave_ms = 0").autosave_ms == 200
+    assert Config.parse("autosave_ms = -1").autosave_ms == 200
+    assert Config.parse("autosave_ms = 60_001").autosave_ms == 60_000
+    assert Config.parse("autosave_ms = 99999999999999999999999").autosave_ms == 60_000
+    assert Config.parse("autosave_ms = -99999999999999999999999").autosave_ms == 200
+}
+
+test "los números admiten signo, exponente y separador de miles" {
+    assert Config.parse("autosave_ms = 1_500").autosave_ms == 1500
+    assert Config.parse("autosave_ms = +900").autosave_ms == 900
+    assert Config.parse("font_size = 2.4e1").font_size == 24.0
+}
+
+test "un valor de otro tipo se ignora" {
+    for text in [
+        "zoom = \"2.0\"", "zoom = true", "zoom = nan", "zoom = inf", "zoom = _2", "zoom = 2_", "zoom = 1__5", "zoom = 0x2", "zoom = -",
+        "autosave_ms = 900.5", "autosave_ms = \"900\"", "autosave_ms = 1e3",
+        "autosave = 1", "autosave = \"true\"", "zen = True", "sidebar = yes",
+        "mode = read", "mode = \"Read\"", "mode = \"zen\"", "mode = \"\"", "mode = 1",
+        "font_body = Arial", "font_body = \"\"", "font_body = \"  \"", "font_body = [\"Arial\"]", "font_body = \"a\\u0000b\"",
+    ] {
+        assert untouched(text)
+    }
+}
+
+test "las claves y secciones desconocidas no estorban" {
+    assert read("tema = \"sangre\"\nzoom = 1.5\nui.x = { zen = true }") == read("zoom = 1.5")
+    assert untouched("Zoom = 2\nzoom2 = 2\nzo om = 2")
+    // La misma clave en otra sección es otra cosa.
+    assert read("zoom = 1.5\n[otra]\nzoom = 2\nzen = true\n[[ui]]\nzen = true\n[ui.extra]\nzen = true") == read("zoom = 1.5")
+    assert read("[otra]\nzoom = 2\n[ui]\nzen = true") == read("zen = true")
+}
+
+test "lo que hay dentro de un valor de varias líneas no son claves" {
+    let lists = "a = [\n  [\"x\"], # ]\n  [\"ui]\"]\n]\nzen = true"
+    assert read(lists) == read("zen = true")
+    let q = "\"\"\""
+    assert read("[ui]\nnota = $q\nzoom = 2\n[otra]\n\\$q\n$q\nzen = true") == read("zen = true")
+    assert read("nota = '''\nzoom = 2\n'''\nzen = true") == read("zen = true")
+    assert read("nota = ${q}a\"$q\nzen = true") == read("zen = true")
+}
+
+test "los textos admiten comillas y escapes" {
+    assert Config.parse("font_body = \"A \\\"B\\\" \\\\ C\"").font_body == "A \"B\" \\ C"
+    assert Config.parse("font_body = 'A \\ \"B\"'").font_body == "A \\ \"B\""
+    assert Config.parse("font_body = \"\\u00d1and\\U000000fa\"").font_body == "Ñandú"
+    assert Config.parse("font_body = \"Ñandú\"").font_body == "Ñandú"
+}
+
+test "un error de sintaxis solo estropea su línea" {
+    for bad in [
+        "zoom", "zoom =", "zoom = ", "= 2", "zoom 2", "zoom = 2 3", "zoom : 2", "zoom == 2", "[", "[ui", "]", "[]x", "{", "\"", "'", "\"zoom = 2",
+        "font_body = \"Arial", "font_body = 'Arial", "font_body = \"Arial\\", "font_body = \"Arial\" x", "font_body = \"\\q\"",
+        "font_body = \"\\u12\"", "font_body = \"\\ud800\"", "font_body = \"\\Uffffffff\"", "x = [1, 2", "x = {a = 1", "x = \"\"\"abc", "\\", "\0",
+    ] {
+        assert untouched(bad)
+        assert read("$bad\nzen = true") == read("zen = true")
+        assert read("zen = true\n$bad") == read("zen = true")
+    }
+}
+
+test "si una clave se repite, vale la última que se entienda" {
+    assert Config.parse("zoom = 1.5\nzoom = 2.0\nzoom = nada").zoom == 2.0
+}
+
+test "ningún archivo cortado o dañado rompe la lectura" {
+    let good = std.bytes.of_str("[ui]\nfont_body = \"\\u00d1 \\\"x\\\"\" # n\nx = [{a = '''b'''}, \"\"\"c\\\"\"\"\"]\nzoom = -1_0.5e2\nautosave_ms = 900\n")
+    let c = Config.default()
+    for cut in 0..=good.len() { c = Config.parse(good.view_of()[0..cut]) }
+    assert c.autosave_ms == 900 && c.zoom == 0.5 && c.font_body == "Ñ \"x\""
+    for i in 0..good.len() {
+        for b in [0u8, '\n', '"', '\'', '\\', '[', ']', '#', '=', 0xff] {
+            let bytes = good.clone()
+            bytes[i] = b
+            let d = Config.parse(bytes)
+            assert d.zoom >= 0.5 && d.zoom <= 2.5 && d.font_size >= 10.0 && d.font_size <= 36.0
+            assert d.autosave_ms >= 200 && d.autosave_ms <= 60_000 && d.font_body.len() > 0
+        }
+    }
+    // Un texto que no es UTF-8 se descarta, y el resto se lee.
+    let mixed = std.bytes.Bytes.new()
+    mixed.push_str("font_body = \"")
+    mixed.push_byte(0xff)
+    mixed.push_str("\"\nzen = true")
+    assert summary(Config.parse(mixed)) == read("zen = true")
+}
+
+priv fn path_with(vars: [(str, str)]) -> Option<str> fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move map) } { Config.path() }
+}
+
+test "la ruta sigue la norma XDG" {
+    assert path_with([("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")])? == .Some("/x/bemd/config.toml")
+    assert path_with([("HOME", "/h")])? == .Some("/h/.config/bemd/config.toml")
+    assert path_with([("XDG_CONFIG_HOME", ""), ("HOME", "/h")])? == .Some("/h/.config/bemd/config.toml")
+    assert path_with([("XDG_CONFIG_HOME", "relativa"), ("HOME", "/h")])? == .Some("/h/.config/bemd/config.toml")
+    assert path_with([("HOME", "")])? == .None
+    assert path_with([])? == .None
+}
+
+priv fn load_from(home: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    let map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", home.clone())])?
+    provide { std.sys.Env.Fixed(move map) } { summary(Config.load()) }
+}
+
+test "cargar lee el archivo, y sin archivo da los valores por defecto" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        assert load_from(home)? == summary(Config.default())
+        std.sys.Fs.make_dir_all(dir.join("bemd")?)?
+        std.sys.Fs.write(dir.join("bemd/config.toml")?, std.bytes.of_str("[editor]\nautosave = true\n"))?
+        assert load_from(home)? == read("autosave = true")
+        // Una carpeta con ese nombre no se puede leer.
+        std.sys.Fs.make_dir_all(dir.join("otra/bemd/config.toml")?)?
+        assert load_from(dir.join("otra")?)? == summary(Config.default())
+        provide { std.sys.Env.Empty } { assert summary(Config.load()) == summary(Config.default()) }
+    }
+}

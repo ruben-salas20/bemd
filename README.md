@@ -1,5 +1,218 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/bemd.svg" width="96" height="96" alt="Gota de sangre carmesí sobre fondo negro">
 
 # bemd
 
-Created in [T3 Code](https://t3.codes).
+`bemd` (Blood Editor Markdown) es un editor de Markdown para Linux que parece una página impresa en tinta sobre obsidiana.
+Escribes sobre el documento ya compuesto y la sintaxis aparece solo donde está el cursor.
+
+Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
+
+| Si buscas | Ve a |
+|---|---|
+| Qué hace | [Características](#características) |
+| Ponerlo en marcha | [Instalación](#instalación) y [Uso](#uso) |
+| Qué tecla hace qué | [Modos](#modos) y [Atajos de teclado](#atajos-de-teclado) |
+| Cambiar la fuente, el tamaño o el autoguardado | [Configuración](#configuración) |
+| Compilar, probar y medir | [Desarrollo](#desarrollo) |
+
+## Características
+
+- **Rápido.** El objetivo es tardar menos de 0.25 ms por tecla. Una tecla recompone un bloque, nunca el documento.
+- **Quieto en reposo.** No hay animaciones y el cursor no parpadea.
+- **Respeta el archivo.** Abrir y guardar sin editar lo deja idéntico, byte a byte.
+- **Guarda sin riesgo.** Escribe una copia temporal y solo entonces sustituye el archivo.
+- **Vigila el disco.** Si otro programa cambia el archivo, lo recarga. Si además tienes cambios sin guardar, te pregunta.
+- **Entiende el Markdown de GitHub.** Tablas, casillas, notas al pie, código coloreado y avisos `> [!NOTE]`.
+- **Muestra el frontmatter**, la cabecera entre `---` de archivos como `SKILL.md`, y deja editarlo.
+- **Enseña imágenes PNG locales** dentro del texto.
+
+**Límites:** solo abre texto UTF-8. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
+
+## Instalación
+
+Necesitas:
+
+- Blood 0.0.20 y Clang 16 o posterior;
+- SDL3, Pango y Cairo, con sus archivos de desarrollo;
+- las fuentes Noto Serif, Noto Serif Display, Adwaita Sans y JetBrainsMono Nerd Font.
+
+Desde la carpeta del repositorio:
+
+```sh
+./scripts/install.sh
+```
+
+No pide `sudo`: todo queda en tu carpeta personal.
+
+| Qué instala | Dónde |
+|---|---|
+| Programa | `~/.local/bin/bemd` |
+| Icono | `~/.local/share/icons/hicolor/scalable/apps/bemd.svg` |
+| Lanzador del menú | `~/.local/share/applications/bemd.desktop` |
+
+| Opción | Qué hace |
+|---|---|
+| `--build` | Compila aunque ya exista `./bemd`. Úsala para actualizar |
+| `--set-default` | Abre los archivos Markdown con `bemd` |
+
+`~/.local/bin` tiene que estar en el `PATH`; si falta, el instalador avisa.
+
+Para desinstalar, borra los tres archivos de la tabla.
+
+## Uso
+
+```sh
+bemd archivo.md     # abre el archivo; si no existe, se crea al guardar
+bemd                # abre un documento de muestra
+bemd --help         # todas las opciones
+```
+
+También puedes arrastrar un `.md` a la ventana.
+
+## Modos
+
+| Modo | Atajo | Qué muestra |
+|---|---|---|
+| **Viva** | por defecto | El documento compuesto, con la sintaxis solo donde está el cursor |
+| **Lectura** | `Ctrl+E` | Sin cursor ni sintaxis. No se puede editar |
+| **Doble** | `Ctrl+Shift+E` o `Ctrl+\` | Markdown a la izquierda y resultado a la derecha |
+| **Zen** | `F11` | Sin barras ni índice, con la línea activa a media altura |
+
+El mismo atajo activa y desactiva cada modo. Zen se combina con los otros tres.
+
+## Atajos de teclado
+
+### Archivo
+
+| Atajo | Acción |
+|---|---|
+| `Ctrl+N` | Documento nuevo |
+| `Ctrl+P` | Abrir |
+| `Ctrl+S` | Guardar |
+| `Ctrl+Shift+S` | Guardar como |
+| `Ctrl+Q` | Cerrar. Con cambios sin guardar, la segunda pulsación los descarta |
+
+Cuando `bemd` avisa de algo pendiente:
+
+| Atajo | Acción |
+|---|---|
+| `Alt+M` | Conservar lo tuyo, si otro programa cambió el archivo |
+| `Alt+D` | Cargar lo del disco, si otro programa cambió el archivo |
+| `Alt+D` | Descartar tus cambios, si ibas a abrir otro documento |
+| `Esc` | Cancelar y seguir en este documento |
+
+### Buscar y moverse
+
+| Atajo | Acción |
+|---|---|
+| `Ctrl+F` | Buscar |
+| `Enter` / `Shift+Enter` | Coincidencia siguiente / anterior |
+| `Ctrl+O` | Ir a un título. Basta con escribir parte del nombre |
+| `Ctrl+Shift+O` | Mostrar u ocultar el índice |
+| `Esc` | Cerrar la búsqueda o la lista de títulos |
+| `Inicio` / `Fin` | Principio / final de la línea |
+| `Ctrl+Inicio` / `Ctrl+Fin` | Principio / final del documento |
+| `RePág` / `AvPág` | Una pantalla arriba / abajo |
+
+### Editar
+
+| Atajo | Acción |
+|---|---|
+| `Ctrl+B` / `Ctrl+I` | Negrita / cursiva |
+| `Ctrl+K` | Enlace |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copiar / cortar / pegar |
+| `Ctrl+A` | Seleccionar todo |
+| `Shift` + movimiento | Ampliar la selección |
+| `Enter` | En una lista, abre el elemento siguiente; en uno vacío, la cierra |
+| `Tab` / `Shift+Tab` | Aumentar / reducir la sangría |
+
+### Ver
+
+| Atajo | Acción |
+|---|---|
+| `Ctrl++` / `Ctrl+-`, o `Ctrl` + rueda | Aumentar / reducir el texto |
+| `Ctrl+0` | Tamaño normal |
+
+### Ratón
+
+- Un clic en una casilla la marca o la desmarca.
+- Doble clic selecciona la palabra. Triple clic selecciona el bloque.
+- `Shift` + clic amplía la selección.
+
+## Configuración
+
+`bemd` lee `~/.config/bemd/config.toml` al arrancar.
+Si defines `XDG_CONFIG_HOME`, lo busca en `$XDG_CONFIG_HOME/bemd/config.toml`.
+El archivo es opcional: `bemd` no lo crea, y lo que no pongas conserva su valor por defecto.
+
+```toml
+[editor]
+font_body = "Noto Serif"  # o "iA Writer Quattro S", si la tienes instalada
+font_size = 18.0
+autosave = false
+autosave_ms = 800
+
+[ui]
+zoom = 1.0
+mode = "live"
+sidebar = false
+zen = false
+```
+
+| Clave | Qué cambia | Valores | Por defecto |
+|---|---|---|---|
+| `font_body` | Fuente del cuerpo | Nombre de una fuente instalada | `"Noto Serif"` |
+| `font_size` | Tamaño del cuerpo, en píxeles | De 10 a 36 | `18.0` |
+| `zoom` | Ampliación de todo el texto | De 0.5 a 2.5 | `1.0` |
+| `autosave` | Guardar solo | `true` o `false` | `false` |
+| `autosave_ms` | Espera sin teclear antes de guardar solo, en milisegundos | De 200 a 60000 | `800` |
+| `mode` | Modo inicial | `"live"` (Viva), `"read"` (Lectura) o `"split"` (Doble) | `"live"` |
+| `sidebar` | Empezar con el índice abierto | `true` o `false` | `false` |
+| `zen` | Empezar en modo Zen | `true` o `false` | `false` |
+
+- Las secciones `[editor]` y `[ui]` son opcionales y admiten cualquiera de estas claves.
+- Un número fuera de rango pasa al límite más cercano.
+- `bemd` ignora sin avisar las claves que no conoce y los valores que no entiende.
+
+## Desarrollo
+
+### Compilar y probar
+
+```sh
+blood build bemd_app.main -o ./bemd
+blood check && blood lint && blood test
+```
+
+Compilar necesita espacio temporal. Si `/tmp` está lleno, define `TMPDIR` en otro disco.
+
+### Medir
+
+```sh
+./bemd --bench                        # con el documento de muestra
+./bemd --bench archivo.md             # con otro documento
+./bemd --render-smoke captura.png     # guarda un fotograma en PNG, sin mostrar ventana
+```
+
+`--bench` mide lo que tarda cada tecla y cada paso de desplazamiento, sin mostrar ventana.
+Termina con error si la mediana por tecla llega a 0.40 ms.
+
+| Medida | Objetivo |
+|---|---|
+| Mediana por tecla | Menos de 0.25 ms |
+| Percentil 99 por tecla (99 de cada 100 tardan menos) | Menos de 0.60 ms |
+| Percentil 99 al desplazarse | Menos de 1 ms |
+
+Cierra los programas pesados antes de medir: si la máquina va cargada, las cifras suben.
+
+### Carpetas
+
+| Carpeta | Qué contiene |
+|---|---|
+| `bemd_core/` | Texto, historial, selección, bloques y búsqueda |
+| `bemd_render/` | Colores, estilos y composición de la página |
+| `bemd_app/` | Ventana, teclado, archivos y configuración |
+| `bench/` | Cálculo de las medidas |
+| `assets/`, `scripts/` | Icono, lanzador e instalador |
+
+El diseño completo, con sus medidas y decisiones, está en [`docs/DESIGN.md`](docs/DESIGN.md).

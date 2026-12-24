@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=bemd
+GenericName=Markdown Editor
+Comment=Blood Editor Markdown — ultra-fast Blood-aesthetic Markdown editor
+Exec=bemd %F
+Icon=bemd
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;text/x-markdown;text/plain;
+StartupWMClass=bemd
