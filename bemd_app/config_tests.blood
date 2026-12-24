@@ -2,7 +2,7 @@ namespace bemd_app
 
 /// Todos los campos en una línea, para comparar la configuración entera de una vez.
 priv fn summary(c: Config) -> str {
-    "${c.font_body}|${c.font_size}|${c.zoom}|${c.autosave}|${c.autosave_ms}|${c.mode}|${c.sidebar}|${c.zen}"
+    "${c.font_body}|${c.font_size}|${c.zoom}|${c.autosave}|${c.autosave_ms}|${c.mode}|${c.sidebar}|${c.zen}|${c.blood_fx}"
 }
 
 priv fn read(text: str) -> str { summary(Config.parse(text)) }
@@ -13,7 +13,7 @@ test "los valores por defecto son los de docs/DESIGN.md" {
     let c = Config.default()
     assert c.font_body == "Noto Serif" && c.font_size == 18.0 && c.zoom == 1.0
     assert !c.autosave && c.autosave_ms * 1_000_000 == AUTOSAVE_DELAY_NS
-    assert c.mode == "live" && !c.sidebar && !c.zen
+    assert c.mode == "live" && !c.sidebar && !c.zen && c.blood_fx
 }
 
 test "un archivo vacío o solo con comentarios deja los valores por defecto" {
@@ -32,10 +32,11 @@ test "lee todas las claves, sueltas o en sus secciones" {
         mode = "split"
         sidebar = true
         zen = true
+        blood_fx = false
         """
     let want = summary(Config {
         font_body: "iA Writer Quattro S", font_size: 20.5, zoom: 1.25, autosave: true, autosave_ms: 1500
-        mode: "split", sidebar: true, zen: true
+        mode: "split", sidebar: true, zen: true, blood_fx: false
     })
     assert read(keys) == want
     assert read("[editor]\n$keys") == want
@@ -44,6 +45,12 @@ test "lee todas las claves, sueltas o en sus secciones" {
     assert read("\u{feff}$keys") == want
     assert read(keys.replace("\n", "\r\n")) == want
     assert read("[editor]\nzoom = 2.0\n[ui]\nzen = true") == read("zoom=2\nzen=true")
+}
+
+test "los efectos de sangre se apagan y se encienden" {
+    assert Config.parse("").blood_fx && Config.parse("blood_fx = true").blood_fx
+    assert !Config.parse("blood_fx = false").blood_fx && !Config.parse("[ui]\nblood_fx = false # quieto").blood_fx
+    assert Config.parse("[otra]\nblood_fx = false").blood_fx
 }
 
 test "los espacios y los comentarios no cambian el valor" {
@@ -80,7 +87,7 @@ test "un valor de otro tipo se ignora" {
     for text in [
         "zoom = \"2.0\"", "zoom = true", "zoom = nan", "zoom = inf", "zoom = _2", "zoom = 2_", "zoom = 1__5", "zoom = 0x2", "zoom = -",
         "autosave_ms = 900.5", "autosave_ms = \"900\"", "autosave_ms = 1e3",
-        "autosave = 1", "autosave = \"true\"", "zen = True", "sidebar = yes",
+        "autosave = 1", "autosave = \"true\"", "zen = True", "sidebar = yes", "blood_fx = 0", "blood_fx = \"false\"",
         "mode = read", "mode = \"Read\"", "mode = \"zen\"", "mode = \"\"", "mode = 1",
         "font_body = Arial", "font_body = \"\"", "font_body = \"  \"", "font_body = [\"Arial\"]", "font_body = \"a\\u0000b\"",
     ] {

@@ -1,0 +1,95 @@
+/// Lo que `bemd` recuerda entre una sesión y la siguiente. Lo escribe el programa; lo que elige la persona
+/// está en `config.blood`.
+namespace bemd_app
+
+/// Un archivo mayor no es nuestro.
+const STATE_LIMIT: u64 = 64 * 1024
+
+/// Las rutas se guardan tal cual: una relativa solo sirve si la próxima sesión empieza en la misma carpeta.
+pub struct AppState {
+    pub last_file: Option<str>
+    pub last_folder: Option<str>
+}
+
+priv fn AppState.empty() -> AppState { AppState { last_file: .None, last_folder: .None } }
+
+/// `$XDG_STATE_HOME/bemd/state.toml`, o `~/.local/state/bemd/state.toml`. Como en `Config.path`, una ruta
+/// relativa en esas variables no cuenta.
+pub fn AppState.path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(dir) && dir.starts_with("/") {
+        return .Some(std.path.join(dir, "bemd/state.toml"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return .Some(std.path.join(home, ".local/state/bemd/state.toml"))
+    }
+    .None
+}
+
+/// Lee lo que escribe `format`. Nunca falla: una línea dañada se salta, y su ruta queda en `.None`.
+pub fn AppState.parse(bytes: [u8]) -> AppState {
+    let s = AppState.empty()
+    let at: u64 = 0
+    while at < bytes.len() {
+        skip_spaces(bytes, mut at)
+        // Las claves de una sección no son nuestras.
+        if at < bytes.len() && bytes[at] == '[' { break }
+        if entry(bytes, mut at) is .Some(e) && e.value is .Text { text } && is_path(text) {
+            match e.key {
+                "last_file" => { s.last_file = .Some(text.clone()) }
+                "last_folder" => { s.last_folder = .Some(text.clone()) }
+                _ => {}
+            }
+        }
+        at = line_end(bytes, at) + 1
+    }
+    s
+}
+
+/// Linux no admite rutas vacías ni con un byte nulo.
+priv fn is_path(text: str) -> bool { !text.is_empty() && !text.contains("\0") }
+
+/// TOML, con una línea por ruta. Lo que está en `.None` no sale.
+pub fn AppState.format(s: AppState) -> str {
+    let out = std.bytes.Bytes.new()
+    if s.last_file is .Some(path) { push_entry(mut out, "last_file", path) }
+    if s.last_folder is .Some(path) { push_entry(mut out, "last_folder", path) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_entry(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str("$key = \"")
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b < ' ' || b == 0x7f {
+            // Un nombre de archivo puede llevar saltos de línea, y TOML no los admite sin escapar.
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b >> 4))
+            out.push_byte(hex_digit(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str("\"\n")
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'a' + (n - 10) } }
+
+/// Lo guardado en la última sesión, o vacío si no hay nada que se pueda leer.
+pub fn AppState.load() -> AppState needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = AppState.path() else { return AppState.empty() }
+    try { AppState.parse(std.sys.Fs.read_regular_bounded(path, STATE_LIMIT)?) } catch { std.sys.IoError { .. } => AppState.empty() }
+}
+
+/// Sustituye el archivo de una vez, así que nunca queda a medias. Si no se puede escribir, no pasa nada:
+/// perder la última ruta no justifica molestar a quien edita.
+pub fn AppState.save(s: AppState) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = AppState.path() else { return }
+    let .Some(dir) = parent_dir(path) else { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(AppState.format(s)))?
+    } catch { std.sys.IoError { .. } => {} }
+}
