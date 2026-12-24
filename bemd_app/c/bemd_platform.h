@@ -41,6 +41,7 @@ enum {
     BP_EV_DIALOG_OPEN, /* ruta elegida; texto vacío = cancelado, y si además key es 1, bp_error explica el fallo */
     BP_EV_DIALOG_SAVE, /* igual */
     BP_EV_FILE_CHANGED, /* algo pasó con el archivo vigilado; puede ser un guardado propio */
+    BP_EV_DIALOG_FOLDER, /* carpeta elegida; lo demás, como BP_EV_DIALOG_OPEN */
 };
 
 /* BpEvent.key: ASCII en minúscula para letras; estas constantes para el resto */
@@ -59,6 +60,7 @@ enum {
     BP_KEY_PAGE_UP,
     BP_KEY_PAGE_DOWN,
     BP_KEY_F11,
+    BP_KEY_F1,
 };
 
 /* BpEvent.mods */
@@ -137,10 +139,11 @@ uint32_t bp_clipboard_get(uint8_t *out, size_t cap);
 /* 0 si se copió. Falla con un byte nulo, porque SDL cortaría ahí el texto. */
 int32_t bp_clipboard_set(const uint8_t *text, size_t len);
 
-/* Vuelven enseguida; la respuesta llega como BP_EV_DIALOG_OPEN o BP_EV_DIALOG_SAVE.
+/* Vuelven enseguida; la respuesta llega como BP_EV_DIALOG_OPEN, BP_EV_DIALOG_SAVE o BP_EV_DIALOG_FOLDER.
  * Con BP_OFFSCREEN no abren nada y responden «cancelado». */
 void bp_dialog_open(const uint8_t *default_dir, size_t len);
 void bp_dialog_save(const uint8_t *default_path, size_t len);
+void bp_dialog_folder(const uint8_t *default_dir, size_t len);
 
 /* Vigila un solo archivo y sustituye al anterior. Observa su carpeta, así que detecta también los
  * guardados por renombrado y un archivo que aún no existe. No sigue un enlace simbólico final:
