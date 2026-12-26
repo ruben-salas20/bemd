@@ -467,7 +467,8 @@ priv fn outline_para(level: u8, lit: bool, pal: Palette) -> Para {
         3 => ui_para(12.0, pal.hueso_medio)
         _ => ui_para(12.0, pal.ceniza)
     }
-    if lit { Para { color: pal.hueso_vivo, ..p } } else { p }
+    let color = if lit { pal.hueso_vivo } else { p.color }
+    Para { color, flags: p.flags | ELLIPSIZE, ..p }
 }
 
 /// Desplaza el índice sin salirse de la lista.

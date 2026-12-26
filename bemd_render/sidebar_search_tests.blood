@@ -137,3 +137,14 @@ test "a escala 1.25 el panel de búsqueda cae en píxeles enteros" {
         for v in [d.x, d.y, d.w, d.h] { assert v == std.f32.round(v) }
     }
 }
+
+test "rutas y líneas se cortan con «…», la ruta por el principio" {
+    let s = searched("x", result_rows(1), 2)
+    let t = s.paint.labels()
+    // La consulta, el contador, la cifra del archivo y los números de línea van enteros.
+    for i in [0u64, 1, 3, 4, 6] { assert (t[i].para.flags & ELLIPSIZE) == 0 && fitted_para(t[i]) == t[i].para }
+    let path = fitted_para(t[2])
+    assert path.width == t[2].band.w && path.flags == ELLIPSIZE | ELLIPSIZE_START
+    let line = fitted_para(t[5])
+    assert line.width == t[5].band.w && line.flags == ELLIPSIZE
+}

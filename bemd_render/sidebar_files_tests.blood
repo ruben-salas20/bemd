@@ -32,7 +32,7 @@ test "la cabecera lleva tres pestañas y la carpeta, y subraya la activa" {
     for i in 0..names.len() { assert label_text(s.paint, i) == names[i] }
     let t = s.paint.labels()
     assert t[0].para.color == CENIZA && t[1].para.color == HUESO_VIVO && t[2].para.color == CENIZA
-    assert t[3].para.color == HUESO && t[3].para.flags == BOLD && t[4].para.color == CENIZA
+    assert t[3].para.color == HUESO && t[3].para.flags == BOLD | ELLIPSIZE && t[4].para.color == CENIZA
     // El nombre no pisa el botón, y los dos van centrados a la misma altura.
     assert t[3].band == Rect { x: 14.0, y: 76.0, w: 197.0, h: 38.0 } && t[4].band == Rect { x: 223.0, y: 83.0, w: 64.0, h: 24.0 }
     // Debajo, una línea y el árbol.
@@ -477,4 +477,18 @@ test "desplegar hasta un archivo escondido lleva la lista hasta él, aunque ya s
     s.expand_ancestors(items, 51)
     s.update(l, "docs", items)
     assert s.scroll == 0.0
+}
+
+test "solo los nombres se cortan con «…»: la carpeta, las filas y lo que se va a tirar" {
+    let l = ov_frame_of(1536.0, 960.0, 1.0)
+    let s = files_panel()
+    s.ask_confirm("¿Enviar a la papelera?", "a0.md")
+    s.update(l, "skills", files_of(2, .None))
+    let cut = [t.text.to_str() ?? "" for t in s.paint.labels() if (t.para.flags & ELLIPSIZE) != 0]
+    assert std.text.join(cut, "¦") == "a0.md¦skills¦a0.md¦a1.md"
+    // Al escribir un nombre se ve el final, que es donde está el cursor.
+    s.ask_name("Nuevo archivo", "un nombre.md")
+    s.update(l, "skills", [])
+    let field = s.paint.labels()[0]
+    assert field.align == .Tail && (field.para.flags & ELLIPSIZE) == 0
 }

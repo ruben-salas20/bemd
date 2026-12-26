@@ -18,8 +18,18 @@ enum {
     BP_OFFSCREEN = 2u, /* además, sin conectarse a la sesión gráfica: para tests */
 };
 
-/* BpRun.flags y BpPara.flags. BP_SUPER, solo en BpRun: superíndice. */
-enum { BP_BOLD = 1u, BP_ITALIC = 2u, BP_UNDERLINE = 4u, BP_STRIKE = 8u, BP_SUPER = 16u };
+/* BpRun.flags y BpPara.flags. BP_SUPER, solo en BpRun: superíndice.
+ * BP_ELLIPSIZE y BP_ELLIPSIZE_START, solo en BpPara y con width > 0: una línea por párrafo, y lo que no cabe se
+ * cambia por «…», al final o, con los dos, al principio. */
+enum {
+    BP_BOLD = 1u,
+    BP_ITALIC = 2u,
+    BP_UNDERLINE = 4u,
+    BP_STRIKE = 8u,
+    BP_SUPER = 16u,
+    BP_ELLIPSIZE = 32u,
+    BP_ELLIPSIZE_START = 64u,
+};
 
 /* BpDraw.page desde aquí en adelante: la imagen page - BP_IMAGE_PAGE */
 enum { BP_IMAGE_PAGE = 1000 };

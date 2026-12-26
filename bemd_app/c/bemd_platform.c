@@ -36,6 +36,7 @@ _Static_assert(sizeof(BpPara) == 28 && sizeof(BpRun) == 28, "espejo de style.blo
 _Static_assert(sizeof(BpExtent) == 12 && sizeof(BpRect) == 16, "espejo de layout.blood");
 _Static_assert(sizeof(BpDraw) == 32, "espejo de scene.blood");
 _Static_assert(BP_SUPER == 16 && BP_IMAGE_PAGE == 1000, "constantes SUPERSCRIPT e IMAGE_PAGE de rich.blood");
+_Static_assert(BP_ELLIPSIZE == 32 && BP_ELLIPSIZE_START == 64, "constantes ELLIPSIZE y ELLIPSIZE_START de style.blood");
 _Static_assert(G_BYTE_ORDER == G_LITTLE_ENDIAN, "los decodificadores dan BGRA, que solo así es el ARGB32 de Cairo");
 _Static_assert((int)BP_PAGES <= (int)BP_IMAGE_PAGE, "una franja no se confunde con una imagen");
 
@@ -1190,6 +1191,11 @@ void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs,
         s->desc = base->desc;
     }
     pango_layout_set_width(l, para->width > 0 ? (int)(para->width * PANGO_SCALE) : -1);
+    /* La altura por defecto, -1, ya deja una línea por párrafo. Se quita siempre: la ranura se reutiliza. */
+    PangoEllipsizeMode cut = PANGO_ELLIPSIZE_NONE;
+    if (para->flags & BP_ELLIPSIZE && para->width > 0)
+        cut = para->flags & BP_ELLIPSIZE_START ? PANGO_ELLIPSIZE_START : PANGO_ELLIPSIZE_END;
+    pango_layout_set_ellipsize(l, cut);
     pango_layout_set_text(l, (const char *)text, (int)len);
     pango_layout_set_attributes(l, attrs);
     pango_attr_list_unref(attrs);

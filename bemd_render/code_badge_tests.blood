@@ -1,0 +1,144 @@
+namespace bemd_render
+
+priv fn copied_text(block: str, margin: u64) -> str { std.text.from_utf8_lossy(code_copy_text(block, margin)) }
+
+priv struct Badge {
+    button: Rect
+    draws: Vec<Draw>
+    labels: Vec<OverlayLabel>
+}
+
+priv fn badge(box_w: f32, scale: f32, lang: str, copied: bool, pal: Palette) -> Badge {
+    let draws: Vec<Draw> = []
+    let labels: Vec<OverlayLabel> = []
+    let button = emit_code_badge(100.0, 200.0, box_w, scale, lang, copied, pal, mut draws, mut labels)
+    Badge { button, draws, labels }
+}
+
+priv fn badge_text(l: OverlayLabel) -> str { l.text.to_str() ?? "<utf-8 inválido>" }
+
+test "el lenguaje sale de la valla de apertura, con o sin sangría y adornos" {
+    for (block, want) in [
+        ("```go\nx\n```\n", "go"), ("```rust title=\"x\"\nx\n```\n", "rust"), ("```\nx\n```\n", ""), ("``` python \nx\n", "python")
+        ("~~~{.haskell}\n~~~\n", "haskell"), ("```js:app.js\n```\n", "js"), ("```c++,linenos\n", "c++"), ("````md\r\n```go\r\n````\r\n", "md")
+        ("   ```go\n   x\n   ```\n", "go"), ("- ```bash\n  ls\n  ```\n", "bash"), ("12. ```sql\n", "sql"), ("- - ```go\n", "go")
+        // Código con sangría, o nada que se parezca a una valla.
+        ("    let x = 1\n", ""), ("x ```go\n", ""), ("-```go\n", ""), ("", ""), ("``go\n", "")
+    ] {
+        let now = fence_language(block)
+        if now != want { dbg(block.clone()) }
+        assert now == want
+    }
+}
+
+test "copiar quita las vallas y el último salto, y deja el resto igual" {
+    assert copied_text("```go\nfunc a() {\n\treturn\n}\n```\n", 0) == "func a() {\n\treturn\n}"
+    // Las líneas vacías de dentro son del código; las de detrás de la valla, no.
+    assert copied_text("```\n\na\n\n```\n\n\n", 0) == "\na\n"
+    assert copied_text("~~~~\n~~~\nx\n~~~~\n", 0) == "~~~\nx"
+    assert copied_text("```\n```\n", 0) == ""
+    assert copied_text("```go\n", 0) == ""
+    assert copied_text("", 0) == ""
+}
+
+test "sin valla de cierre se copia hasta el final" {
+    assert copied_text("```sh\nls -l\ncd ..\n", 0) == "ls -l\ncd .."
+    assert copied_text("```sh\nls -l", 0) == "ls -l"
+    // Una valla más corta que la de apertura es código.
+    assert copied_text("````\nx\n```\n", 0) == "x\n```"
+}
+
+test "con saltos de Windows se pega con saltos de Unix" {
+    assert copied_text("```sh\r\nuno\r\ndos\r\n```\r\n", 0) == "uno\ndos"
+    assert copied_text("- ```sh\r\n  uno\r\n  ```\r\n", 2) == "uno"
+}
+
+test "en una lista se quita la sangría del elemento y no la del código" {
+    let block = "```go\n   func a() {\n       b()\n   }\n\n   x\n   ```\n"
+    let want = "func a() {\n    b()\n}\n\nx"
+    assert copied_text(block, 3) == want
+    assert copied_text("   $block", 3) == want
+    assert copied_text("4. $block", 3) == want
+    // Una sublista mete la valla más de 3 columnas.
+    assert copied_text("      ```sh\n      ls\n        -l\n      ```\n", 6) == "ls\n  -l"
+    // Una línea con menos sangría que el elemento pierde solo la que tiene.
+    assert copied_text("```\n a\n     b\n```\n", 3) == "a\n  b"
+    // Un tabulador que pasa de la sangría deja los espacios que sobran.
+    assert copied_text("  ```\n\ta\n  ```\n", 2) == "  a"
+}
+
+test "la sangría de la propia valla también se quita" {
+    assert copied_text("  ```\n  a\n    b\n  ```\n", 0) == "a\n  b"
+}
+
+test "el código con sangría no tiene vallas que quitar" {
+    assert copied_text("    uno\n        dos\n\n    tres\n\n\n", 0) == "uno\n    dos\n\ntres"
+    assert copied_text("    ```\n    x\n", 0) == "```\nx"
+    assert copied_text("      uno\n", 2) == "uno"
+}
+
+test "la pastilla va arriba a la derecha, con el lenguaje, una raya y «Copiar»" {
+    for pal in [DARK, LIGHT] {
+        let b = badge(600.0, 1.0, "go", false, pal)
+        assert b.button == Rect { x: 634.0, y: 206.0, w: 60.0, h: 24.0 }
+        assert b.draws.len() == 3
+        assert ov_is_box(b.draws[0], pal.linea, 599.0, 206.0, 95.0, 24.0)
+        assert ov_is_box(b.draws[1], pal.superficie_alta, 600.0, 207.0, 93.0, 22.0)
+        assert ov_is_box(b.draws[2], pal.coagulo, 633.0, 212.0, 1.0, 12.0)
+        assert b.labels.len() == 2
+        assert badge_text(b.labels[0]) == "go" && b.labels[0].para.color == pal.ceniza && b.labels[0].para.size == 11.0
+        assert badge_text(b.labels[1]) == "Copiar" && b.labels[1].para.color == pal.hueso && b.labels[1].band == b.button
+        // El lenguaje no pisa la raya.
+        assert b.labels[0].band.x + b.labels[0].band.w <= b.draws[2].x
+        for l in b.labels { assert l.para.font == SANS && l.align == .Center }
+    }
+}
+
+test "tras copiar dice «Copiado» en verde y el botón no se mueve" {
+    for pal in [DARK, LIGHT] {
+        let before = badge(600.0, 1.0, "go", false, pal)
+        let after = badge(600.0, 1.0, "go", true, pal)
+        assert after.button == before.button
+        assert badge_text(after.labels[1]) == "Copiado" && after.labels[1].para.color == pal.correcto
+    }
+}
+
+test "las tintas de la pastilla se leen sobre su fondo en los dos temas" {
+    for pal in [DARK, LIGHT] {
+        for ink in [pal.ceniza, pal.hueso, pal.correcto] { assert contrast(ink, pal.superficie_alta) >= 4.5 }
+    }
+}
+
+test "sin lenguaje solo queda el botón" {
+    let b = badge(600.0, 1.0, "", false, DARK)
+    assert b.draws.len() == 2 && b.labels.len() == 1
+    assert ov_is_box(b.draws[0], DARK.linea, 634.0, 206.0, 60.0, 24.0)
+}
+
+test "un lenguaje largo se corta con «…» dentro de su sitio" {
+    let b = badge(600.0, 1.5, "un-lenguaje-larguísimo", false, DARK)
+    let l = b.labels[0]
+    assert l.band.w == 144.0 && (l.para.flags & ELLIPSIZE) != 0
+    // El ancho llega en píxeles físicos aunque quien pinte no lo diga.
+    assert l.para.scaled(1.5, 0.0).width == 144.0
+}
+
+test "en una caja estrecha se va primero el lenguaje, y luego todo" {
+    // Con «go», la pastilla mide 95 y necesita 6 de margen a cada lado.
+    assert badge(107.0, 1.0, "go", false, DARK).labels.len() == 2
+    let alone = badge(106.0, 1.0, "go", false, DARK)
+    assert alone.labels.len() == 1 && alone.button.w == 60.0
+    assert badge(72.0, 1.0, "go", false, DARK).button.w == 60.0
+    for w in [71.0f32, 10.0, 0.0] {
+        let none = badge(w, 1.0, "go", false, DARK)
+        assert none.button == Rect {} && none.draws.len() == 0 && none.labels.len() == 0
+    }
+}
+
+test "a escala 1.25 la pastilla cae en píxeles enteros y dentro de la caja" {
+    let draws: Vec<Draw> = []
+    let labels: Vec<OverlayLabel> = []
+    let button = emit_code_badge(100.4, 200.6, 500.3, 1.25, "rust", false, LIGHT, mut draws, mut labels)
+    for d in draws { assert whole_pixels(d) && d.x >= 100.4 && d.x + d.w <= 600.7 && d.y >= 200.6 }
+    assert button.x == std.f32.round(button.x) && button.y == std.f32.round(button.y) && button.w == 75.0 && button.h == 30.0
+}
