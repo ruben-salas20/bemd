@@ -118,6 +118,18 @@ typedef struct {
     float x, y, w, h;
 } BpDraw;
 
+/* ---- proceso: nada de esto necesita ventana ---- */
+
+/* 1 si la entrada estándar es un terminal. */
+int32_t bp_stdin_is_tty(void);
+/* Lee hasta cap bytes de la entrada estándar y devuelve cuántos: 0 al acabar, < 0 si falla. Puede dar menos de los
+ * que quedan: hay que repetir hasta el 0. */
+int64_t bp_read_stdin_chunk(uint8_t *buf, size_t cap);
+/* Sigue en un proceso nuevo, sin terminal ni entrada o salida estándar, y termina el actual con código 0.
+ * Solo vuelve en el nuevo, con 0; si falla, sigue en el de siempre con -1 y bp_error dice por qué.
+ * Va antes de bp_open: ni la conexión con la pantalla ni los hilos pasan bien al proceso nuevo. */
+int32_t bp_detach(void);
+
 /* 0 si todo fue bien; si no, bp_error() explica el motivo. */
 int32_t bp_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, float scale, uint32_t flags);
 void bp_close(void);

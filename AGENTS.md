@@ -40,6 +40,7 @@ Blood cambia entre versiones sin mantener compatibilidad. Trabaja con la 0.0.20,
 | Un tamaño o un margen | `bemd_render/style.blood` |
 | Lo que hace una tecla o un clic | `bemd_app/editor.blood` |
 | Un atajo | Además, la ayuda de `bemd_render/help.blood` y la tabla del `README.md` |
+| `bemd show`, `bemd -` o los borradores | `parse_show`, `show` y `Session.draft` en `bemd_app/main.blood`. Pruébalo también con `./scripts/test_show.sh`, tras compilar |
 | Guardar, abrir o vigilar el disco | `bemd_app/files.blood` |
 | Una clave de `config.toml` | `bemd_app/config.blood` y la tabla del `README.md` |
 

@@ -197,6 +197,8 @@ pub struct View {
     pub fx: BloodFx
     /// Dibuja `fx`. Los adornos fijos se ven siempre.
     pub blood_fx: bool
+    /// La barra superior es la de un borrador. Ver `ChromeParts.ephemeral`.
+    priv ephemeral: bool
     pub cost: StageCost
     priv scroll: f32
     /// Desplazamiento del último fotograma: con él se sabe dónde está en pantalla cada hoja.
@@ -391,7 +393,7 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
     for l in chrome.labels { if !is_figures(l.slot) { bars.push(new_label(l.para)) } }
     let figures = Digits { para: chrome.label(.Stats).para, strip: .None, edges: [] }
     View {
-        width, height, scale, ui_scale: scale, zoom: 1.0, body: 1.0, pal: DARK, zen: false, fx: BloodFx.new(), blood_fx: true
+        width, height, scale, ui_scale: scale, zoom: 1.0, body: 1.0, pal: DARK, zen: false, fx: BloodFx.new(), blood_fx: true, ephemeral: false
         cost: StageCost {}, scroll: 0.0, placed: 0.0, content: 0.0, downward: true, scrolling: false
         pin: .None, follow: true, roamed: false, groups: [], stale: true, blocks: Heights.new(), restack: true
         selection: bemd_core.Selection.at(0), lit_from: 0, lit_to: 0, held: false, focus: .None, edited: false
@@ -716,6 +718,9 @@ priv fn set_label(mut l: Label, text: [u8]) {
 
 /// Ruta del documento, o cadena vacía si no tiene.
 pub fn View.set_title(mut v: View, title: str, unsaved: bool) { v.chrome.set_file(title, unsaved) }
+
+/// Pone la barra superior de un borrador, o la de siempre. `copy_prefs` no la lleva a otro documento.
+pub fn View.set_ephemeral(mut v: View, on: bool) { v.ephemeral = on }
 
 /// Aviso en la barra superior, en el sitio de la ruta; vacío para quitarlo.
 pub fn View.set_notice(mut v: View, notice: str) { v.chrome.set_notice(notice, false) }
@@ -1573,7 +1578,7 @@ priv fn leaf_height(v: View, leaf: Leaf, style: BlockStyle) -> i64 {
 }
 
 /// Las barras no siguen al zoom del texto.
-priv fn frame_of(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, v.ui_scale, ChromeParts { zen: v.zen, index: v.index, toolbar: true }) }
+priv fn frame_of(v: View) -> ChromeLayout { ChromeLayout.new(v.width, v.height, v.ui_scale, ChromeParts { zen: v.zen, index: v.index, toolbar: true, ephemeral: v.ephemeral }) }
 
 /// Ajusta el desplazamiento: primero para dejar la línea del cursor a la altura `line`, y después
 /// para que se vea.

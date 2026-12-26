@@ -195,7 +195,7 @@ Tampoco cambian los márgenes de la página.
 
 | Zona | Medida | Comportamiento |
 |---|---|---|
-| Barra superior | 36 px | Botones `☰`, `Abrir`, `Carpeta` y `Guardar` (con gota si hay cambios sin guardar), ruta, y botones del modo, `Buscar` y `?` |
+| Barra superior | 36 px | Botones `☰`, `Abrir`, `Carpeta` y `Guardar` (con gota si hay cambios sin guardar), ruta, y botones del modo, `Buscar` y `?`. En un borrador, `Copiar` ocupa el sitio de `Abrir` y `Carpeta`, y el título, el de la ruta |
 | Lienzo | 720 px, centrado | Margen de 64 px a la izquierda para marcadores |
 | Barra inferior | 28 px | Línea y columna, tamaño de letra (`−  18 px  +`), palabras, minutos de lectura y la pista `F1 atajos`. El tamaño y la pista se pueden pulsar, y se esconden si no caben |
 | Panel lateral | 300 px, oculto al abrir | Pestañas «Títulos», «Archivos» y «Buscar», de 40 px de alto. En «Archivos»: el nombre de la carpeta con «Cambiar», y el árbol. Las subcarpetas empiezan plegadas |
@@ -212,7 +212,7 @@ Tampoco cambian los márgenes de la página.
 - **Modo zen (`F11`):** quita barras y panel lateral, y mantiene la línea activa a media altura.
 - **Ventana estrecha:** por debajo de 900 px se oculta el panel lateral; después se reduce la columna.
   - `☰` avisa si el panel no cabe.
-  - Si falta sitio para la ruta, los botones se esconden en este orden: `Carpeta`, `Buscar`, `?`, `Abrir`, `☰`, modo y `Guardar`.
+  - Si falta sitio para la ruta, los botones se esconden en este orden: `Carpeta`, `Buscar`, `?`, `Abrir`, `☰`, modo y `Guardar`. En un borrador, `Copiar` es el último.
 - **Botones de tabla:** el que no cambiaría nada va en `ceniza`. El margen de 20 px sobre la tabla, sumado al del bloque anterior, les deja sitio sin tapar nada. Dentro de una lista hay 26 px entre el texto y la tabla, y 18 px después de ella.
 
 ### 2.4 Efectos de sangre
@@ -341,6 +341,13 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
   - Las rutas están en `$XDG_STATE_HOME/bemd/state.toml`, o en `~/.local/state/bemd/state.toml`, con las claves `last_file`, `last_folder` y `recent_files`.
   - Se guardan completas y sin enlaces, al abrir un archivo o una carpeta por cualquier vía.
   - Si el archivo ya no está o no es UTF-8, se abre la muestra. Si falta la carpeta, se usa la del archivo.
+- **Borradores (`bemd show` y `bemd -`):** un texto sin archivo, que llega por la entrada estándar o como argumento.
+  - Primero se lee y se comprueba todo, y después `bp_detach` pasa a segundo plano. Quien llama sabe así si el texto valía.
+  - `bp_detach` va antes de `bp_open`: la conexión con la pantalla y los hilos no sobreviven a `fork` (la llamada que duplica un proceso). Suelta la entrada y la salida, para que nadie espere a que se cierren.
+  - De `state.toml` solo se usa `font_size`, y no se escribe nada mientras siga siendo un borrador. Al guardarlo como archivo, pasa a contar como los demás.
+  - `Copiar` copia el Markdown entero, y lo copiado cuenta como a salvo: cerrar no pregunta.
+  - Con `--stdout`, cerrar nunca pregunta: el texto vuelve a quien llamó. Por eso tampoco deja abrir otro documento en esa ventana.
+  - Un archivo que se llame `show` se abre con `bemd -- show`.
 - **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas.
   - Lo que está dentro de carpetas ocultas tiene su propio cupo: otras 500 filas y 3000 carpetas leídas. Así no le quita sitio al resto, y desde la carpeta personal se llega a las skills.
 - **Carpetas ocultas:** salen las que tienen `.md`, como `.claude`, `.agents` o `.github`. Los archivos ocultos no salen.
@@ -467,6 +474,7 @@ La fase 0 encontró dos casos en los que tres bloques no bastan. Ambos están re
 | Marcadores propios frente a `md` | El analizador propio interpreta igual | Hecha |
 | Búfer propio frente a `ui.doc` | Editar y deshacer son correctos | Hecha |
 | Imágenes de referencia por elemento | El aspecto no cambia sin querer | Hecha, en oscuro |
+| `scripts/test_show.sh`, con el programa compilado | `bemd show` lee tuberías, vuelve enseguida y devuelve los mismos bytes | Hecha |
 | Cambiar de tema en vivo = abrir ya con ese tema, píxel a píxel | No queda ningún color del tema de antes | Hecha |
 
 ## 5. Contrato entre paquetes
@@ -544,6 +552,7 @@ pub service Painter {
 
 View.new(width: f32, height: f32, scale: f32) / resize(width, height, scale) / forget_gpu()
 View.set_title(str, unsaved: bool) / set_notice(str)
+View.set_ephemeral(bool)                            // la barra superior de un borrador
 View.set_light(bool) / is_light() -> bool
 View.apply(Change)                                  // tras cada Document.splice
 View.render(Document, caret: u64, preedit: [u8])
@@ -571,6 +580,8 @@ Se llama antes de dibujar el fotograma. La imagen se dibuja con un `Draw` cuya p
 `Para`, `Run`, `Extent`, `Rect`, `Draw`, `Window` y `Event` son `@repr(C)`: tienen la misma forma en memoria que en C.
 Su espejo está en `bemd_app/c/bemd_platform.h`.
 La compilación solo vigila el tamaño del lado C: quien cambie un campo tiene que cambiar los dos lados a la vez.
+
+`bp_stdin_is_tty`, `bp_read_stdin_chunk` y `bp_detach` son del proceso, no de la ventana: van antes de `bp_open`.
 
 `bp_inject` mete teclas falsas en la cola de SDL, para tests y medidas.
 Reutiliza 16 textos: hay que leer los eventos antes de encolar otros 16.
@@ -673,6 +684,8 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | Teclear en una tabla mide todas sus celdas: unos 1.3 ms por tecla con 20 filas y 10 ms con 500. `--bench` no lo mide | Sin plan |
 | Editar dentro de un `<details>`, o crear y quitar bloques, vuelve a buscar los `<details>` en todos los bloques HTML. Teclear en un párrafo de fuera no | Sin plan |
 | En claro, sobre una coincidencia de búsqueda (`hallazgo`) pasan de 4.5:1 el cuerpo, los títulos y el código sin color. Un enlace se queda en 4.3, un marcador en 3.9 y `ceniza` en 3.7. En oscuro ocurre igual | Sin plan: depende del color elegido para `hallazgo` |
+| Lo copiado puede perderse al cerrar la ventana: en Wayland lo sirve el propio programa. En Omarchy lo conserva el historial del portapapeles | Sin plan |
+| `bemd show` sin `--wait` vuelve con `0` aunque luego no pueda abrir la ventana | Sin plan |
 | Un tema de Omarchy modificado a mano, sin cambiar de tema, no se nota hasta el próximo cambio | Sin plan |
 | Cada tecla pide memoria una o dos veces en Blood: el historial guarda lo tecleado. Editar, componer y pintar ya no piden | Sin plan |
 

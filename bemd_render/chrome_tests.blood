@@ -391,7 +391,7 @@ test "cada texto se coloca centrado en su barra y se recorta si no cabe" {
 priv fn check_buttons(c: Chrome, l: ChromeLayout) {
     let path = if c.label(.Notice).text.len() > 0 { c.label(.Notice).band } else { c.label(.Path).band }
     let end: f32 = 0.0
-    for a in ALL_BUTTONS {
+    for a in BUTTONS {
         let r = c.button(a)
         if r.w == 0.0 { continue }
         assert r.x >= end && r.x + r.w <= l.width && r.y == 0.0 && r.h == l.top.h
@@ -472,6 +472,63 @@ test "al estrechar la ventana los botones se esconden por orden y la ruta conser
     for a in ALL_BUTTONS { assert c.button(a).w == 0.0 }
 }
 
+priv fn with_draft_buttons(width: f32, height: f32, scale: f32) -> ChromeLayout {
+    ChromeLayout.new(width, height, scale, ChromeParts { toolbar: true, ephemeral: true })
+}
+
+const DRAFT_BUTTONS: [ChromeAction; 6] = [.ToggleSidebar, .CopyAll, .Save, .CycleMode, .Search, .Help]
+
+test "un borrador cambia Abrir y Carpeta por Copiar, y cada botón responde en su sitio" {
+    let c = Chrome.new()
+    c.set_file("borrador", true)
+    for (width, height) in [(1536.0f32, 960.0f32), (800.0f32, 600.0f32)] {
+        for scale in [1.0f32, 1.25] {
+            let l = with_draft_buttons(width * scale, height * scale, scale)
+            c.update(l, DocStats.new())
+            check_buttons(c, l)
+            for a in DRAFT_BUTTONS {
+                let r = c.button(a)
+                assert r.w >= 28.0 * scale && c.hit_action(r.x + r.w / 2.0, r.y + r.h / 2.0) == a
+            }
+            // Pegado a `☰`, y `Guardar` detrás.
+            let copy = c.button(.CopyAll)
+            assert copy.x == c.button(.ToggleSidebar).x + c.button(.ToggleSidebar).w && copy.x + copy.w == c.button(.Save).x
+            assert c.button(.OpenFile).w == 0.0 && c.button(.OpenFolder).w == 0.0
+            assert shown_text(c, .Copy) == "Copiar" && c.label(.Copy).para.color == HUESO && c.label(.Copy).centered
+            assert shown_text(c, .Open) == "" && shown_text(c, .Folder) == "" && shown_text(c, .Path) == "borrador"
+        }
+    }
+    c.set_palette(LIGHT)
+    assert c.label(.Copy).para.color == LIGHT.hueso
+
+    // La barra de siempre no lo lleva, ni en zen queda nada.
+    c.update(with_buttons(1536.0, 960.0, 1.0), DocStats.new())
+    assert c.button(.CopyAll).w == 0.0 && shown_text(c, .Copy) == "" && c.button(.OpenFile).w > 0.0
+    c.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts { toolbar: true, ephemeral: true, zen: true }), DocStats.new())
+    assert c.button(.CopyAll).w == 0.0 && shown_text(c, .Copy) == ""
+}
+
+test "en un borrador Copiar es el último botón que se esconde" {
+    let c = Chrome.new()
+    let copied = true
+    for step in 0..220u64 {
+        let l = with_draft_buttons(1600.0 - step.to_f32() * 7.0, 600.0, 1.0)
+        c.update(l, DocStats.new())
+        check_buttons(c, l)
+        let now = c.button(.CopyAll).w > 0.0
+        assert copied || !now
+        copied = now
+        if !now { for a in DRAFT_BUTTONS { assert c.button(a).w == 0.0 } }
+    }
+    assert !copied
+    // Un aviso largo tampoco lo quita.
+    c.set_notice(std.text.repeat("aviso ", 40), false)
+    let l = with_draft_buttons(800.0, 600.0, 1.0)
+    c.update(l, DocStats.new())
+    check_buttons(c, l)
+    assert c.button(.CopyAll).w > 0.0 && c.button(.Save).w > 0.0 && c.button(.Search).w == 0.0
+}
+
 test "un aviso largo gana el sitio de los botones menos útiles, nunca el de Guardar" {
     let c = Chrome.new()
     c.set_file("/tmp/notas.md", true)
@@ -495,7 +552,7 @@ test "solo Guardar lleva acento, y solo con cambios sin guardar" {
     c.update(l, DocStats.new())
     let saved = c.label(.Save).band
     assert shown_text(c, .Drop) == ""
-    for x in c.labels { assert x.para.color == if x.slot is .Mode | .FontSize { HUESO } else if x.slot is .Drop { ARTERIAL } else { CENIZA } }
+    for x in c.labels { assert x.para.color == if x.slot is .Mode | .FontSize | .Copy { HUESO } else if x.slot is .Drop { ARTERIAL } else { CENIZA } }
 
     c.set_file("/tmp/notas.md", true)
     c.update(l, DocStats.new())

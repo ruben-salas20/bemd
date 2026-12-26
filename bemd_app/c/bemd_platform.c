@@ -178,6 +178,37 @@ static uint32_t copy_out(const char *src, size_t n, uint8_t *out, size_t cap) {
     return (uint32_t)n;
 }
 
+/* ---- proceso ---- */
+
+int32_t bp_stdin_is_tty(void) { return isatty(STDIN_FILENO) ? 1 : 0; }
+
+int64_t bp_read_stdin_chunk(uint8_t *buf, size_t cap) {
+    ssize_t n;
+    do n = read(STDIN_FILENO, buf, cap);
+    while (n < 0 && errno == EINTR);
+    return n < 0 ? fail("entrada estándar", strerror(errno)) : (int64_t)n;
+}
+
+int32_t bp_detach(void) {
+    if (g.window) return fail("segundo plano", "la ventana ya está abierta");
+    /* Antes de fork: si no se puede abrir, quien llamó aún está a tiempo de saberlo. */
+    int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (null < 0) return fail("/dev/null", strerror(errno));
+    pid_t child = fork();
+    if (child < 0) {
+        int why = errno;
+        close(null);
+        return fail("fork", strerror(why));
+    }
+    /* `exit` escribiría otra vez lo que quede en los búferes de stdio, que el hijo también tiene. */
+    if (child > 0) _exit(0);
+    setsid();
+    /* Con una tubería heredada, quien llamó esperaría a que se cerrase la ventana. */
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) dup2(null, fd);
+    if (null > STDERR_FILENO) close(null);
+    return 0;
+}
+
 /* ---- ventana ---- */
 
 static float window_scale(void) {

@@ -44,6 +44,8 @@ pub struct ChromeParts {
     pub index: bool = false
     /// Los botones de la barra superior.
     pub toolbar: bool = false
+    /// Un borrador sin archivo: `Copiar` ocupa el sitio de `Abrir` y `Carpeta`.
+    pub ephemeral: bool = false
 }
 
 /// Zonas de la ventana. Una zona oculta mide 0.
@@ -54,6 +56,7 @@ pub struct ChromeLayout {
     pub scale: f32
     pub zen: bool
     pub toolbar: bool
+    pub ephemeral: bool
     pub top: Rect
     pub bottom: Rect
     pub side: Rect
@@ -75,6 +78,7 @@ pub fn ChromeLayout.new(width: f32, height: f32, scale: f32, parts: ChromeParts)
     ChromeLayout {
         width, height, scale, zen, body
         toolbar: parts.toolbar && !zen
+        ephemeral: parts.ephemeral
         top: Rect { x: 0.0, y: 0.0, w: width, h: top }
         bottom: Rect { x: 0.0, y: height - bottom, w: width, h: bottom }
         side: Rect { x: 0.0, y: top, w: side, h: middle }
@@ -118,6 +122,8 @@ pub enum ChromeAction {
     ToggleSidebar
     OpenFile
     OpenFolder
+    /// Copia el documento entero.
+    CopyAll
     Save
     CycleMode
     Search
@@ -128,12 +134,13 @@ pub enum ChromeAction {
 }
 
 /// De izquierda a derecha. Los tres últimos van pegados al borde derecho.
-const BUTTONS: [ChromeAction; 7] = [.ToggleSidebar, .OpenFile, .OpenFolder, .Save, .CycleMode, .Search, .Help]
-const LEFT_BUTTONS: u64 = 4
+const BUTTONS: [ChromeAction; 8] = [.ToggleSidebar, .OpenFile, .OpenFolder, .CopyAll, .Save, .CycleMode, .Search, .Help]
+const LEFT_BUTTONS: u64 = 5
 /// Los de la barra inferior, de izquierda a derecha.
 const SIZE_BUTTONS: [ChromeAction; 3] = [.ZoomOut, .ZoomReset, .ZoomIn]
-/// En qué orden se esconden si falta sitio. Los dos últimos dicen el estado del documento.
-const HIDE_ORDER: [ChromeAction; 7] = [.OpenFolder, .Search, .Help, .OpenFile, .ToggleSidebar, .CycleMode, .Save]
+/// En qué orden se esconden si falta sitio. El modo y `Guardar` dicen el estado del documento, y `Copiar` es para lo
+/// que se abre un borrador.
+const HIDE_ORDER: [ChromeAction; 8] = [.OpenFolder, .Search, .Help, .OpenFile, .ToggleSidebar, .CycleMode, .Save, .CopyAll]
 /// Cuántos de `HIDE_ORDER` ceden el sitio a un aviso largo.
 const YIELDING: u64 = 5
 
@@ -144,6 +151,7 @@ priv fn button_width(a: ChromeAction) -> f32 {
         .ToggleSidebar => 14.0
         .OpenFile => 28.0
         .OpenFolder => 46.0
+        .CopyAll => 38.0
         .Save => 46.0 + DROP
         // El modo más largo, para que cambiarlo no mueva nada.
         .CycleMode => 44.0
@@ -157,7 +165,7 @@ priv fn button_width(a: ChromeAction) -> f32 {
 /// Cada texto del marco, en el orden de `Chrome.labels`. Las cifras van al final: `View` las pinta
 /// aparte. `Help` es la pista de la barra inferior; `Keys`, el botón `?` de la superior.
 @derive(Copy, Eq, Show)
-pub enum ChromeSlot { Drop, Path, Mode, Notice, Help, Open, Folder, Save, Find, Keys, Smaller, FontSize, Larger, Position, Stats }
+pub enum ChromeSlot { Drop, Path, Mode, Notice, Help, Open, Folder, Save, Find, Keys, Smaller, FontSize, Larger, Copy, Position, Stats }
 
 /// Un texto del marco. Vacío si no hay que dibujarlo.
 pub struct ChromeLabel {
@@ -202,16 +210,16 @@ pub struct Chrome {
     priv notice: str
     priv conflict: bool
     /// Dónde está cada uno de `BUTTONS`. Los escondidos miden 0.
-    priv buttons: [Rect; 7]
+    priv buttons: [Rect; 8]
     /// Lo mismo, de `SIZE_BUTTONS`.
     priv size_buttons: [Rect; 3]
 }
 
 pub fn Chrome.new() -> Chrome {
-    let c = Chrome { draws: [], labels: [], mode: .Live, font_size: 18, path: "", unsaved: false, notice: "", conflict: false, buttons: [Rect {}; 7], size_buttons: [Rect {}; 3] }
-    for slot in [ChromeSlot.Drop, ChromeSlot.Path, ChromeSlot.Mode, ChromeSlot.Notice, ChromeSlot.Help, ChromeSlot.Open, ChromeSlot.Folder, ChromeSlot.Save, ChromeSlot.Find, ChromeSlot.Keys, ChromeSlot.Smaller, ChromeSlot.FontSize, ChromeSlot.Larger, ChromeSlot.Position, ChromeSlot.Stats] {
+    let c = Chrome { draws: [], labels: [], mode: .Live, font_size: 18, path: "", unsaved: false, notice: "", conflict: false, buttons: [Rect {}; 8], size_buttons: [Rect {}; 3] }
+    for slot in [ChromeSlot.Drop, ChromeSlot.Path, ChromeSlot.Mode, ChromeSlot.Notice, ChromeSlot.Help, ChromeSlot.Open, ChromeSlot.Folder, ChromeSlot.Save, ChromeSlot.Find, ChromeSlot.Keys, ChromeSlot.Smaller, ChromeSlot.FontSize, ChromeSlot.Larger, ChromeSlot.Copy, ChromeSlot.Position, ChromeSlot.Stats] {
         let para = Para { font: if slot is .Drop { MONO } else { SANS }, size: 12.0, line: 18.0, color: slot_color(slot, DARK) }
-        c.labels.push(ChromeLabel { slot, text: std.bytes.Bytes.new(), para, band: Rect {}, centered: slot is .Open | .Folder | .Find | .Keys | .Smaller | .FontSize | .Larger })
+        c.labels.push(ChromeLabel { slot, text: std.bytes.Bytes.new(), para, band: Rect {}, centered: slot is .Open | .Folder | .Copy | .Find | .Keys | .Smaller | .FontSize | .Larger })
     }
     c
 }
@@ -220,7 +228,7 @@ pub fn Chrome.new() -> Chrome {
 priv fn slot_color(slot: ChromeSlot, pal: Palette) -> u32 {
     match slot {
         .Drop => pal.arterial
-        .FontSize => pal.hueso
+        .FontSize | .Copy => pal.hueso
         _ => pal.ceniza
     }
 }
@@ -259,8 +267,9 @@ priv fn slot_index(slot: ChromeSlot) -> u64 {
         .Smaller => 10
         .FontSize => 11
         .Larger => 12
-        .Position => 13
-        .Stats => 14
+        .Copy => 13
+        .Position => 14
+        .Stats => 15
     }
 }
 
@@ -271,7 +280,7 @@ pub fn Chrome.update(mut c: Chrome, l: ChromeLayout, stats: DocStats) {
     let k = l.scale
     c.draws.clear()
     for label in mut c.labels { label.text.clear() }
-    c.buttons = [Rect {}; 7]
+    c.buttons = [Rect {}; 8]
     c.size_buttons = [Rect {}; 3]
     if l.side.w > 0.0 { c.draws.push(filled(l.side, pal.panel)) }
 
@@ -308,17 +317,17 @@ pub fn Chrome.update(mut c: Chrome, l: ChromeLayout, stats: DocStats) {
     c.labels[2].para.color = if l.toolbar { pal.hueso } else { pal.ceniza }
 
     c.draws.push(filled(l.bottom, pal.vacio))
-    c.labels[13].text.push_str("Ln ")
-    c.labels[13].text.push_u64(stats.line)
-    c.labels[13].text.push_str(", Col ")
-    c.labels[13].text.push_u64(stats.column)
-    c.labels[14].text.push_u64(stats.words)
-    c.labels[14].text.push_str(if stats.words == 1 { " palabra · " } else { " palabras · " })
-    c.labels[14].text.push_u64(stats.minutes())
-    c.labels[14].text.push_str(" min")
+    c.labels[14].text.push_str("Ln ")
+    c.labels[14].text.push_u64(stats.line)
+    c.labels[14].text.push_str(", Col ")
+    c.labels[14].text.push_u64(stats.column)
+    c.labels[15].text.push_u64(stats.words)
+    c.labels[15].text.push_str(if stats.words == 1 { " palabra · " } else { " palabras · " })
+    c.labels[15].text.push_u64(stats.minutes())
+    c.labels[15].text.push_str(" min")
     let (left, right) = c.place_size(l)
-    c.labels[13].band = Rect { x: l.page.x, y: l.bottom.y, w: left - l.page.x, h: l.bottom.h }
-    c.labels[14].band = Rect { x: right, y: l.bottom.y, w: l.page.x + l.page.w - right, h: l.bottom.h }
+    c.labels[14].band = Rect { x: l.page.x, y: l.bottom.y, w: left - l.page.x, h: l.bottom.h }
+    c.labels[15].band = Rect { x: right, y: l.bottom.y, w: l.page.x + l.page.w - right, h: l.bottom.h }
 
     // En el margen de la derecha. Si no cabe sin acercarse a las cifras, no sale.
     let hint_w = std.f32.round(HELP_HINT * k)
@@ -338,8 +347,8 @@ priv fn Chrome.place_size(mut c: Chrome, l: ChromeLayout) -> (f32, f32) {
     let value = std.f32.round(SIZE_VALUE * k)
     let w = value + 2.0 * button
     let end = l.page.x + l.page.w
-    let first = l.page.x + std.f32.ceil(count_letters(c.labels[13].text).to_f32() * FIGURE * k) + gap
-    let last = end - std.f32.ceil(count_letters(c.labels[14].text).to_f32() * FIGURE * k) - gap - w
+    let first = l.page.x + std.f32.ceil(count_letters(c.labels[14].text).to_f32() * FIGURE * k) + gap
+    let last = end - std.f32.ceil(count_letters(c.labels[15].text).to_f32() * FIGURE * k) - gap - w
     if last < first {
         let half = l.page.x + std.f32.round(l.page.w * 0.45)
         return (half, half)
@@ -376,14 +385,14 @@ priv fn Chrome.place_buttons(mut c: Chrome, l: ChromeLayout, want: f32) -> Rect 
     loop {
         let left = std.f32.round(BUTTON_EDGE * k)
         for i in 0..LEFT_BUTTONS {
-            let w = shown_width(i, hidden, k)
+            let w = shown_width(i, hidden, k, l.ephemeral)
             c.buttons[i] = Rect { x: left, y: l.top.y, w, h: l.top.h }
             left += w
         }
         let right = l.width - std.f32.round(BUTTON_EDGE * k)
         for n in 0..BUTTONS.len() - LEFT_BUTTONS {
             let i = BUTTONS.len() - 1 - n
-            let w = shown_width(i, hidden, k)
+            let w = shown_width(i, hidden, k, l.ephemeral)
             right -= w
             c.buttons[i] = Rect { x: right, y: l.top.y, w, h: l.top.h }
         }
@@ -395,8 +404,10 @@ priv fn Chrome.place_buttons(mut c: Chrome, l: ChromeLayout, want: f32) -> Rect 
     }
 }
 
-/// Ancho físico del botón `i`, o 0 si es uno de los `hidden` primeros en esconderse.
-priv fn shown_width(i: u64, hidden: u64, k: f32) -> f32 {
+/// Ancho físico del botón `i`, o 0 si es uno de los `hidden` primeros en esconderse o no es de esta barra.
+priv fn shown_width(i: u64, hidden: u64, k: f32, ephemeral: bool) -> f32 {
+    let foreign = if ephemeral { BUTTONS[i] is .OpenFile | .OpenFolder } else { BUTTONS[i] is .CopyAll }
+    if foreign { return 0.0 }
     for n in 0..hidden { if HIDE_ORDER[n] == BUTTONS[i] { return 0.0 } }
     std.f32.round(button_width(BUTTONS[i]) * k)
 }
@@ -418,6 +429,7 @@ priv fn Chrome.fill_buttons(mut c: Chrome, l: ChromeLayout) {
     }
     c.fill_button(.OpenFile, .Open, "Abrir")
     c.fill_button(.OpenFolder, .Folder, "Carpeta")
+    c.fill_button(.CopyAll, .Copy, "Copiar")
     c.fill_button(.CycleMode, .Mode, mode_name(c.mode))
     c.fill_button(.Search, .Find, "Buscar")
     c.fill_button(.Help, .Keys, "?")

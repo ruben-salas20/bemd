@@ -75,6 +75,10 @@ pub const MOD_ALT: u32 = 4
 pub const MOD_REPEAT: u32 = 8
 
 pub extern service Platform {
+    fn stdin_is_tty() -> i32 = "bp_stdin_is_tty"
+    fn read_stdin_chunk(mut out: [u8]) -> i64 = "bp_read_stdin_chunk"
+    /// Antes de `open`. El proceso que llama termina aquí con código 0, y sigue otro.
+    fn detach() -> i32 = "bp_detach"
     fn open(title: [u8], w: i32, h: i32, scale: f32, flags: u32) -> i32 = "bp_open"
     fn close() = "bp_close"
     fn error(mut out: [u8]) -> u32 = "bp_error"
@@ -159,6 +163,30 @@ pub fn last_error() -> str needs { Platform } {
     let buf = std.bytes.Bytes.zeroed(256)
     let n = Platform.error(mut buf.slice_mut(0, 256))
     std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+}
+
+/// Lo que cabe en un borrador que llega por la entrada estándar.
+pub const STDIN_LIMIT: u64 = 16 * 1024 * 1024
+const STDIN_CHUNK: u64 = 64 * 1024
+
+/// Por qué no se pudo usar lo que llegó por la entrada estándar.
+@derive(Eq, Show)
+pub enum StdinError {
+    TooLarge
+    Io { detail: str }
+}
+
+/// Toda la entrada estándar, hasta que quien escribe la cierra.
+pub fn read_stdin(limit: u64) -> Vec<u8> needs { Platform } fails { StdinError } {
+    let out: Vec<u8> = []
+    let chunk = std.bytes.Bytes.zeroed(STDIN_CHUNK)
+    loop {
+        let n = Platform.read_stdin_chunk(mut chunk.slice_mut(0, STDIN_CHUNK))
+        if n < 0 { fail .Io(last_error()) }
+        if n == 0 { return out }
+        if out.len() + n.to_u64() > limit { fail .TooLarge }
+        out.push_bytes(chunk.view_range(0, n.to_u64()))
+    }
 }
 
 /// Por ejemplo `wayland/opengles2`.

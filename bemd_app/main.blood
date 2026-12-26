@@ -12,10 +12,29 @@ const NO_SIDE_NOTICE: str = "El panel lateral no se ve en el modo zen ni en una 
 const NO_FOLDER_NOTICE: str = "No hay ninguna carpeta abierta. Ctrl+Shift+P abre una."
 const MISSING_NOTICE: str = "El archivo ya no está en el disco. Ctrl+S lo vuelve a crear."
 
+const RETURNS_NOTICE: str = "Este borrador vuelve a quien lo abrió. Ciérralo antes de abrir otro documento."
+const DEFAULT_TITLE: str = "borrador"
+
+const NO_STDIN: str = """
+    bemd: falta el Markdown. Pásalo por una tubería, con un heredoc o como argumento:
+
+    cat borrador.md | bemd show
+    bemd show "# Título"
+    bemd show <<'EOF'
+    # Título
+    EOF
+    """
+
 const HELP: str = """
     bemd: editor de Markdown
 
     bemd [archivo.md]                      abre un archivo; sin él, el último que abriste o una muestra
+    bemd show [opciones] [--] [texto]      enseña un borrador sin crear ningún archivo; sin texto, lee la entrada estándar
+         -t, --title título                el título de la ventana; sin él, «borrador»
+         --read                            empieza en modo Lectura
+         --wait                            espera a que se cierre la ventana; sin él, vuelve enseguida
+         --stdout                          espera y, al cerrar, escribe el texto editado en la salida estándar
+    bemd -                                 como bemd show --wait, con la entrada estándar
     bemd --bench [archivo.md]              mide la latencia por tecla; falla si no cumple los límites
     bemd --render-smoke img.png [arch.md]  guarda un fotograma en PNG, sin abrir ventana
          [--theme light|dark]              con el tema claro o el oscuro, que es el normal
@@ -23,15 +42,30 @@ const HELP: str = """
 
     --bench exige: mediana < 0.25 ms, p99 < 0.60 ms, desplazamiento < 1.0 ms y 0 fotogramas en reposo.
     La configuración está en ~/.config/bemd/config.toml.
+    Para abrir un archivo que se llame show: bemd -- show
     """
 
 priv enum Command {
     Edit { path: Option<str> }
     Bench { path: Option<str> }
     Smoke { image: str, path: Option<str>, light: bool }
+    Show { options: ShowOptions }
     Help
     Version
     Wrong { why: str }
+}
+
+/// Lo que pide `bemd show`.
+@derive(Eq, Show)
+priv struct ShowOptions {
+    title: str
+    read: bool = false
+    /// Sigue en primer plano hasta que se cierra la ventana.
+    wait: bool = false
+    /// Al cerrar, escribe el texto en la salida estándar. Implica `wait`.
+    stdout: bool = false
+    /// `.None` si llega por la entrada estándar.
+    text: Option<str>
 }
 
 priv fn parse_args(args: Vec<str>) -> Command {
@@ -41,6 +75,8 @@ priv fn parse_args(args: Vec<str>) -> Command {
         "--version" => .Version
         "--bench" | "--bench-phase0" => if args.len() > 2 { extra(args[2]) } else { .Bench(args.get_cloned(1)) }
         "--render-smoke" => parse_smoke(args)
+        "show" => parse_show(args)
+        "-" => if args.len() > 1 { extra(args[1]) } else { .Show(ShowOptions { title: DEFAULT_TITLE, wait: true, text: .None }) }
         "--" => if args.len() == 2 { .Edit(args.get_cloned(1)) } else { .Wrong("tras -- va un solo archivo") }
         _ => if args[0].starts_with("-") { extra(args[0]) } else if args.len() > 1 { extra(args[1]) } else { .Edit(args.get_cloned(0)) }
     }
@@ -67,6 +103,40 @@ priv fn parse_smoke(args: Vec<str>) -> Command {
     if names.len() > 2 { extra(names[2]) } else { .Smoke { image, path: names.get_cloned(1), light } }
 }
 
+priv fn parse_show(args: Vec<str>) -> Command {
+    let o = ShowOptions { title: DEFAULT_TITLE, text: .None }
+    // Tras `--` todo es texto: un Markdown puede empezar por `-`.
+    let literal = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if literal || !arg.starts_with("-") {
+            if o.text.is_some() { return .Wrong("show admite un solo texto; ponlo entre comillas") }
+            o.text = .Some(arg)
+            continue
+        }
+        match arg {
+            "--" => { literal = true }
+            "--help" | "-h" => { return .Help }
+            "--read" => { o.read = true }
+            "--wait" => { o.wait = true }
+            "--stdout" => {
+                o.stdout = true
+                o.wait = true
+            }
+            "--title" | "-t" => {
+                let .Some(title) = args.get_cloned(i) else { return .Wrong("falta el título tras $arg") }
+                if !title.trim().is_empty() { o.title = title }
+                i += 1
+            }
+            // Puede ser un documento entero: solo se repite su primer renglón.
+            _ => { return .Wrong("show no conoce la opción «${arg.lines()[0]}»; si es texto, ponlo tras --") }
+        }
+    }
+    .Show(o)
+}
+
 priv fn extra(arg: str) -> Command { .Wrong("no entiendo el argumento «$arg»") }
 
 priv fn open_window(title: str, scale: f32, flags: u32) -> bool needs { Platform, std.sys.Stdio } {
@@ -88,6 +158,29 @@ priv fn load(path: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.S
             .None
         }
     }
+}
+
+/// El Markdown de un borrador. `.None` si no lo hay o no se puede usar; el motivo ya está en stderr.
+priv fn draft_text(text: Option<str>) -> Option<Vec<u8>> needs { Platform, std.sys.Stdio } {
+    if text is .None && Platform.stdin_is_tty() == 1 {
+        std.sys.Stdio.eprintln(NO_STDIN)
+        return .None
+    }
+    let bytes = try { if text is .Some(t) { std.bytes.of_str(t) } else { read_stdin(STDIN_LIMIT)? } } catch {
+        StdinError.TooLarge => {
+            std.sys.Stdio.eprintln("bemd: el borrador pasa de ${STDIN_LIMIT / 1024 / 1024} MB")
+            return .None
+        }
+        StdinError.Io { detail } => {
+            std.sys.Stdio.eprintln("bemd: no pude leer la entrada estándar: $detail")
+            return .None
+        }
+    }
+    if !std.bytes.is_valid_utf8(bytes) {
+        std.sys.Stdio.eprintln("bemd: el borrador no es texto UTF-8")
+        return .None
+    }
+    .Some(bytes)
 }
 
 /// Lo que espera respuesta, porque hacerlo descartaría el texto que hay.
@@ -175,6 +268,15 @@ pub fn Session.resume(move state: AppState, move home: Option<str>) -> Session n
     s
 }
 
+/// Un borrador de `bemd show`, sin archivo. De `state` solo usa el tamaño de letra, y no se guarda nada en el
+/// disco mientras siga siendo un borrador: ver `save_state`.
+pub fn Session.draft(bytes: [u8], move title: str, returns: bool, move home: Option<str>, move state: AppState) -> Session needs { Platform, std.sys.Fs } {
+    let s = Session.bare(bytes, .None, move home, .None, move state)
+    s.editor.set_draft(move title, returns)
+    s.follow_file()
+    s
+}
+
 /// El texto de `path`, o `.None` si ya no está o no se puede abrir.
 priv fn reopen(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if kind_of(path) != .Some(.File) { return .None }
@@ -256,7 +358,7 @@ priv fn Session.tell(mut s: Session, notice: str) {
 /// Pone el título y la vigilancia de acuerdo con la ruta actual.
 priv fn Session.follow_file(mut s: Session) needs { Platform, std.sys.Fs } {
     let .Some(path) = s.editor.path else {
-        Platform.set_title("bemd")
+        Platform.set_title(if s.editor.draft is .Some(title) { "$title · bemd" } else { "bemd" })
         Platform.unwatch_file()
         return
     }
@@ -278,10 +380,7 @@ priv fn Session.follow_file(mut s: Session) needs { Platform, std.sys.Fs } {
 }
 
 /// La ruta y la marca de «sin guardar» de la barra superior.
-priv fn Session.refresh_bar(mut s: Session) {
-    let unsaved = s.editor.unsaved()
-    if s.editor.path is .Some(p) { s.editor.view.set_title(p, unsaved) } else { s.editor.view.set_title("", unsaved) }
-}
+priv fn Session.refresh_bar(mut s: Session) { s.editor.refresh_title() }
 
 pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.sys.Env, std.os.Libc } {
     if is_held_confirmation(ev) { return }
@@ -670,7 +769,7 @@ priv fn Session.trashed(mut s: Session, own: OwnPath, path: str, name: str) need
     let kept = ""
     if own.after(path, path).is_some() {
         s.forget(own.real)
-        if s.editor.unsaved() {
+        if s.editor.unsaved() || s.editor.returns {
             s.editor.clear_path()
             let tracker = FileTracker.new("", "")
             tracker.copy_autosave(s.tracker)
@@ -1028,6 +1127,8 @@ priv fn Session.write(mut s: Session, path: str) -> bool needs { Platform, bemd_
 
 /// Abre otro documento, o pregunta antes si se perdería texto.
 priv fn Session.request(mut s: Session, move next: Next) needs { Platform, std.sys.Fs } {
+    // Quien espera el borrador recibiría el texto de otro documento.
+    if s.editor.returns { return s.editor.hint(RETURNS_NOTICE) }
     s.editor.disarm()
     // El velo taparía la pregunta.
     s.editor.view.help.close()
@@ -1090,9 +1191,10 @@ priv fn Session.open(mut s: Session, path: str) -> bool needs { Platform, std.sy
     problem.is_empty()
 }
 
-/// Lleva al disco lo que retomará la próxima sesión, si cambió.
+/// Lleva al disco lo que retomará la próxima sesión, si cambió. Un borrador no deja rastro; si se guarda como
+/// archivo, cuenta desde entonces.
 pub fn Session.save_state(mut s: Session) needs { std.sys.Env, std.sys.Fs } {
-    if !s.state_changed { return }
+    if !s.state_changed || s.editor.draft.is_some() { return }
     s.state_changed = false
     let _ = AppState.save(s.state)
 }
@@ -1133,6 +1235,38 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
     if home is .Some(dir) { let _ = Platform.watch_theme(dir) }
     let s = if path is .None { Session.resume(move state, move home) } else { Session.start(bytes, path.clone(), move home, .None, move state) }
     s.configure(Config.load())
+    s.run()
+    0
+}
+
+/// `bemd show`. Primero se lee todo, y solo después se pasa a segundo plano: así, quien llama sabe si el texto valía.
+priv fn show(o: ShowOptions) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let .Some(bytes) = draft_text(o.text) else { return 1 }
+    if !o.wait && Platform.detach() != 0 {
+        std.sys.Stdio.eprintln("bemd: no pude seguir en segundo plano: ${last_error()}")
+        return 1
+    }
+    if !open_window("${o.title} · bemd", 0.0, 0) { return 1 }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(dir) { let _ = Platform.watch_theme(dir) }
+    let s = Session.draft(bytes, o.title.clone(), o.stdout, move home, AppState.load())
+    s.configure(Config.load())
+    if o.read { s.editor.set_mode(.Read) }
+    s.run()
+    if !o.stdout { return 0 }
+    try {
+        std.sys.Stdio.write_out(s.editor.text())?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bemd: no pude escribir el texto en la salida estándar")
+            1
+        }
+    }
+}
+
+/// Atiende la ventana hasta que se cierra.
+priv fn Session.run(mut s: Session) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let ev = Event {}
     s.editor.render()
     Platform.present()
@@ -1157,7 +1291,6 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
     }
     Platform.unwatch_dir()
     Platform.close()
-    0
 }
 
 /// Un fotograma real a PNG. Con la muestra, además teclea acentos por la cola de eventos y
@@ -1203,6 +1336,7 @@ pub fn main() -> u8 {
             .Edit(path) => edit(path)
             .Bench(path) => measure(path)
             .Smoke { image, path, light } => smoke(image, path, light)
+            .Show(options) => show(options)
             .Help => {
                 std.sys.Stdio.write_out(HELP) ?? ()
                 0

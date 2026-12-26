@@ -1,0 +1,171 @@
+/// `bemd show` y `bemd -`. Las tuberías, el segundo plano y los códigos de salida se prueban con el programa de
+/// verdad en `scripts/test_show.sh`.
+namespace bemd_app
+
+/// Las opciones entendidas, o el motivo del rechazo.
+priv fn shown(args: Vec<str>) -> str {
+    match parse_args(args) {
+        .Show { options: o } => {
+            let out = o.title.clone()
+            if o.read { out.push(" read") }
+            if o.wait { out.push(" wait") }
+            if o.stdout { out.push(" stdout") }
+            if o.text is .Some(t) { "$out: $t" } else { "$out <" }
+        }
+        .Wrong { why } => "mal: $why"
+        .Help => "ayuda"
+        .Edit { path } => "abre ${path ?? "lo último"}"
+        _ => "otra cosa"
+    }
+}
+
+test "show entiende sus opciones en cualquier orden, y lo demás es el texto" {
+    assert shown(["show"]) == "borrador <"
+    assert shown(["show", "# Hola"]) == "borrador: # Hola"
+    assert shown(["show", ""]) == "borrador: "
+    assert shown(["show", "--title", "Plan", "--read"]) == "Plan read <"
+    assert shown(["show", "texto", "-t", "Plan"]) == "Plan: texto"
+    assert shown(["show", "--wait"]) == "borrador wait <"
+    // Devolver el texto obliga a esperar.
+    assert shown(["show", "--stdout"]) == "borrador wait stdout <"
+    assert shown(["show", "-t", "  "]) == "borrador <"
+    // Tras `--` nada es una opción.
+    assert shown(["show", "--read", "--", "- uno"]) == "borrador read: - uno"
+    assert shown(["show", "--", "--"]) == "borrador: --"
+    assert shown(["show", "--"]) == "borrador <"
+    assert shown(["show", "--help"]) == "ayuda" && shown(["show", "x", "-h"]) == "ayuda"
+    assert shown(["-"]) == "borrador wait <"
+}
+
+test "show rechaza lo que no entiende sin repetir el documento entero" {
+    assert shown(["show", "-t"]) == "mal: falta el título tras -t"
+    assert shown(["show", "--title"]) == "mal: falta el título tras --title"
+    assert shown(["show", "uno", "dos"]) == "mal: show admite un solo texto; ponlo entre comillas"
+    assert shown(["show", "--nada"]) == "mal: show no conoce la opción «--nada»; si es texto, ponlo tras --"
+    assert shown(["show", "---\nname: x\n---\n"]) == "mal: show no conoce la opción «---»; si es texto, ponlo tras --"
+    assert shown(["-", "x"]) == "mal: no entiendo el argumento «x»"
+    // Lo de siempre no cambia, y un archivo llamado `show` se sigue pudiendo abrir.
+    assert shown(["notas.md"]) == "abre notas.md" && shown(["--", "show"]) == "abre show" && shown([]) == "abre lo último"
+}
+
+const STATE: str = "last_file = \"/no/existe/a.md\"\nlast_folder = \"/no/existe\"\nrecent_files = [\"/no/existe/a.md\"]\nfont_size = 21.0\n"
+
+/// Un borrador con el `state.toml` y la configuración que haya, como lo abre `show`.
+priv fn drafted(text: str, returns: bool) -> Session needs { Platform, std.sys.Fs, std.sys.Env } {
+    let s = Session.draft(text, "Plan", returns, .None, AppState.load())
+    s.configure(Config.default())
+    s
+}
+
+test "un borrador se copia de un clic, avisa antes de perder texto y no toca state.toml" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("borrador", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("bemd")?)?
+        std.sys.Fs.make_dir_all(dir.join("notas")?)?
+        let state = dir.join("bemd/state.toml")?
+        let file = dir.join("notas/plan.md")?
+        put(state, STATE)?
+        let map = std.sys.EnvMap.from([("XDG_STATE_HOME", dir.path().clone())])?
+        provide { std.sys.Env.Fixed(move map) } {
+            let text = "# Uno\r\n\r\n**dos** y `tres`  "
+            let s = drafted(text, false)
+            // Del estado solo sale el tamaño de letra.
+            assert content(s) == text && s.editor.path.is_none() && s.editor.view.file_items.len() == 0 && s.editor.view.font_size() == 21.0
+            assert s.editor.view.chrome.path == "Plan" && !s.editor.unsaved()
+            s.editor.render()
+            assert s.editor.view.chrome.button(.OpenFile).w == 0.0 && s.editor.view.chrome.button(.OpenFolder).w == 0.0
+
+            // El Markdown entero, también en Lectura, y sin mover el cursor.
+            let caret = s.editor.selection
+            assert set_clipboard("previo")
+            s.editor.set_mode(.Read)
+            click_bar(mut s, .CopyAll, 1)
+            assert clipboard_text() == .Some(text.clone()) && s.editor.selection == caret
+            assert s.editor.view.chrome.notice == "Copiado al portapapeles" && s.editor.view.fx.is_active()
+            let now = std.perf.now_ns()
+            settle(mut s, mut now)
+            assert s.timeout_ms(now) == -1
+            s.editor.set_mode(.Live)
+
+            // Con cambios, cerrar pregunta; copiados, ya no.
+            push(mut s, EV_TEXT, 0, 0, "ñ")
+            push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+            assert !s.editor.quit && s.editor.unsaved()
+            s.editor.view.blood_fx = false
+            settle(mut s, mut now)
+            click_bar(mut s, .CopyAll, 1)
+            assert clipboard_text() == .Some(content(s)) && !s.editor.unsaved() && !s.editor.view.fx.is_active()
+            // Lo editado después de copiar vuelve a contar.
+            push(mut s, EV_TEXT, 0, 0, "z")
+            assert s.editor.unsaved() && s.editor.view.chrome.notice == ""
+            push(mut s, EV_KEY, KEY_BACKSPACE, 0, "")
+            push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+            assert s.editor.quit
+
+            // Ni el tamaño de letra ni una carpeta abierta dejan rastro.
+            let t = drafted("uno", false)
+            click_bar(mut t, .ZoomIn, 1)
+            push(mut t, EV_DIALOG_FOLDER, 0, 0, dir.join("notas")?)
+            t.save_state()
+            assert holds(state, STATE)?
+
+            // Lo que no se puede copiar se dice, y sigue sin guardar.
+            let bad = drafted("a\0b", false)
+            push(mut bad, EV_TEXT, 0, 0, "x")
+            click_bar(mut bad, .CopyAll, 1)
+            assert bad.editor.unsaved() && bad.editor.view.chrome.notice.starts_with("No pude copiar")
+
+            // Guardado, ya es un archivo como los demás.
+            push(mut t, EV_TEXT, 0, 0, "x")
+            push(mut t, EV_DIALOG_SAVE, 0, 0, file)
+            t.editor.render()
+            assert holds(file, "xuno")? && !t.editor.unsaved() && t.editor.path == .Some(file.clone())
+            assert t.editor.view.chrome.button(.CopyAll).w == 0.0 && t.editor.view.chrome.button(.OpenFile).w > 0.0
+            t.save_state()
+            let after = AppState.load()
+            assert after.last_file == .Some(std.path.resolve(file)?) && after.font_size == .Some(22.0) && after.recent_files.len() == 2
+        }
+        Platform.close()
+    }
+}
+
+test "con --stdout, cerrar devuelve a la primera el texto editado y nunca otro documento" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("vuelta", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let other = dir.join("otro.md")?
+        put(other, "otro")?
+        let map = std.sys.EnvMap.from([("XDG_STATE_HOME", dir.path().clone()), ("XDG_DATA_HOME", dir.join("datos")?), ("HOME", "/no/existe")])?
+        provide { std.sys.Env.Fixed(move map) } {
+            for key in [true, false] {
+                let s = drafted("uno\r\ndos  ", true)
+                push(mut s, EV_TEXT, 0, 0, "ñ")
+                assert s.editor.unsaved()
+                // Quien espera no puede recibir otro texto.
+                push(mut s, EV_DROP_FILE, 0, 0, other)
+                push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+                assert content(s) == "ñuno\r\ndos  " && s.editor.view.chrome.notice == RETURNS_NOTICE && !s.editor.quit
+                if key { push(mut s, EV_KEY, 'q', MOD_CTRL, "") } else { s.handle(Event { kind: EV_QUIT }) }
+                assert s.editor.quit && std.slice.eq(s.editor.text().view_of(), std.bytes.of_str("ñuno\r\ndos  ").view_of())
+                s.save_state()
+            }
+            assert !std.sys.Fs.exists(dir.join("bemd/state.toml")?)?
+
+            // También si se guardó por el camino, y aunque ese archivo acabe en la papelera.
+            let s = drafted("uno", true)
+            push(mut s, EV_DIALOG_SAVE, 0, 0, dir.join("copia.md")?)
+            s.editor.view.set_side_tab(.Files)
+            s.editor.view.set_index(true)
+            choose_in_menu(mut s, "copia.md", "Enviar a la papelera")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert s.editor.path.is_none() && content(s) == "uno" && !std.sys.Fs.exists(dir.join("copia.md")?)?
+            push(mut s, EV_TEXT, 0, 0, "x")
+            push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+            assert s.editor.quit && content(s) == "xuno"
+        }
+        Platform.close()
+    }
+}

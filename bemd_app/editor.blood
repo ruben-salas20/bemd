@@ -7,6 +7,10 @@ pub struct Editor {
     pub view: bemd_render.View
     pub selection: bemd_core.Selection
     pub path: Option<str>
+    /// El título de un borrador de `bemd show`, hasta que se guarda como archivo.
+    pub draft: Option<str>
+    /// Al cerrar, el texto vuelve a quien abrió el borrador: no se pierde nada, así que no se pregunta.
+    pub returns: bool
     priv history: bemd_core.History
     /// Lo último que se guardó o se leyó del disco.
     priv saved_len: u64
@@ -124,7 +128,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         doc
         view: bemd_render.View.new(window.width.to_f32(), window.height.to_f32(), window.scale)
         selection: bemd_core.Selection.at(0)
-        path
+        path, draft: .None, returns: false
         history: bemd_core.History.new(), saved_len: bytes.len(), saved_hash, as_saved: true
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
@@ -141,6 +145,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
 /// El documento pasa a ser el archivo `path`.
 pub fn Editor.set_path(mut e: Editor, move path: str) {
     e.path = .Some(path)
+    e.draft = .None
     e.follow_path()
 }
 
@@ -151,8 +156,16 @@ pub fn Editor.clear_path(mut e: Editor) {
     e.follow_path()
 }
 
-/// La ruta decide el título y de dónde parten las imágenes.
+/// El documento es un borrador sin archivo, con ese título.
+pub fn Editor.set_draft(mut e: Editor, move title: str, returns: bool) {
+    e.draft = .Some(title)
+    e.returns = returns
+    e.follow_path()
+}
+
+/// La ruta decide el título, los botones y de dónde parten las imágenes.
 priv fn Editor.follow_path(mut e: Editor) {
+    e.view.set_ephemeral(e.draft.is_some())
     e.view.set_folder(if e.path is .Some(p) { std.path.parent(p) ?? "" } else { "" })
     e.refresh_title()
 }
@@ -185,9 +198,9 @@ pub fn Editor.keep_over(mut e: Editor, disk: [u8]) {
 /// Descartar el documento perdería texto que no está en ningún otro sitio.
 pub fn Editor.at_risk(e: Editor) -> bool { e.orphan || e.unsaved() }
 
-priv fn Editor.refresh_title(mut e: Editor) {
+pub fn Editor.refresh_title(mut e: Editor) {
     let unsaved = e.unsaved()
-    if e.path is .Some(p) { e.view.set_title(p, unsaved) } else { e.view.set_title("", unsaved) }
+    if e.path is .Some(p) { e.view.set_title(p, unsaved) } else if e.draft is .Some(t) { e.view.set_title(t, unsaved) } else { e.view.set_title("", unsaved) }
 }
 
 /// Un aviso que dura hasta la próxima tecla.
@@ -328,6 +341,16 @@ priv fn Editor.copy_out(mut e: Editor) -> bool needs { Platform } {
     if set_clipboard(text) { return true }
     e.hint("No pude copiar: ${last_error()}")
     false
+}
+
+/// El botón «Copiar» de un borrador: el Markdown entero, sea cual sea el modo. Lo copiado cuenta como a salvo, y
+/// cerrar no pregunta.
+priv fn Editor.copy_all(mut e: Editor) needs { Platform } {
+    if !set_clipboard(e.text()) { return e.hint("No pude copiar: ${last_error()}") }
+    e.mark_saved()
+    e.refresh_title()
+    e.hint("Copiado al portapapeles")
+    if e.view.blood_fx { e.view.fx.on_save(std.perf.now_ns()) }
 }
 
 priv fn Editor.paste_in(mut e: Editor) needs { Platform } {
@@ -596,7 +619,7 @@ pub fn Editor.disarm(mut e: Editor) {
 
 /// Cerrar con cambios pide confirmación: la primera vez avisa, la segunda descarta.
 priv fn Editor.ask_quit(mut e: Editor) {
-    if !e.at_risk() || e.quit_armed {
+    if e.returns || !e.at_risk() || e.quit_armed {
         e.quit = true
         return
     }
@@ -745,7 +768,7 @@ priv fn Editor.replace_all(mut e: Editor) {
 }
 
 /// Un clic en un botón de las barras. Falso si ahí no hay ninguno.
-priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
+priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool needs { Platform } {
     let action = e.view.toolbar_at(ev.x, ev.y)
     if action is .None {
         if !e.view.hit_error(ev.x, ev.y) { return false }
@@ -761,6 +784,7 @@ priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
         .ToggleSidebar => { e.toggle_side() }
         .OpenFile => { e.asked = .OpenFile }
         .OpenFolder => { e.asked = .PickFolder }
+        .CopyAll => { e.copy_all() }
         .Save => { e.asked = .Save }
         .CycleMode => {
             let next: bemd_render.ViewMode = match e.view.mode() {

@@ -9,7 +9,7 @@
 [![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-dc1f3a?style=flat-square&labelColor=0a0a0a)](https://github.com/anomalyco/blood)
 [![SDL3 + Pango + Cairo](https://img.shields.io/badge/SDL3_+_Pango_+_Cairo-nativo-7a1020?style=flat-square&labelColor=0a0a0a)](#arquitectura)
 [![Latencia: 0.20 ms por tecla](https://img.shields.io/badge/latencia-0.20_ms-ff4258?style=flat-square&labelColor=0a0a0a)](#rendimiento-real)
-[![596 tests](https://img.shields.io/badge/tests-596-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
+[![619 tests](https://img.shields.io/badge/tests-619-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-d1bc8c?style=flat-square&labelColor=0a0a0a)](LICENSE)
 
 [Instalación](#instalación) · [Atajos](#atajos-de-teclado) · [Configuración](#configuración) · [Arquitectura](#arquitectura) · [Contribuir](CONTRIBUTING.md)
@@ -54,6 +54,7 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 - **Enlaces que llevan a su sitio,** con `Ctrl`+clic. Una web se abre en tu navegador; `references/guia.md`, en `bemd`; `#titulo` salta a ese título.
 - **Tu archivo es sagrado.** Abrir y guardar sin editar lo deja idéntico, byte a byte. Si otro programa lo cambia, `bemd` avisa y no recarga nada por su cuenta.
 - **Revisa lo que cambió un agente.** Aunque no hayas editado nada, sus cambios esperan tu decisión. `Alt+V` los enseña para aceptar o rechazar cada uno, `Alt+D` los carga todos y `Alt+M` conserva lo tuyo.
+- **Enseña borradores de un agente.** `bemd show` abre un Markdown que llega por una tubería, sin crear archivos, y puede devolverlo editado. [Cómo usarlo](#borradores-de-agentes-y-tuberías).
 - **Sigue donde lo dejaste.** Recuerda el último archivo, la última carpeta y el tamaño de letra.
 
 **Límites:** solo abre texto UTF-8 y solo enseña imágenes locales. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
@@ -125,6 +126,7 @@ blood build bemd_app.main -o ./bemd
 ```sh
 bemd archivo.md     # abre el archivo; si no existe, se crea al guardar
 bemd                # retoma el último archivo, o abre una muestra
+bemd show           # enseña un borrador que llega por una tubería
 bemd --help         # todas las opciones
 ```
 
@@ -136,6 +138,50 @@ También puedes arrastrar un `.md` a la ventana.
 | **Lectura** | `Ctrl+E` | Sin cursor ni sintaxis. No se puede editar |
 | **Doble** | `Ctrl+Shift+E` o `Ctrl+\` | Markdown a la izquierda y resultado a la derecha |
 | **Zen** | `F11` | Sin barras ni panel lateral. Se combina con los otros tres |
+
+## Borradores de agentes y tuberías
+
+`bemd show` enseña un Markdown que aún no es un archivo. No crea ninguno temporal ni cambia lo que `bemd` recuerda de tu sesión.
+
+```sh
+gh issue view 42 --json body -q .body | bemd show --title "Issue 42"   # lo que llega por la tubería
+bemd show "# Título"                                                   # o como argumento
+bemd show --read <<'EOF'
+# Plan
+- [ ] Primer paso
+EOF
+bemd show --stdout <borrador.md >revisado.md                           # espera y devuelve el texto editado
+```
+
+| Opción | Qué hace |
+|---|---|
+| `-t`, `--title` | Pone el título de la ventana. Sin él, «borrador» |
+| `--read` | Empieza en modo Lectura |
+| `--wait` | Espera a que cierres la ventana. Sin él, el comando vuelve enseguida y la ventana sigue abierta |
+| `--stdout` | Espera y, al cerrar, escribe el texto en la salida estándar, con tus cambios |
+| `--` | Lo que sigue es el texto, aunque empiece por `-` |
+
+- **`bemd -`** equivale a `bemd show --wait`, con el texto por la entrada estándar.
+- **`Copiar`,** en la barra superior, copia todo el Markdown de un clic.
+- **`Guardar`** pregunta dónde. Desde entonces es un archivo normal.
+- **Al cerrar,** `bemd` pregunta si hay cambios sin copiar ni guardar. Con `--stdout` no pregunta: cerrar es devolver el texto.
+- **Tras `Copiar`,** pega antes de cerrar si tu escritorio no guarda un historial del portapapeles. En Linux, lo copiado puede irse con la ventana.
+- **Límites:** solo texto UTF-8, y 16 MB por la entrada estándar.
+- **Códigos de salida:** `0` si fue bien, `1` si no pudo leer el texto o abrir la ventana y `2` si no entiende las opciones. Sin `--wait`, un fallo al abrir la ventana no se nota: el comando ya volvió con `0`.
+
+Para que un agente lo use, copia esto en su skill o en su `AGENTS.md`:
+
+```markdown
+## Enseñar borradores con `bemd`
+
+Antes de publicar un texto largo en Markdown (issue, PR, comentario o documento), enséñalo:
+
+- Solo para que lo vea, sin esperar: `bemd show --title "Título" <<'EOF'` … `EOF`
+- Para que lo corrija: `bemd show --stdout --title "Título" <<'EOF'` … `EOF`.
+  Espera a que cierre la ventana. La salida estándar es el texto definitivo: úsalo tal cual.
+
+No crees archivos temporales para esto. Si el código de salida no es 0, no des el texto por revisado.
+```
 
 ## Atajos de teclado
 
