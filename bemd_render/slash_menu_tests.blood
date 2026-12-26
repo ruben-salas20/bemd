@@ -1,0 +1,252 @@
+namespace bemd_render
+
+/// Menú abierto con `query`, dibujado bajo un cursor en `(x, y)` de una ventana de 1536×960.
+priv fn slash_at(query: str, x: f32, y: f32) -> SlashMenu {
+    let m = SlashMenu.new()
+    m.open_at(7)
+    m.set_query(query)
+    m.update(Rect { x, y, w: 2.0, h: 30.0 }, ov_frame_of(1536.0, 960.0, 1.0), DARK)
+    m
+}
+
+priv fn slash_hits(query: str) -> Vec<SlashKind> {
+    let m = SlashMenu.new()
+    m.open_at(0)
+    m.set_query(query)
+    m.hits.clone()
+}
+
+/// Los títulos que se ven: cada fila pinta el suyo y su pista.
+priv fn slash_titles(m: SlashMenu) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.paint.labels().len() / 2 { out.push(label_text(m.paint, 2 * i)) }
+    out
+}
+
+test "se filtra en español y en inglés" {
+    let cases: [(str, SlashKind); 22] = [
+        ("tab", .Table), ("cod", .Code), ("cód", .Code), ("not", .CalloutNote), ("tip", .CalloutTip), ("con", .CalloutTip),
+        ("avi", .CalloutWarning), ("war", .CalloutWarning), ("det", .Details), ("des", .Details), ("tar", .TaskList),
+        ("tod", .TaskList), ("to-do", .TaskList), ("task", .TaskList), ("fro", .Frontmatter), ("yam", .Frontmatter),
+        ("reg", .Rule), ("hr", .Rule), ("TAB", .Table), ("Tabla", .Table), ("sep", .Rule), ("línea", .Rule),
+    ]
+    for (query, kind) in cases {
+        let hits = slash_hits(query)
+        assert hits.len() == 1 && hits[0] == kind
+    }
+    assert slash_hits("callout") == [.CalloutNote, .CalloutTip, .CalloutWarning]
+    assert slash_hits("de") == [.Details]
+    assert slash_hits("zzz").is_empty()
+    // La coincidencia es desde el principio de una palabra, no por el medio.
+    assert slash_hits("abla").is_empty()
+}
+
+test "sin filtro salen las nueve, en orden y con título y pista" {
+    let m = slash_at("", 600.0, 200.0)
+    assert m.len() == 9 && m.hits.view_of().len() == SLASH_KINDS.len()
+    assert slash_titles(m) == [
+        "Tabla", "Bloque de código", "Nota", "Consejo", "Aviso", "Desplegable", "Lista de tareas", "Frontmatter", "Regla horizontal",
+    ]
+    assert label_text(m.paint, 1) == "| |" && label_text(m.paint, 9) == "[!WARNING]"
+}
+
+test "el / se reconoce solo al principio de la línea" {
+    for (line, at, query) in [("/", 0u64, ""), ("/tab", 0, "tab"), ("   /cód", 3, "cód"), ("\t/to-do", 1, "to-do"), ("/h1_", 0, "h1_")] {
+        let found = slash_query_at(std.bytes.of_str(line))
+        let .Some((offset, q)) = found else {
+            assert false
+            return
+        }
+        assert offset == at && q == query
+    }
+    for line in ["", "   ", "tab", "a/b", "https://", "ver /tab", "//", "/usr/bin", "/a b", "/tab ", "- /tab", "> /tab", "/¿"] {
+        assert slash_query_at(std.bytes.of_str(line)).is_none()
+    }
+}
+
+test "el filtro llega hasta 24 bytes y tiene que ser UTF-8" {
+    assert slash_query_at(std.bytes.of_str("/abcdefghijklmnopqrstuvwx")).is_some()
+    assert slash_query_at(std.bytes.of_str("/abcdefghijklmnopqrstuvwxy")).is_none()
+    // Doce «ñ» son 24 bytes; una letra más ya no cabe.
+    assert slash_query_at(std.bytes.of_str("/ññññññññññññ")).is_some()
+    assert slash_query_at(std.bytes.of_str("/ññññññññññññn")).is_none()
+    // Media letra.
+    let cut: Vec<u8> = ['/', 0xc3]
+    assert slash_query_at(cut.view_of()).is_none()
+}
+
+test "cada plantilla deja el cursor donde se escribe" {
+    // El texto a cada lado del cursor.
+    let cases: [(SlashKind, str, str); 9] = [
+        (.Table, "| Columna 1", " | Columna 2 |\n|---|---|\n|  |  |"),
+        (.Code, "```", "\n\n```"),
+        (.CalloutNote, "> [!NOTE]\n> ", ""),
+        (.CalloutTip, "> [!TIP]\n> ", ""),
+        (.CalloutWarning, "> [!WARNING]\n> ", ""),
+        (.Details, "<details>\n<summary>Detalles</summary>\n\n", "\n</details>"),
+        (.TaskList, "- [ ] ", ""),
+        (.Frontmatter, "---\nname: ", "\ndescription: \n---\n"),
+        (.Rule, "---\n\n", ""),
+    ]
+    for (kind, head, tail) in cases {
+        for crlf in [false, true] {
+            let eol = if crlf { "\r\n" } else { "\n" }
+            let before = head.replace("\n", eol)
+            let t = slash_template(kind, crlf)
+            let want = "$before${tail.replace("\n", eol)}"
+            assert t.text == want && t.caret == before.len()
+            assert t.text.is_char_boundary(t.caret)
+            // Con `\r\n` no queda ningún salto suelto.
+            if crlf { assert !t.text.replace("\r\n", "").contains("\n") && !t.text.replace("\r\n", "").contains("\r") }
+        }
+    }
+}
+
+/// La plantilla con `typed` escrito en el cursor, como documento.
+priv fn slash_document(kind: SlashKind, crlf: bool, typed: str) -> bemd_core.Document {
+    let t = slash_template(kind, crlf)
+    let d = bemd_core.Document.from_bytes(t.text)
+    d.splice(t.caret, 0, typed)
+    d
+}
+
+test "cada plantilla se lee como el bloque que anuncia" {
+    let cases: [(SlashKind, bemd_core.BlockKind); 9] = [
+        (.Table, .Table),
+        (.Code, .Code),
+        (.CalloutNote, .Callout(.Note)),
+        (.CalloutTip, .Callout(.Tip)),
+        (.CalloutWarning, .Callout(.Warning)),
+        (.Details, .Html),
+        (.TaskList, .List),
+        (.Frontmatter, .Frontmatter),
+        (.Rule, .Rule),
+    ]
+    for (kind, block) in cases {
+        for crlf in [false, true] {
+            assert slash_document(kind, crlf, "").blocks.get(0).kind == block
+            assert slash_document(kind, crlf, "x").blocks.get(0).kind == block
+        }
+    }
+}
+
+test "el desplegable se puede plegar, con lo escrito en su cuerpo" {
+    for crlf in [false, true] {
+        let d = slash_document(.Details, crlf, "cuerpo")
+        let .Some(s) = bemd_core.find_details_span(d.buffer, d.blocks, 0) else {
+            assert false
+            return
+        }
+        assert s.summary == "Detalles" && s.first == 0 && s.last > 0
+        let at = slash_template(.Details, crlf).caret
+        assert at >= s.body_from && at < s.body_to
+    }
+}
+
+test "el menú sale bajo el cursor" {
+    let m = slash_at("", 600.0, 200.0)
+    // Nueve filas de 30 y 6 px arriba y abajo.
+    assert m.area == Rect { x: 600.0, y: 234.0, w: 268.0, h: 282.0 }
+    assert ov_is_box(m.paint.draws[0], COAGULO, 600.0, 234.0, 268.0, 282.0) && ov_is_box(m.paint.draws[1], SUPERFICIE, 601.0, 235.0, 266.0, 280.0)
+    let on = painted(m.paint, SELECCION)
+    let bar = painted(m.paint, ARTERIAL)
+    assert on.len() == 1 && ov_is_box(on[0], SELECCION, 601.0, 240.0, 266.0, 30.0)
+    assert bar.len() == 1 && ov_is_box(bar[0], ARTERIAL, 601.0, 240.0, 2.0, 30.0)
+    assert m.paint.labels()[0].para.color == HUESO_VIVO && m.paint.labels()[2].para.color == HUESO
+    assert m.paint.labels()[1].para.color == CENIZA && m.paint.labels()[1].align == .End
+}
+
+test "sin sitio debajo sale encima, y no cambia de lado al filtrar" {
+    let l = ov_frame_of(1536.0, 960.0, 1.0)
+    let y = l.body.y + l.body.h - 100.0
+    let m = slash_at("", 600.0, y)
+    assert m.area.y == y - 4.0 - 282.0 && m.area.h == 282.0
+    // Una sola fila cabría debajo, pero se queda encima.
+    let one = slash_at("tab", 600.0, y)
+    assert one.area.h == 42.0 && one.area.y == y - 4.0 - 42.0
+}
+
+test "el menú no se sale del cuerpo" {
+    for scale in [1.0f32, 1.25, 2.0] {
+        for (width, height) in [(1536.0f32, 960.0f32), (900.0, 420.0), (320.0, 240.0)] {
+            let l = ov_frame_of(width * scale, height * scale, scale)
+            for (x, y) in [(0.0f32, 0.0f32), (width, height), (width / 2.0, height / 2.0), (width - 4.0, -200.0), (10.3, height + 200.0)] {
+                let m = SlashMenu.new()
+                m.open_at(0)
+                m.update(Rect { x: x * scale, y: y * scale, w: 2.0, h: 30.0 * scale }, l, DARK)
+                let a = m.area
+                assert a.w > 0.0 && a.h > 0.0
+                assert a.x >= l.body.x && a.y >= l.body.y && a.x + a.w <= l.body.x + l.body.w && a.y + a.h <= l.body.y + l.body.h
+                for d in m.paint.draws { assert whole_pixels(d) }
+            }
+        }
+    }
+}
+
+test "en una ventana baja la lista se desplaza y la activa se ve" {
+    let l = ov_frame_of(900.0, 300.0, 1.0)
+    let caret = Rect { x: 400.0, y: l.body.y, w: 2.0, h: 30.0 }
+    let m = SlashMenu.new()
+    m.open_at(0)
+    m.update(caret, l, DARK)
+    let rows = slash_titles(m).len()
+    assert rows > 0 && rows < 9
+    for _ in 0..8 { m.key(.Down) }
+    m.update(caret, l, DARK)
+    assert slash_titles(m).len() == rows && slash_titles(m)[rows - 1] == "Regla horizontal"
+    assert painted(m.paint, SELECCION).len() == 1
+    // El clic cuenta desde la primera fila que se ve.
+    assert m.hit_click(m.area.x + 20.0, m.area.y + 6.0 + 1.0) == .Insert(SLASH_KINDS[9 - rows])
+}
+
+test "las flechas dan la vuelta y Enter inserta la marcada" {
+    let m = slash_at("", 600.0, 200.0)
+    assert m.key(.Up) == .Stay && m.selected == 8
+    assert m.key(.Down) == .Stay && m.selected == 0
+    m.key(.Down)
+    assert m.key(.Enter) == .Insert(.Code) && !m.open && m.anchor_offset == 7
+    // Cerrado no atiende.
+    assert m.key(.Enter) == .Stay && m.hit_click(600.0, 250.0) == .Stay
+    m.update(Rect { x: 0.0, y: 0.0, w: 2.0, h: 30.0 }, ov_frame_of(1536.0, 960.0, 1.0), DARK)
+    assert m.paint.draws.len() == 0 && m.paint.labels().len() == 0 && m.area.w == 0.0
+}
+
+test "Esc cierra, y filtrar vuelve a la primera" {
+    let m = slash_at("", 600.0, 200.0)
+    m.key(.Down)
+    m.set_query("callout")
+    assert m.selected == 0 && m.len() == 3 && m.query == "callout"
+    assert m.key(.Esc) == .Close && !m.open && m.query == "callout"
+    m.open_at(3)
+    assert m.query == "" && m.len() == 9 && m.selected == 0 && m.anchor_offset == 3
+}
+
+test "sin resultados lo dice, y Enter cierra sin insertar" {
+    let m = slash_at("zzz", 600.0, 200.0)
+    assert m.len() == 0 && m.area.h == 42.0
+    assert m.paint.labels().len() == 1 && label_text(m.paint, 0) == "Sin resultados"
+    assert painted(m.paint, SELECCION).len() == 0
+    assert m.key(.Up) == .Stay && m.key(.Down) == .Stay && m.selected == 0
+    assert m.hit_click(m.area.x + 20.0, m.area.y + 20.0) == .Stay && m.open
+    assert m.key(.Enter) == .Close && !m.open
+}
+
+test "un clic en una fila la elige y fuera cierra" {
+    for (y, kind) in [(241.0f32, SlashKind.Table), (269.0, .Table), (270.0, .Code), (509.0, .Rule)] {
+        let m = slash_at("", 600.0, 200.0)
+        assert m.hit_click(700.0, y) == .Insert(kind) && !m.open
+    }
+    // El aire de arriba y el borde no eligen ni cierran.
+    let m = slash_at("", 600.0, 200.0)
+    for (x, y) in [(700.0f32, 236.0f32), (600.0, 250.0), (700.0, 512.0)] { assert m.hit_click(x, y) == .Stay && m.open }
+    assert m.hit_click(599.0, 250.0) == .Close && !m.open
+}
+
+test "en claro pinta con la paleta que recibe" {
+    let m = SlashMenu.new()
+    m.open_at(0)
+    m.update(Rect { x: 600.0, y: 200.0, w: 2.0, h: 30.0 }, ov_frame_of(1536.0, 960.0, 1.0), LIGHT)
+    assert painted(m.paint, LIGHT.superficie).len() == 1 && painted(m.paint, LIGHT.coagulo).len() == 1
+    assert painted(m.paint, LIGHT.seleccion).len() == 1 && painted(m.paint, SUPERFICIE).len() == 0
+    assert m.paint.labels()[2].para.color == LIGHT.hueso
+}

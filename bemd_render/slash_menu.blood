@@ -1,0 +1,294 @@
+/// El menú `/` de inserción de bloques: se teclea `/` al principio de una línea vacía, se filtra
+/// escribiendo y se elige un bloque.
+///
+/// Decide rectángulos, textos y el Markdown de cada bloque, y `View` los pinta. Insertarlo lo hace la
+/// app, por `Document.splice`.
+namespace bemd_render
+
+const SLASH_WIDTH: f32 = 268.0
+const SLASH_ROW: f32 = 30.0
+/// Aire por encima de la primera fila y por debajo de la última, con el borde incluido.
+const SLASH_PAD: f32 = 6.0
+/// Entre el cursor y el menú.
+const SLASH_GAP: f32 = 4.0
+/// Desde el borde de la fila hasta el texto.
+const SLASH_INSET: f32 = 12.0
+/// Sitio de la pista, a la derecha. Cabe `[!WARNING]`.
+const SLASH_HINT: f32 = 72.0
+/// Filtro más largo que se reconoce, en bytes.
+const SLASH_QUERY_MAX: u64 = 24
+
+@derive(Copy, Eq, Show)
+pub enum SlashKind {
+    Table
+    Code
+    CalloutNote
+    CalloutTip
+    CalloutWarning
+    Details
+    TaskList
+    Frontmatter
+    Rule
+}
+
+/// En el orden en que salen.
+const SLASH_KINDS: [SlashKind; 9] = [.Table, .Code, .CalloutNote, .CalloutTip, .CalloutWarning, .Details, .TaskList, .Frontmatter, .Rule]
+
+/// Título, pista y palabras por las que se encuentra. Las palabras van en minúscula, sin acentos ni
+/// guiones, y la primera letra tecleada tiene que ser la primera de una de ellas.
+priv fn slash_entry(kind: SlashKind) -> (str, str, str) {
+    match kind {
+        .Table => ("Tabla", "| |", "tabla table")
+        .Code => ("Bloque de código", "```", "codigo code bloque fence")
+        .CalloutNote => ("Nota", "[!NOTE]", "nota note callout info")
+        .CalloutTip => ("Consejo", "[!TIP]", "consejo tip callout truco")
+        .CalloutWarning => ("Aviso", "[!WARNING]", "aviso warning callout advertencia alerta")
+        .Details => ("Desplegable", "<details>", "desplegable details detalles plegable summary toggle")
+        .TaskList => ("Lista de tareas", "- [ ]", "lista tareas task todo casillas checkbox")
+        .Frontmatter => ("Frontmatter", "YAML", "frontmatter yaml metadatos skill")
+        .Rule => ("Regla horizontal", "---", "regla rule hr separador linea divisor")
+    }
+}
+
+/// El Markdown de un bloque y dónde dejar el cursor, en bytes desde su principio.
+@derive(Eq, Show)
+pub struct SlashTemplate {
+    pub text: str
+    pub caret: u64
+}
+
+/// `crlf` dice que el archivo acaba sus líneas en `\r\n`. No añade un salto al final: la línea donde
+/// se inserta ya tiene el suyo.
+pub fn slash_template(kind: SlashKind, crlf: bool) -> SlashTemplate {
+    // Lo que queda delante del cursor y lo que queda detrás.
+    let (head, tail) = match kind {
+        .Table => ("| Columna 1", " | Columna 2 |\n|---|---|\n|  |  |")
+        // Tras la valla, para escribir el lenguaje.
+        .Code => ("```", "\n\n```")
+        .CalloutNote => ("> [!NOTE]\n> ", "")
+        .CalloutTip => ("> [!TIP]\n> ", "")
+        .CalloutWarning => ("> [!WARNING]\n> ", "")
+        // La línea vacía tras `</summary>` hace que el cuerpo se lea como Markdown.
+        .Details => ("<details>\n<summary>Detalles</summary>\n\n", "\n</details>")
+        .TaskList => ("- [ ] ", "")
+        .Frontmatter => ("---\nname: ", "\ndescription: \n---\n")
+        .Rule => ("---\n\n", "")
+    }
+    let eol = if crlf { "\r\n" } else { "\n" }
+    let text = head.replace("\n", eol)
+    let caret = text.len()
+    text.push(tail.replace("\n", eol))
+    SlashTemplate { text, caret }
+}
+
+/// Si lo que hay en la línea antes del cursor es un `/filtro`, dónde está el `/` y qué filtro lleva.
+///
+/// Solo vale al principio de la línea, con sangría o sin ella: así `https://` o `a/b` no abren nada.
+/// El filtro no lleva espacios ni otra `/`. Que la línea esté vacía detrás del cursor, y que no sea
+/// de un bloque de código, lo comprueba quien llama.
+pub fn slash_query_at(line_before_caret: [u8]) -> Option<(u64, str)> {
+    let n = line_before_caret.len()
+    let at: u64 = 0
+    while at < n && (line_before_caret[at] == ' ' || line_before_caret[at] == '\t') { at += 1 }
+    if at == n || line_before_caret[at] != '/' || n - at - 1 > SLASH_QUERY_MAX { return .None }
+    let .Ok(query) = try std.text.from_utf8_slice(line_before_caret[at + 1..n]) else { return .None }
+    for c in query.chars() {
+        if !std.text.is_alphanumeric(c) && c != '-' && c != '_' { return .None }
+    }
+    .Some((at, query))
+}
+
+/// En minúscula, sin los acentos del español ni guiones: `Código` y `to-do` quedan `codigo` y `todo`.
+priv fn slash_folded(text: str) -> str {
+    let out = std.text.lower(text)
+    for (from, to) in [("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u"), ("ñ", "n"), ("-", ""), ("_", "")] {
+        out = out.replace(from, to)
+    }
+    out
+}
+
+priv fn slash_matches(kind: SlashKind, folded: str) -> bool {
+    if folded.is_empty() { return true }
+    let (_, _, words) = slash_entry(kind)
+    for word in words.split(" ") { if word.starts_with(folded) { return true } }
+    false
+}
+
+/// Qué tiene que hacer la aplicación tras una tecla o un clic. Con `Close` e `Insert` el menú ya está
+/// cerrado; `anchor_offset` y `query` siguen valiendo para saber qué sustituir.
+@derive(Copy, Eq, Show)
+pub enum SlashAction {
+    Stay
+    Close
+    Insert { kind: SlashKind }
+}
+
+pub struct SlashMenu {
+    pub open: bool
+    /// Dónde está el `/` en el documento.
+    pub anchor_offset: u64
+    /// Lo tecleado detrás del `/`.
+    pub query: str
+    /// Posición en `hits` de la fila activa.
+    pub selected: u64
+    /// Los bloques que pasan el filtro.
+    pub hits: Vec<SlashKind>
+    /// Por cada fila que se ve, el título y su pista.
+    pub paint: OverlayPaint
+    /// Mide 0 si está cerrado o si no se ha dibujado todavía.
+    pub area: Rect
+    /// Primera fila que se ve y cuántas se ven.
+    priv first: u64
+    priv rows: u64
+    priv scale: f32
+}
+
+pub fn SlashMenu.new() -> SlashMenu {
+    SlashMenu {
+        open: false, anchor_offset: 0, query: "", selected: 0, hits: [], paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {},
+        first: 0, rows: 0, scale: 1.0
+    }
+}
+
+/// Abre el menú sin filtro. `offset` es dónde está el `/`.
+pub fn SlashMenu.open_at(mut m: SlashMenu, offset: u64) {
+    m.open = true
+    m.anchor_offset = offset
+    // Hasta el próximo fotograma no se sabe dónde cae cada fila.
+    m.area = Rect {}
+    m.set_query("")
+}
+
+pub fn SlashMenu.close(mut m: SlashMenu) {
+    m.open = false
+    m.area = Rect {}
+    m.rows = 0
+}
+
+/// Filtra y activa la primera entrada, así que solo hay que llamarla cuando cambie el filtro.
+pub fn SlashMenu.set_query(mut m: SlashMenu, q: str) {
+    m.query = q.clone()
+    let folded = slash_folded(q)
+    m.hits.clear()
+    for kind in SLASH_KINDS { if slash_matches(kind, folded) { m.hits.push(kind) } }
+    m.selected = 0
+    m.first = 0
+}
+
+/// Cuántas entradas pasan el filtro.
+pub fn SlashMenu.len(m: SlashMenu) -> u64 { m.hits.len() }
+
+priv fn SlashMenu.choose(mut m: SlashMenu, at: u64) -> SlashAction {
+    let kind = m.hits[at]
+    m.close()
+    .Insert(kind)
+}
+
+/// `Up` y `Down` dan la vuelta en los extremos. `Enter` sin resultados cierra: quien quiera que ese
+/// `Enter` parta la línea, que mire `len()` antes de dárselo al menú.
+pub fn SlashMenu.key(mut m: SlashMenu, key: PaletteKey) -> SlashAction {
+    if !m.open { return .Stay }
+    let n = m.hits.len()
+    match key {
+        .Up => { if n > 0 { m.selected = (m.selected + n - 1) % n } }
+        .Down => { if n > 0 { m.selected = (m.selected + 1) % n } }
+        .Enter => {
+            if n > 0 { return m.choose(m.selected) }
+            m.close()
+            return .Close
+        }
+        .Esc => {
+            m.close()
+            return .Close
+        }
+    }
+    .Stay
+}
+
+/// La fila `i` de las que se ven.
+priv fn SlashMenu.row_rect(m: SlashMenu, i: u64) -> Rect {
+    let b = hairline(m.scale)
+    let h = std.f32.round(SLASH_ROW * m.scale)
+    Rect { x: m.area.x + b, y: m.area.y + std.f32.round(SLASH_PAD * m.scale) + i.to_f32() * h, w: m.area.w - 2.0 * b, h }
+}
+
+/// Un clic en una fila la elige; fuera del menú, lo cierra; en su borde no hace nada.
+pub fn SlashMenu.hit_click(mut m: SlashMenu, x: f32, y: f32) -> SlashAction {
+    if !m.open { return .Stay }
+    if !contains(m.area, x, y) {
+        m.close()
+        return .Close
+    }
+    for i in 0..m.rows {
+        if contains(m.row_rect(i), x, y) && m.first + i < m.hits.len() { return m.choose(m.first + i) }
+    }
+    .Stay
+}
+
+/// El menú sale bajo `caret_rect`, el cursor en coordenadas de la ventana, o encima si no cabe.
+pub fn SlashMenu.update(mut m: SlashMenu, caret_rect: Rect, frame: ChromeLayout, pal: Palette) {
+    m.paint.pal = pal
+    m.paint.draws.clear()
+    m.paint.used = 0
+    m.area = Rect {}
+    m.rows = 0
+    if !m.open { return }
+    let k = frame.scale
+    m.scale = k
+    let body = frame.body
+    let margin = std.f32.round(CARD_MARGIN * k)
+    let gap = std.f32.round(SLASH_GAP * k)
+    let row = std.f32.round(SLASH_ROW * k)
+    let pad = std.f32.round(SLASH_PAD * k)
+
+    let top = body.y + margin
+    let bottom = body.y + body.h - margin
+    let below = bottom - (caret_rect.y + caret_rect.h + gap)
+    let above = caret_rect.y - gap - top
+    // El lado se decide con la lista entera: así no salta de uno a otro mientras se filtra.
+    let full = 2.0 * pad + SLASH_KINDS.len().to_f32() * row
+    let under = full <= below || above < full && below >= above
+
+    // Sin resultados queda una fila que lo dice. Si junto al cursor no cabe ni una, lo tapa.
+    let wanted = std.num.max(m.hits.len(), 1)
+    let fit = (std.num.max((if under { below } else { above }) - 2.0 * pad, 0.0) / row).to_u64()
+    let fit_body = (std.num.max(bottom - top - 2.0 * pad, 0.0) / row).to_u64()
+    // Con el cursor desplazado fuera del cuerpo, `fit` puede pasar de lo que cabe en él.
+    let rows = std.num.min(wanted, if fit > 0 { std.num.min(fit, fit_body) } else { fit_body })
+    let w = std.num.min(std.f32.round(SLASH_WIDTH * k), body.w - 2.0 * margin)
+    if rows == 0 || w <= 0.0 { return }
+
+    let h = 2.0 * pad + rows.to_f32() * row
+    let near = if under { caret_rect.y + caret_rect.h + gap } else { caret_rect.y - gap - h }
+    let y = std.num.clamp(std.f32.round(near), top, std.num.max(bottom - h, top))
+    let left = body.x + margin
+    let x = std.num.clamp(std.f32.round(caret_rect.x), left, std.num.max(body.x + body.w - margin - w, left))
+    m.area = Rect { x, y, w, h }
+    m.rows = rows
+
+    if m.selected < m.first { m.first = m.selected }
+    if m.selected >= m.first + rows { m.first = m.selected + 1 - rows }
+    m.first = std.num.min(m.first, wanted - rows)
+
+    boxed(mut m.paint, pal.coagulo, pal.superficie, m.area, m.area, k)
+    let inset = std.f32.round(SLASH_INSET * k)
+    let hint_w = std.f32.round(SLASH_HINT * k)
+    if m.hits.is_empty() {
+        let r = m.row_rect(0)
+        add_label(mut m.paint, "Sin resultados", ui_para(12.5, pal.ceniza), .Start, Rect { x: r.x + inset, w: std.num.max(r.w - 2.0 * inset, 0.0), ..r }, m.area)
+        return
+    }
+    for i in 0..rows {
+        let r = m.row_rect(i)
+        let on = m.first + i == m.selected
+        if on {
+            fill_in(mut m.paint, pal.seleccion, r, m.area)
+            fill_in(mut m.paint, pal.arterial, Rect { w: std.f32.round(2.0 * k), ..r }, m.area)
+        }
+        let (title, hint, _) = slash_entry(m.hits[m.first + i])
+        let band = Rect { x: r.x + inset, w: std.num.max(r.w - 2.0 * inset - hint_w, 0.0), ..r }
+        add_label(mut m.paint, title, ui_para(13.0, if on { pal.hueso_vivo } else { pal.hueso }), .Start, band, m.area)
+        let side = Rect { x: std.num.max(r.x + r.w - inset - hint_w, r.x), w: std.num.min(hint_w, r.w), ..r }
+        add_label(mut m.paint, hint, Para { font: MONO, ..ui_para(11.0, pal.ceniza) }, .End, side, m.area)
+    }
+}
