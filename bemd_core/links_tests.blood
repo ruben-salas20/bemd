@@ -133,3 +133,114 @@ test "un offset cualquiera de un texto hostil no rompe nada" {
     }
     assert link_url_at(Document.from_bytes(""), 0) == .None
 }
+
+
+/// El destino bajo `¦`, resumido: `url …`, `file ruta#ancla`, `anchor …` o `-`.
+priv fn target_in(marked: str) -> str {
+    let at = marked.find("¦") ?? 0
+    match link_target_at(Document.from_bytes(marked.replace("¦", "")), at) {
+        .Some(t) => {
+            match t {
+                .Url { url } => "url $url"
+                .File { path, anchor } => if anchor is .Some(a) { "file $path#$a" } else { "file $path" }
+                .Anchor { slug } => "anchor $slug"
+            }
+        }
+        .None => "-"
+    }
+}
+
+priv fn expect_targets(cases: Vec<(str, str)>) {
+    for (marked, want) in cases {
+        if target_in(marked) != want { dbg("$marked: ${target_in(marked)}") }
+        assert target_in(marked) == want
+    }
+}
+
+test "un destino web es Url, igual que en link_url_at" {
+    expect_targets([
+        ("[¦a](https://e.org/x#y)", "url https://e.org/x#y"), ("[¦a](http://e.org)", "url http://e.org")
+        ("[¦a](mailto:a@e.org)", "url mailto:a@e.org"), ("Ver www.¦e.org.", "url https://www.e.org")
+        ("Escribe a user¦@domain.com", "url mailto:user@domain.com"), ("<¦https://e.org>", "url https://e.org")
+        ("[¦a][r]\n\n[r]: https://e.org", "url https://e.org")
+    ])
+}
+
+test "un destino relativo es File, con su ancla aparte" {
+    expect_targets([
+        ("[¦a](references/guia.md)", "file references/guia.md"), ("[¦a](./SKILL.md)", "file ./SKILL.md")
+        ("[¦a](../README.md#uso)", "file ../README.md#uso"), ("[¦a](a.md)", "file a.md"), ("[¦a](a.md#)", "file a.md")
+        ("[¦a](/abs/a.md)", "file /abs/a.md"), ("[¦a](mi%20gu%C3%ADa.md#uso%20b)", "file mi guía.md#uso b")
+        ("[¦a](<mi guía.md> \"t\")", "file mi guía.md"), ("[¦a](100%.md)", "file 100%.md")
+        ("[¦a](./notas:v2.md)", "file ./notas:v2.md"), ("[¦a](www.e.org)", "file www.e.org")
+        ("[¦a][r]\n\n[r]: ../x.md#y", "file ../x.md#y"), ("> - [¦a](b.md)", "file b.md")
+        ("| a |\n|---|\n| [¦b](c.md) |", "file c.md"), ("a[^1]\n\n[^1]: ver [¦esto](d.md)", "file d.md")
+    ])
+}
+
+test "un destino que empieza por # es un ancla" {
+    expect_targets([
+        ("[¦sección](#mi-titulo)", "anchor mi-titulo"), ("[¦a](#instalaci%C3%B3n)", "anchor instalación")
+        ("[¦a][r]\n\n[r]: #uso", "anchor uso"), ("[¦a](#)", "-"), ("[¦a]()", "-")
+    ])
+}
+
+test "un esquema peligroso, un byte de control o una nota no llevan a ningún sitio" {
+    for bad in [
+        "javascript:alert(1)", "JavaScript:alert(1)", "file:///etc/passwd", "data:text/html,x", "vbscript:x", "ftp://e.org", "tel:123", "C:/a.md"
+        "//e.org/a.md", "&#106;avascript:alert(1)", "javascript&colon;alert(1)", "https://", "https:e.org", "a%00.md", "a.md#%0a", "a\0.md", "a.md&#10;x"
+    ] {
+        expect_targets([
+            ("[¦a]($bad)", "-"), ("[¦a](<$bad>)", "-"), ("[¦a](< $bad>)", "-"), ("[¦a][r]\n\n[r]: <$bad>", "-")
+        ])
+    }
+    expect_targets([
+        ("<¦javascript:alert(1)>", "-"), ("<¦ftp://e.org>", "-"), ("xmpp:¦a@e.org", "-"), ("![¦a](a.png)", "-")
+        ("`[¦a](b.md)`", "-"), ("```\n[¦a](b.md)\n```", "-"), ("a[¦^1]\n\n[^1]: nota", "-"), ("[¦a][^1]\n\n[^1]: nota", "-")
+        ("sin¦ enlace", "-"), ("", "-")
+    ])
+    // Lo que ahora es File o Anchor sigue sin abrirse en el navegador.
+    for marked in ["[¦a](a.md)", "[¦a](#x)", "[¦a](../b.md#c)"] { assert url_in(marked) == "-" }
+}
+
+test "el slug de un título es el de GitHub" {
+    for (title, slug) in [
+        ("Mi Título", "mi-título"), ("¿Qué es? ¡Ya!", "qué-es-ya"), ("Uso  rápido", "uso--rápido"), ("a_b-c 2.0", "a_b-c-20")
+        ("**Negrita** y `código_x`", "negrita-y-código_x"), ("_cursiva_", "cursiva"), ("[texto](https://e.org/url) final", "texto-final")
+        ("![logo](l.png) Proyecto", "proyecto"), ("🚀 Inicio", "-inicio"), ("A &amp; B", "a--b"), ("C#", "c"), ("", "")
+    ] {
+        if heading_slug(title) != slug { dbg("$title: ${heading_slug(title)}") }
+        assert heading_slug(title) == slug
+    }
+}
+
+/// El texto de la línea donde empieza el título de `slug`.
+priv fn heading_at_slug(text: str, slug: str) -> str {
+    let d = Document.from_bytes(text)
+    let .Some(at) = find_heading_by_slug(d.buffer, d.blocks, slug) else { return "-" }
+    let rest = text[at..text.len()].clone()
+    let end = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+
+test "un ancla encuentra su título, con o sin acentos" {
+    let text = "# Instalación\n\n## Uso\n\n## Uso\n\n## Uso-1\n\n```\n# Falso\n```\n\nAño\n===\n"
+    for (slug, line) in [
+        ("instalación", "# Instalación"), ("instalacion", "# Instalación"), ("INSTALACIÓN", "# Instalación")
+        ("instalacio\u{301}n", "# Instalación"), ("uso", "## Uso"), ("año", "Año"), ("ano", "Año")
+        ("falso", "-"), ("nada", "-"), ("", "-")
+    ] {
+        assert heading_at_slug(text, slug) == line
+    }
+    let d = Document.from_bytes(text)
+    let first = find_heading_by_slug(d.buffer, d.blocks, "uso") ?? 0
+    let second = find_heading_by_slug(d.buffer, d.blocks, "uso-1") ?? 0
+    // El tercer título se llama `Uso-1`, que ya está cogido.
+    let third = find_heading_by_slug(d.buffer, d.blocks, "uso-1-1") ?? 0
+    assert first < second && second < third
+}
+
+test "si coinciden con y sin acentos, gana el título escrito igual" {
+    let text = "# Cálculo\n\n# Calculo\n"
+    assert heading_at_slug(text, "calculo") == "# Calculo" && heading_at_slug(text, "cálculo") == "# Cálculo"
+}

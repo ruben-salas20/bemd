@@ -1,4 +1,4 @@
-/// Lo que se dibuja encima del documento: barra de búsqueda (`Ctrl+F`), paleta de títulos
+/// Lo que se dibuja encima del documento: barra de búsqueda (`Ctrl+F`) y reemplazo (`Ctrl+H`), paleta de títulos
 /// (`Ctrl+O`), índice lateral (`Ctrl+Shift+O`) y resaltado de coincidencias.
 ///
 /// Cada pieza decide sus rectángulos y sus textos; pintarlos es cosa de `View`. Medidas y
@@ -8,6 +8,10 @@ namespace bemd_render
 const SEARCH_WIDTH: f32 = 320.0
 const SEARCH_HEIGHT: f32 = 36.0
 const COUNT_WIDTH: f32 = 72.0
+const REPLACE_ONE_WIDTH: f32 = 86.0
+const REPLACE_ALL_WIDTH: f32 = 46.0
+const REPLACE_BUTTON_HEIGHT: f32 = 24.0
+const REPLACE_GAP: f32 = 6.0
 const PALETTE_WIDTH: f32 = 560.0
 const PALETTE_INPUT: f32 = 40.0
 const PALETTE_ROW: f32 = 30.0
@@ -28,6 +32,8 @@ pub enum LabelAlign {
     Tail
     /// A la derecha; pierde el final.
     End
+    /// Centrado; pierde el final.
+    Center
 }
 
 pub struct OverlayLabel {
@@ -56,11 +62,16 @@ priv fn OverlayLabel.place(l: OverlayLabel, s: Strip, scale: f32) -> Draw {
     let pad = std.f32.round(PAD * scale)
     let full = s.w.to_f32()
     let w = std.num.min(full, l.band.w + 2.0 * pad)
+    let x = match l.align {
+        .End => l.band.x + l.band.w + pad - w
+        .Center => l.band.x + std.f32.round((l.band.w - w) / 2.0)
+        _ => l.band.x - pad
+    }
     Draw {
         page: s.page.to_i32()
         sx: if l.align is .Tail { full - w } else { 0.0 }
         sy: s.y.to_f32()
-        x: if l.align is .End { l.band.x + l.band.w + pad - w } else { l.band.x - pad }
+        x
         y: l.band.y + std.f32.round((l.band.h - s.h.to_f32()) / 2.0)
         w, h: s.h.to_f32()
     }
@@ -124,36 +135,147 @@ priv fn ui_para(size: f32, color: u32) -> Para { Para { font: SANS, size, line: 
 
 priv fn contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
 
-/// La caja de `Ctrl+F`, arriba a la derecha del documento.
+/// La caja de `Ctrl+F`, arriba a la derecha del documento. Con `Ctrl+H` gana una segunda fila para
+/// reemplazar.
 pub struct SearchBar {
     pub open: bool
-    /// `labels()[0]` es la consulta y `labels()[1]`, el contador.
+    /// Se ve la fila de reemplazo.
+    pub replace_open: bool
+    /// Se teclea en «Reemplazar…» y no en la búsqueda. Sin fila de reemplazo no cuenta.
+    pub replace_focus: bool
+    /// Por qué se reemplaza. Puede estar vacío: entonces se borran las coincidencias.
+    pub replace_query: str
+    /// `labels()[0]` es el campo que tiene el foco, para que el cursor vaya detrás, y `labels()[1]`, el
+    /// contador.
     pub paint: OverlayPaint
     /// Mide 0 si está cerrada.
     pub area: Rect
+    priv replace_row: Rect
+    priv one: Rect
+    priv all: Rect
 }
 
-pub fn SearchBar.new() -> SearchBar { SearchBar { open: false, paint: OverlayPaint.new(), area: Rect {} } }
+/// Qué hay de la caja bajo un punto de la ventana.
+@derive(Copy, Eq, Show)
+pub enum SearchBarHit {
+    None
+    FindBox
+    ReplaceBox
+    ReplaceOne
+    ReplaceAll
+}
+
+pub fn SearchBar.new() -> SearchBar {
+    SearchBar {
+        open: false, replace_open: false, replace_focus: false, replace_query: "", paint: OverlayPaint.new(), area: Rect {},
+        replace_row: Rect {}, one: Rect {}, all: Rect {}
+    }
+}
+
+/// Abre la caja con la fila de reemplazo. El foco se queda donde estaba: al principio, en la búsqueda.
+pub fn SearchBar.open_replace(mut b: SearchBar) {
+    b.open = true
+    b.replace_open = true
+}
+
+/// Quita la fila de reemplazo y deja la búsqueda. Lo escrito se conserva hasta que se cierre la caja.
+pub fn SearchBar.close_replace(mut b: SearchBar) {
+    b.replace_open = false
+    b.replace_focus = false
+}
+
+/// Pasa del campo de búsqueda al de reemplazo, y al revés.
+pub fn SearchBar.toggle_focus(mut b: SearchBar) { b.replace_focus = b.replace_open && !b.replace_focus }
+
+/// Usa las medidas del último `update`.
+pub fn SearchBar.hit(b: SearchBar, x: f32, y: f32) -> SearchBarHit {
+    if !b.open || !contains(b.area, x, y) { return .None }
+    if !contains(b.replace_row, x, y) { return .FindBox }
+    if contains(b.one, x, y) { return .ReplaceOne }
+    if contains(b.all, x, y) { return .ReplaceAll }
+    // Entre los botones y a su derecha no hay nada que pulsar.
+    if x < b.one.x { .ReplaceBox } else { .None }
+}
 
 pub fn SearchBar.update(mut b: SearchBar, l: ChromeLayout, search: bemd_core.SearchState) {
     b.paint.clear()
     b.area = Rect {}
-    if !b.open { return }
+    b.replace_row = Rect {}
+    b.one = Rect {}
+    b.all = Rect {}
+    if !b.open {
+        // Así `Ctrl+F` no hereda la fila del `Ctrl+H` anterior.
+        b.close_replace()
+        b.replace_query = ""
+        return
+    }
     let k = l.scale
     let margin = std.f32.round(MARGIN * k)
     let w = std.num.max(std.num.min(std.f32.round(SEARCH_WIDTH * k), l.body.w - 2.0 * margin), 0.0)
-    b.area = Rect { x: l.width - margin - w, y: l.body.y + margin, w, h: std.f32.round(SEARCH_HEIGHT * k) }
+    let row = std.f32.round(SEARCH_HEIGHT * k)
+    b.area = Rect { x: l.width - margin - w, y: l.body.y + margin, w, h: if b.replace_open { 2.0 * row } else { row } }
     b.paint.framed(b.area, k)
 
     let inset = std.f32.round(INSET * k)
     let count_w = std.f32.round(COUNT_WIDTH * k)
-    let text = Rect { x: b.area.x + inset, w: std.num.max(w - 3.0 * inset - count_w, 0.0), ..b.area }
-    b.paint.label(search.query(), ui_para(13.0, HUESO), .Tail, text, b.area)
+    let find = Rect { x: b.area.x + inset, y: b.area.y, w: std.num.max(w - 3.0 * inset - count_w, 0.0), h: row }
+    if b.replace_open { b.place_buttons(k, row) }
+    let replace = Rect { w: std.num.max(b.one.x - std.f32.round(REPLACE_GAP * k) - find.x, 0.0), y: b.replace_row.y, ..find }
+
+    let typing = b.replace_open && b.replace_focus
+    if typing {
+        b.paint.label(b.replace_query, ui_para(13.0, HUESO), .Tail, replace, b.area)
+    } else {
+        b.paint.label(search.query(), ui_para(13.0, HUESO), .Tail, find, b.area)
+    }
     let total = search.matches.len()
     // Sin nada que buscar, un 0 en rojo sería una falsa alarma.
     let count = if search.query().is_empty() { "" } else if total == 0 { "0" } else { "${search.current + 1}/$total" }
     let color = if total == 0 { ARTERIAL } else { CENIZA }
-    b.paint.label(count, ui_para(12.0, color), .End, Rect { x: b.area.x + w - inset - count_w, w: count_w, ..b.area }, b.area)
+    b.paint.label(count, ui_para(12.0, color), .End, Rect { x: b.area.x + w - inset - count_w, w: count_w, y: b.area.y, h: row }, b.area)
+    if !b.replace_open { return }
+
+    if typing {
+        b.paint.label(search.query(), ui_para(13.0, HUESO), .Tail, find, b.area)
+    } else {
+        b.paint.label(b.replace_query, ui_para(13.0, HUESO), .Tail, replace, b.area)
+    }
+    if b.replace_query.is_empty() { b.paint.label("Reemplazar…", ui_para(13.0, CENIZA_BAJA), .Start, replace, b.area) }
+    b.paint.underline(find, !typing, k)
+    b.paint.underline(replace, typing, k)
+    b.paint.button("Reemplazar", b.one, k)
+    b.paint.button("Todo", b.all, k)
+}
+
+/// Los dos botones, pegados a la derecha de la segunda fila. En una ventana estrecha se recortan sin
+/// salirse de la caja.
+priv fn SearchBar.place_buttons(mut b: SearchBar, k: f32, row: f32) {
+    b.replace_row = Rect { x: b.area.x, y: b.area.y + row, w: b.area.w, h: row }
+    let inset = std.f32.round(INSET * k)
+    let h = std.f32.round(REPLACE_BUTTON_HEIGHT * k)
+    let y = b.replace_row.y + std.f32.round((row - h) / 2.0)
+    let left = b.area.x + hairline(k)
+    let end = std.num.max(b.area.x + b.area.w - inset, left)
+    let all_x = std.num.max(end - std.f32.round(REPLACE_ALL_WIDTH * k), left)
+    b.all = Rect { x: all_x, y, w: end - all_x, h }
+    let stop = std.num.max(all_x - std.f32.round(REPLACE_GAP * k), left)
+    let one_x = std.num.max(stop - std.f32.round(REPLACE_ONE_WIDTH * k), left)
+    b.one = Rect { x: one_x, y, w: stop - one_x, h }
+}
+
+/// La raya bajo un campo: `arterial` en el que tiene el foco.
+priv fn OverlayPaint.underline(mut p: OverlayPaint, field: Rect, lit: bool, scale: f32) {
+    let h = hairline(scale)
+    let gap = std.f32.round(5.0 * scale)
+    p.fill(if lit { ARTERIAL } else { LINEA }, field.x, field.y + field.h - gap - h, field.w, h)
+}
+
+priv fn OverlayPaint.button(mut p: OverlayPaint, text: str, r: Rect, scale: f32) {
+    if r.w <= 0.0 { return }
+    let b = hairline(scale)
+    p.fill(COAGULO, r.x, r.y, r.w, r.h)
+    p.fill(SUPERFICIE_ALTA, r.x + b, r.y + b, r.w - 2.0 * b, r.h - 2.0 * b)
+    p.label(text, ui_para(12.0, HUESO), .Center, r, r)
 }
 
 @derive(Copy, Eq, Show)

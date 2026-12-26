@@ -300,3 +300,71 @@ test "puntúa la mejor forma de encajar, no la primera" {
     let best = fuzzy_filter_headings(hs, "scr")
     assert best.len() == 1 && best[0].score == 3 * HIT + WORD_START + 2 * CONSECUTIVE
 }
+
+
+/// El texto tras sustituirlo todo y cuántas veces; `-` si no hay nada que sustituir.
+priv fn all_replaced(query: str, buf: Buffer, replacement: str) -> str {
+    let s = searching(query, buf)
+    let .Some(r) = s.replace_all_bytes(buf, replacement) else { return "-" }
+    let (bytes, count) = r
+    "$count:${std.text.from_utf8_lossy(bytes.view_of())}"
+}
+
+test "sustituir la activa da una edición que se aplica con splice" {
+    let d = Document.from_bytes("año uno, AÑO dos")
+    let s = searching("año", d.buffer)
+    let _ = s.next()
+    let .Some(e) = s.replace_current_edit("siglo") else {
+        assert false
+        return
+    }
+    assert e.at == 10 && e.removed == 4 && e.text == "siglo" && e.next_caret == 15
+    let _ = d.splice(e.at, e.removed, e.text)
+    assert std.text.from_utf8_lossy(d.buffer.before()) == "año uno, siglo"
+    s.run(d.buffer)
+    assert s.matches.len() == 1
+}
+
+test "lo recién escrito no se vuelve a sustituir aunque contenga la consulta" {
+    let b = Buffer.from_bytes("a.a")
+    let s = searching("a", b)
+    let .Some(e) = s.replace_current_edit("aaa") else {
+        assert false
+        return
+    }
+    b.splice(e.at, e.removed, e.text)
+    s.run(b)
+    assert s.jump_near(e.next_caret) is .Some(m) && m.start == 4
+}
+
+test "sin coincidencia activa o con bytes que no son UTF-8 no hay sustitución" {
+    let b = Buffer.from_bytes("texto")
+    assert searching("zzz", b).replace_current_edit("a") is .None && SearchState.new().replace_current_edit("a") is .None
+    assert all_replaced("zzz", b, "a") == "-" && all_replaced("", b, "a") == "-"
+    let bad: Vec<u8> = [0xff]
+    let s = searching("t", b)
+    assert s.replace_current_edit(bad.view_of()) is .None && s.replace_all_bytes(b, bad.view_of()) is .None
+    // Un búfer más corto que el del último `run`.
+    assert s.replace_all_bytes(Buffer.from_bytes("t"), "a") is .None
+}
+
+test "sustituirlo todo de una pasada, más largo, más corto o borrando" {
+    let b = Buffer.from_bytes("Sangre, sangre y SANGRE\r\n")
+    assert all_replaced("sangre", b, "tinta roja") == "3:tinta roja, tinta roja y tinta roja\r\n"
+    assert all_replaced("sangre", b, "té") == "3:té, té y té\r\n"
+    assert all_replaced("sangre", b, "") == "3:,  y \r\n"
+    assert all_replaced("aa", Buffer.from_bytes("aaaaa"), "b") == "2:bba"
+    assert all_replaced("x", Buffer.from_bytes("x"), "xx") == "1:xx"
+}
+
+test "sustituir con el hueco en cualquier sitio, también en medio de una coincidencia" {
+    let text = "el Ñandú corre; el ñandÚ duerme"
+    let whole = "2:el emú corre; el emú duerme"
+    for at in 0..text.len() + 1 {
+        if !text.is_char_boundary(at) { continue }
+        let b = with_gap_at(text, at)
+        assert all_replaced("ñandú", b, "emú") == whole
+        // Sustituir no mueve ni cambia el original.
+        assert b.len() == text.len() && b.before().len() == at
+    }
+}

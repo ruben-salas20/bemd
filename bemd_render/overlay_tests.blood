@@ -355,3 +355,112 @@ test "una coincidencia dentro de texto oculto no deja marca" {
         assert marks.len() == 0
     }
 }
+
+
+priv fn label_of(p: OverlayPaint, text: str) -> Option<u64> {
+    for i in 0..p.labels().len() { if label_text(p, i) == text { return .Some(i) } }
+    .None
+}
+
+priv fn middle(r: Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+test "solo buscando, hit distingue la caja de lo de fuera" {
+    let b = SearchBar.new()
+    assert b.hit(0.0, 0.0) == .None
+    b.open = true
+    b.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {}), search_of("a", "a"))
+    assert b.area == Rect { x: 1204.0, y: 48.0, w: 320.0, h: 36.0 }
+    assert b.hit(1205.0, 49.0) == .FindBox && b.hit(1523.0, 83.0) == .FindBox
+    assert b.hit(1203.0, 49.0) == .None && b.hit(1205.0, 84.0) == .None
+}
+
+test "con reemplazo la caja crece una fila con dos botones" {
+    let l = ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {})
+    let b = SearchBar.new()
+    b.open_replace()
+    assert b.open && b.replace_open && !b.replace_focus
+    b.update(l, search_of("uno uno", "uno"))
+    assert b.area == Rect { x: 1204.0, y: 48.0, w: 320.0, h: 72.0 }
+    assert label_text(b.paint, 0) == "uno" && label_text(b.paint, 1) == "1/2"
+    let hint = label_of(b.paint, "Reemplazar…") ?? 99
+    assert b.paint.labels()[hint].para.color == CENIZA_BAJA && b.paint.labels()[hint].band.y == 84.0
+
+    let one = label_of(b.paint, "Reemplazar") ?? 99
+    let all = label_of(b.paint, "Todo") ?? 99
+    let one_box = b.paint.labels()[one].clip
+    let all_box = b.paint.labels()[all].clip
+    assert one_box == Rect { x: 1374.0, y: 90.0, w: 86.0, h: 24.0 } && all_box == Rect { x: 1466.0, y: 90.0, w: 46.0, h: 24.0 }
+    assert b.paint.labels()[hint].band.x + b.paint.labels()[hint].band.w <= one_box.x
+
+    let (x1, y1) = middle(one_box)
+    let (x2, y2) = middle(all_box)
+    assert b.hit(x1, y1) == .ReplaceOne && b.hit(x2, y2) == .ReplaceAll
+    assert b.hit(1216.0, 100.0) == .ReplaceBox && b.hit(1216.0, 60.0) == .FindBox
+    // El hueco entre botones y el margen derecho no hacen nada.
+    assert b.hit(1462.0, y1) == .None && b.hit(1520.0, y1) == .None && b.hit(1216.0, 121.0) == .None
+}
+
+test "el foco pasa de un campo a otro, y el cursor va con el primer texto" {
+    let l = ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {})
+    let b = SearchBar.new()
+    let s = search_of("uno", "uno")
+    b.toggle_focus()
+    assert !b.replace_focus
+    b.open_replace()
+    b.replace_query = "dos"
+    b.update(l, s)
+    assert label_text(b.paint, 0) == "uno" && label_of(b.paint, "Reemplazar…") is .None
+    let lit = painted(b.paint, ARTERIAL)
+    assert lit.len() == 1 && lit[0].y < 84.0
+    b.toggle_focus()
+    b.update(l, s)
+    assert b.replace_focus && label_text(b.paint, 0) == "dos" && b.paint.labels()[0].band.y == 84.0
+    assert label_text(b.paint, 1) == "1/1" && label_of(b.paint, "uno") == .Some(2)
+    let moved = painted(b.paint, ARTERIAL)
+    assert moved.len() == 1 && moved[0].y >= 84.0 && moved[0].y < 120.0
+    b.toggle_focus()
+    assert !b.replace_focus
+}
+
+test "quitar el reemplazo conserva lo escrito; cerrar la caja lo olvida" {
+    let l = ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts {})
+    let b = SearchBar.new()
+    let s = search_of("a", "a")
+    b.open_replace()
+    b.toggle_focus()
+    b.replace_query = "b"
+    b.close_replace()
+    b.update(l, s)
+    assert b.open && !b.replace_open && !b.replace_focus && b.replace_query == "b"
+    assert b.area.h == 36.0 && b.paint.draws.len() == 2 && b.paint.labels().len() == 2 && label_text(b.paint, 0) == "a"
+    b.open_replace()
+    b.open = false
+    b.update(l, s)
+    assert !b.replace_open && b.replace_query == "" && b.hit(1216.0, 100.0) == .None
+    b.open = true
+    b.update(l, s)
+    assert b.area.h == 36.0
+}
+
+test "con reemplazo en una ventana estrecha nada se sale de la caja" {
+    let b = SearchBar.new()
+    let s = search_of("a", "a")
+    for scale in [1.0f32, 1.25] {
+        for width in [600.0f32, 300.0, 200.0, 120.0, 90.0, 40.0, 10.0] {
+            b.open_replace()
+            b.update(ov_frame_of(width, 400.0, scale), s)
+            for d in b.paint.draws {
+                assert d.w > 0.0 && d.x >= b.area.x && d.x + d.w <= b.area.x + b.area.w && d.y + d.h <= b.area.y + b.area.h
+                assert whole_pixels(d)
+            }
+            for x in b.paint.labels() { assert x.band.w >= 0.0 }
+        }
+    }
+}
+
+test "un texto centrado reparte el sobrante a los dos lados" {
+    let band = Rect { x: 100.0, y: 10.0, w: 50.0, h: 20.0 }
+    let l = OverlayLabel { text: std.bytes.Bytes.new(), para: ui_para(12.0, HUESO), align: .Center, band, clip: band }
+    // Una franja de 32 px lleva 20 de texto: quedan 15 a cada lado.
+    assert l.draw(strip_of(32, 20), 1.0) is .Some(d) && d.x == 109.0 && d.w == 32.0 && d.sx == 0.0
+}
