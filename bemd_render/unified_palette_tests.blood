@@ -1,0 +1,214 @@
+namespace bemd_render
+
+priv fn folder_files(names: [str]) -> Vec<PaletteFile> {
+    let out: Vec<PaletteFile> = []
+    for i in 0..names.len() { out.push(PaletteFile { label: names[i].clone(), path: "/d/${names[i]}" }) }
+    out
+}
+
+priv fn loaded_palette() -> UnifiedPalette {
+    let p = UnifiedPalette.new()
+    p.set_sources(folder_files(["guías/uso.md", "README.md", "notas.md"]), ["/d/notas.md", "/fuera/diario.md"], outline_of("# Introducción\n\n## Uso diario\n\n### Búsqueda\n\n#\n"))
+    p
+}
+
+/// Una línea por resultado; los recientes, con `*`.
+priv fn listing(p: UnifiedPalette) -> str {
+    let out: Vec<str> = []
+    for i in 0..p.len() {
+        let .Some(e) = p.entry(i) else { continue }
+        match e {
+            .File { label, recent, .. } => { out.push(if recent { "$label*" } else { label.clone() }) }
+            .Command { label, .. } => { out.push(label.clone()) }
+            .Heading { label, .. } => { out.push(label.clone()) }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn redraw(mut p: UnifiedPalette) { p.update(ov_frame_of(1536.0, 960.0, 1.0)) }
+
+test "sin prefijo salen los recientes primero y la carpeta después, sin repetirse" {
+    let p = loaded_palette()
+    p.open_files()
+    assert p.open && p.query() == "" && p.selected == 0
+    assert listing(p) == "notas.md*\n/fuera/diario.md*\nguías/uso.md\nREADME.md"
+    assert p.entry(0) == .Some(.File { label: "notas.md", path: "/d/notas.md", recent: true })
+    assert p.entry(4) == .None
+}
+
+test "filtra por aproximación, sin mayúsculas ni acentos" {
+    let p = loaded_palette()
+    p.open_files()
+    for (query, first) in [("guias", "guías/uso.md"), ("read", "README.md"), ("diario", "/fuera/diario.md*"), ("nts", "notas.md*")] {
+        p.set_query(query)
+        assert p.len() == 1 && listing(p) == first
+    }
+    p.set_query("zzz")
+    assert p.len() == 0 && p.entry(0) == .None
+}
+
+test "con > salen los comandos, todos y con su atajo" {
+    let p = loaded_palette()
+    p.open_commands()
+    assert p.query() == ">" && p.len() == 17
+    assert p.entry(0) == .Some(.Command { label: "Abrir archivo", shortcut: "Ctrl+P", id: CommandId.OpenFile })
+    assert p.entry(16) == .Some(.Command { label: "Activar/Desactivar efectos de sangre", shortcut: "", id: CommandId.ToggleBloodFx })
+    let ids: Set<str> = Set.new()
+    for i in 0..p.len() {
+        if p.entry(i) is .Some(.Command { id, .. }) { assert ids.insert("${id}") }
+    }
+    assert ids.len() == 17
+    for (query, first) in [(">zen", "Modo Zen"), ("> guardar como", "Guardar como"), (">carpeta", "Abrir carpeta"), (">SANGRE", "Activar/Desactivar efectos de sangre")] {
+        p.set_query(query)
+        assert p.len() > 0 && listing(p).starts_with(first)
+    }
+}
+
+test "con # salen los títulos del documento" {
+    let p = loaded_palette()
+    p.open_headings()
+    assert p.query() == "#"
+    assert listing(p) == "Introducción\nUso diario\nBúsqueda\nsin título"
+    p.set_query("#busq")
+    assert listing(p) == "Búsqueda"
+    assert p.entry(0) == .Some(.Heading { label: "Búsqueda", level: 3, byte_offset: 32 })
+}
+
+test "el prefijo cambia de lista al escribirlo y al borrarlo" {
+    let p = loaded_palette()
+    p.open_files()
+    p.set_query(">")
+    assert p.len() == 17
+    p.set_query("#")
+    assert p.len() == 4
+    p.set_query("")
+    assert p.len() == 4 && listing(p).starts_with("notas.md*")
+}
+
+test "las flechas dan la vuelta y Enter elige" {
+    let p = loaded_palette()
+    p.open_files()
+    assert p.key(.Up) == .Stay && p.selected == 3
+    assert p.key(.Down) == .Stay && p.selected == 0
+    assert p.key(.Down) == .Stay && p.selected == 1
+    assert p.key(.Enter) == .OpenFile("/fuera/diario.md") && !p.open
+    // Cerrada no responde.
+    assert p.key(.Enter) == .Stay && p.key(.Esc) == .Stay
+
+    p.open_commands()
+    p.set_query(">zen")
+    assert p.key(.Enter) == .RunCommand(.ToggleZen)
+    p.open_headings()
+    assert p.key(.Down) == .Stay
+    assert p.key(.Enter) == .JumpHeading(17)
+    p.open_files()
+    assert p.key(.Esc) == .Close && !p.open
+}
+
+test "sin resultados Enter no hace nada y la paleta sigue abierta" {
+    let p = UnifiedPalette.new()
+    p.open_files()
+    for key in [PaletteKey.Up, PaletteKey.Down, PaletteKey.Enter] { assert p.key(key) == .Stay }
+    assert p.open && p.selected == 0
+    redraw(mut p)
+    assert label_text(p.paint, p.paint.labels().len() - 1) == "Sin resultados"
+    assert p.area.h == 72.0 && painted(p.paint, SELECCION).is_empty()
+}
+
+test "filtrar y dar fuentes nuevas devuelven la selección al primero" {
+    let p = loaded_palette()
+    p.open_files()
+    let _ = p.key(.Down)
+    p.set_query("m")
+    assert p.selected == 0
+    let _ = p.key(.Down)
+    p.set_sources(folder_files(["otro.md"]), [], [])
+    assert p.selected == 0 && p.query() == "m" && listing(p) == "otro.md"
+}
+
+test "la caja lleva borde coágulo, fondo superficie y la fila activa con su barra" {
+    let p = loaded_palette()
+    p.open_files()
+    let _ = p.key(.Down)
+    redraw(mut p)
+    assert p.area == Rect { x: 488.0, y: 60.0, w: 560.0, h: 162.0 }
+    assert ov_is_box(p.paint.draws[0], COAGULO, 488.0, 60.0, 560.0, 162.0)
+    assert ov_is_box(p.paint.draws[1], SUPERFICIE, 489.0, 61.0, 558.0, 160.0)
+    assert ov_is_box(painted(p.paint, SELECCION)[0], SELECCION, 489.0, 131.0, 558.0, 30.0)
+    assert ov_is_box(painted(p.paint, ARTERIAL)[0], ARTERIAL, 489.0, 131.0, 2.0, 30.0)
+
+    let texts = ["", "> comandos   # títulos", "notas.md", "reciente", "/fuera/diario.md", "reciente", "guías/uso.md", "README.md"]
+    assert p.paint.labels().len() == texts.len()
+    for i in 0..texts.len() { assert label_text(p.paint, i) == texts[i] }
+    let t = p.paint.labels()
+    assert t[2].para.color == HUESO_MEDIO && t[3].para.color == CENIZA_BAJA && t[4].para.color == HUESO_VIVO
+    // La etiqueta no pisa el nombre.
+    assert t[4].band.x + t[4].band.w <= t[5].band.x
+}
+
+test "los comandos llevan su atajo a la derecha y los títulos, sangría por nivel" {
+    let p = loaded_palette()
+    p.open_commands()
+    redraw(mut p)
+    assert label_text(p.paint, 0) == ">" && label_text(p.paint, 1) == "Abrir archivo" && label_text(p.paint, 2) == "Ctrl+P"
+    assert p.paint.labels()[2].align == .End
+    assert p.paint.labels()[1].band.x + p.paint.labels()[1].band.w <= p.paint.labels()[2].band.x
+
+    p.set_query("#")
+    redraw(mut p)
+    let t = p.paint.labels()
+    assert t.len() == 5
+    assert t[2].band.x == t[1].band.x + 12.0 && t[3].band.x == t[1].band.x + 24.0
+}
+
+test "con muchos resultados solo se ven diez y la activa siempre se ve" {
+    let p = loaded_palette()
+    p.open_commands()
+    redraw(mut p)
+    assert p.area.h == 342.0
+    assert label_text(p.paint, 1) == "Abrir archivo"
+    let _ = p.key(.Up)
+    redraw(mut p)
+    assert p.selected == 16
+    assert label_text(p.paint, 1) == "Modo Vista Viva"
+    let bar = painted(p.paint, ARTERIAL)
+    assert bar.len() == 1 && bar[0].y + bar[0].h <= p.area.y + p.area.h
+}
+
+test "un clic elige la fila, y fuera de la paleta la cierra" {
+    let p = loaded_palette()
+    p.open_files()
+    redraw(mut p)
+    // Lo escrito y el borde no hacen nada.
+    assert p.hit_click(600.0, 70.0) == .Stay && p.hit_click(488.5, 150.0) == .Stay && p.open
+    assert p.hit_click(600.0, 165.0) == .OpenFile("/d/guías/uso.md") && !p.open
+    assert p.hit_click(600.0, 165.0) == .Stay
+
+    p.open_commands()
+    let _ = p.key(.Up)
+    redraw(mut p)
+    // La primera fila visible es la octava.
+    assert p.hit_click(600.0, 102.0) == .RunCommand(.ModeLive)
+
+    p.open_files()
+    redraw(mut p)
+    assert p.hit_click(10.0, 10.0) == .Close && !p.open
+}
+
+test "cerrada no dibuja nada, y en una ventana pequeña no se sale" {
+    let p = loaded_palette()
+    redraw(mut p)
+    assert p.paint.draws.is_empty() && p.paint.labels().len() == 0 && p.area.w == 0.0
+    p.open_commands()
+    let _ = p.key(.Up)
+    for (width, height) in [(300.0f32, 400.0f32), (90.0, 200.0), (800.0, 130.0), (10.0, 60.0)] {
+        p.update(ov_frame_of(width, height, 1.0))
+        assert p.area.x >= 0.0 && p.area.x + p.area.w <= width
+        for x in p.paint.labels() { assert x.band.w >= 0.0 }
+    }
+    // En una ventana baja cabe menos de la lista, y la activa sigue a la vista.
+    p.update(ov_frame_of(800.0, 180.0, 1.0))
+    assert painted(p.paint, ARTERIAL).len() == 1
+    assert p.area.y + p.area.h <= 180.0
+}

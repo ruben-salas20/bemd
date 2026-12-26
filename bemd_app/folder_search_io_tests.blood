@@ -1,0 +1,87 @@
+namespace bemd_app
+
+/// Un archivo por línea: ruta y números de línea encontrados.
+priv fn found_in(r: FolderSearchResult) -> str {
+    let out: Vec<str> = []
+    for g in r.groups {
+        let text = "${g.rel_path}:"
+        for h in g.hits { text.push(" ${h.line}") }
+        out.push(text)
+    }
+    std.text.join(out, "\n")
+}
+
+test "busca en todos los Markdown, en el orden del árbol" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("guías")?)?
+        put(dir.join("a.md")?, "nada\nun Árbol\n")?
+        put(dir.join("guías/uso.md")?, "arbol\n\narbol arbol\n")?
+        put(dir.join("sin.md")?, "nada\n")?
+        put(dir.join("otro.txt")?, "arbol\n")?
+
+        let r = search_folder(FolderTree.scan(dir.path()), "árbol")
+        assert found_in(r) == "guías/uso.md: 1 3\na.md: 2"
+        assert r.total_hits == 3 && !r.truncated
+        assert r.groups[0].full_path == dir.join("guías/uso.md")? && r.groups[1].hits[0].byte_offset == 8
+
+        for query in ["", "no está"] {
+            let none = search_folder(FolderTree.scan(dir.path()), query)
+            assert none.groups.is_empty() && none.total_hits == 0 && !none.truncated
+        }
+    }
+}
+
+test "se salta lo enorme, lo que no es texto y lo que ya no está" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let huge = std.bytes.of_str("gato\n")
+        while huge.len() <= 2 * 1024 * 1024 { huge.push('x') }
+        std.sys.Fs.write(dir.join("enorme.md")?, huge)?
+        let binary = std.bytes.of_str("gato\n")
+        binary.push(0xff)
+        std.sys.Fs.write(dir.join("binario.md")?, binary)?
+        put(dir.join("borrado.md")?, "gato\n")?
+        put(dir.join("bien.md")?, "gato\n")?
+        let tree = FolderTree.scan(dir.path())
+        assert tree.entries.len() == 4
+        std.sys.Fs.remove_tree(dir.join("borrado.md")?)?
+
+        let r = search_folder(tree, "gato")
+        assert found_in(r) == "bien.md: 1" && !r.truncated
+    }
+}
+
+test "como mucho 20 líneas por archivo, y lo dice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put(dir.join("a.md")?, std.text.repeat("gato\n", 20))?
+        let exact = search_folder(FolderTree.scan(dir.path()), "gato")
+        assert exact.total_hits == 20 && !exact.truncated
+
+        put(dir.join("a.md")?, std.text.repeat("gato\n", 21))?
+        put(dir.join("b.md")?, "gato\n")?
+        let cut = search_folder(FolderTree.scan(dir.path()), "gato")
+        assert cut.total_hits == 21 && cut.truncated
+        assert cut.groups.len() == 2 && cut.groups[0].hits.len() == 20 && cut.groups[0].hits[19].line == 20
+    }
+}
+
+test "como mucho 300 en total" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for i in 10..25u64 { put(dir.join("$i.md")?, std.text.repeat("gato\n", 20))? }
+        put(dir.join("25.md")?, "nada\n")?
+        let exact = search_folder(FolderTree.scan(dir.path()), "gato")
+        assert exact.total_hits == 300 && exact.groups.len() == 15 && !exact.truncated
+
+        put(dir.join("26.md")?, "gato\n")?
+        put(dir.join("27.md")?, "gato\n")?
+        let cut = search_folder(FolderTree.scan(dir.path()), "gato")
+        assert cut.total_hits == 300 && cut.groups.len() == 15 && cut.truncated
+    }
+}

@@ -7,6 +7,8 @@ const STATE_LIMIT: u64 = 64 * 1024
 /// Los tamaños de letra que admite `View`, en píxeles lógicos.
 const SIZE_LEAST: f64 = 9.0
 const SIZE_MOST: f64 = 54.0
+/// Cuántos archivos recientes se recuerdan.
+pub const MAX_RECENT: u64 = 12
 
 /// Las rutas se guardan tal cual: una relativa solo sirve si la próxima sesión empieza en la misma carpeta.
 pub struct AppState {
@@ -14,9 +16,22 @@ pub struct AppState {
     pub last_folder: Option<str>
     /// Lo que mide el cuerpo, en píxeles lógicos. `.None` si manda `config.toml`.
     pub font_size: Option<f32>
+    /// Los últimos archivos abiertos, el más reciente primero. Sin repetidos y como mucho `MAX_RECENT`.
+    pub recent_files: Vec<str> = []
 }
 
 pub fn AppState.new() -> AppState { AppState { last_file: .None, last_folder: .None, font_size: .None } }
+
+/// Pone `path` el primero de `recent_files`. Si ya estaba, solo sube. Una ruta que Linux no admite se ignora.
+pub fn AppState.push_recent(mut s: AppState, path: str) {
+    if !is_path(path) { return }
+    let next: Vec<str> = [path.clone()]
+    for old in s.recent_files {
+        if next.len() == MAX_RECENT { break }
+        if old != path { next.push(old.clone()) }
+    }
+    s.recent_files = next
+}
 
 /// `$XDG_STATE_HOME/bemd/state.toml`, o `~/.local/state/bemd/state.toml`. Como en `Config.path`, una ruta
 /// relativa en esas variables no cuenta.
@@ -38,6 +53,12 @@ pub fn AppState.parse(bytes: [u8]) -> AppState {
         skip_spaces(bytes, mut at)
         // Las claves de una sección no son nuestras.
         if at < bytes.len() && bytes[at] == '[' { break }
+        if recent_list(bytes, at) is .Some(list) {
+            // Las de más y las repetidas se saltan.
+            for path in list {
+                if s.recent_files.len() < MAX_RECENT && is_path(path) && !s.recent_files.contains(path) { s.recent_files.push(path.clone()) }
+            }
+        }
         if entry(bytes, mut at) is .Some(e) {
             match e.value {
                 .Text { text } if is_path(text) => match e.key {
@@ -54,20 +75,69 @@ pub fn AppState.parse(bytes: [u8]) -> AppState {
     s
 }
 
+/// Las rutas de la línea `recent_files = ["…", "…"]` que empieza en `at`, que es como la escribe `format`.
+priv fn recent_list(text: [u8], move at: u64) -> Option<Vec<str>> {
+    if key_at(text, mut at) != .Some("recent_files") { return .None }
+    let opening: [u8; 2] = ['=', '[']
+    for mark in opening {
+        skip_spaces(text, mut at)
+        if at >= text.len() || text[at] != mark { return .None }
+        at += 1
+    }
+    let out: Vec<str> = []
+    loop {
+        skip_spaces(text, mut at)
+        if at < text.len() && text[at] == ']' { break }
+        if at >= text.len() || !is_quote(text[at]) { return .None }
+        let .Some(path) = quoted(text, mut at) else { return .None }
+        out.push(path)
+        skip_spaces(text, mut at)
+        if at < text.len() && text[at] == ',' { at += 1 } else if at >= text.len() || text[at] != ']' { return .None }
+    }
+    at += 1
+    if is_rest_blank(text, at) { .Some(out) } else { .None }
+}
+
 /// Linux no admite rutas vacías ni con un byte nulo.
 priv fn is_path(text: str) -> bool { !text.is_empty() && !text.contains("\0") }
 
-/// TOML, con una línea por dato. Lo que está en `.None` no sale.
+/// TOML, con una línea por dato. Lo que está en `.None` o vacío no sale.
 pub fn AppState.format(s: AppState) -> str {
     let out = std.bytes.Bytes.new()
     if s.last_file is .Some(path) { push_entry(mut out, "last_file", path) }
     if s.last_folder is .Some(path) { push_entry(mut out, "last_folder", path) }
     if s.font_size is .Some(size) { out.push_str("font_size = $size\n") }
+    if !s.recent_files.is_empty() { push_recent_list(mut out, s.recent_files) }
     std.text.from_utf8_lossy(out)
 }
 
+/// Va al final: si las rutas fueran enormes, se pierden las más viejas antes que el archivo entero.
+priv fn push_recent_list(mut out: std.bytes.Bytes, paths: [str]) {
+    let list = std.bytes.Bytes.new()
+    let open = "recent_files = ["
+    let close = "]\n"
+    for i in 0..paths.len() {
+        let before = list.len()
+        if before > 0 { list.push_str(", ") }
+        push_quoted(mut list, paths[i])
+        if out.len() + open.len() + list.len() + close.len() > STATE_LIMIT {
+            list.truncate(before)
+            break
+        }
+    }
+    out.push_str(open)
+    out.push_bytes(list.view_of())
+    out.push_str(close)
+}
+
 priv fn push_entry(mut out: std.bytes.Bytes, key: str, value: str) {
-    out.push_str("$key = \"")
+    out.push_str("$key = ")
+    push_quoted(mut out, value)
+    out.push_byte('\n')
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte('"')
     for i in 0..value.len() {
         let b = value.byte(i)
         if b == '"' || b == '\\' {
@@ -82,7 +152,7 @@ priv fn push_entry(mut out: std.bytes.Bytes, key: str, value: str) {
             out.push_byte(b)
         }
     }
-    out.push_str("\"\n")
+    out.push_byte('"')
 }
 
 priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'a' + (n - 10) } }

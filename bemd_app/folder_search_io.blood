@@ -1,0 +1,56 @@
+/// Buscar en todos los Markdown de la carpeta abierta (`Ctrl+Shift+F`).
+namespace bemd_app
+
+/// Un archivo mayor se salta: leerlo se notaría en cada letra tecleada.
+const SEARCH_FILE_LIMIT: u64 = 2 * 1024 * 1024
+const SEARCH_FILE_HITS: u64 = 20
+const SEARCH_TOTAL_HITS: u64 = 300
+
+pub struct FileMatchGroup {
+    /// Desde la raíz del árbol, como en `FolderEntry`.
+    pub rel_path: str
+    pub full_path: str
+    pub hits: Vec<bemd_core.LineHit>
+}
+
+pub struct FolderSearchResult {
+    /// Solo los archivos con coincidencias, en el orden del árbol.
+    pub groups: Vec<FileMatchGroup>
+    pub total_hits: u64
+    /// Hay más coincidencias de las que se devuelven.
+    pub truncated: bool
+}
+
+/// Busca en los archivos de `tree`, tal como están en el disco: como mucho 20 líneas por archivo y 300 en
+/// total. Se salta los que no se pueden leer, pasan de 2 MB o no son UTF-8.
+pub fn search_folder(tree: FolderTree, query: [u8]) -> FolderSearchResult needs { std.sys.Fs } {
+    let result = FolderSearchResult { groups: [], total_hits: 0, truncated: false }
+    if query.len() == 0 { return result }
+    for e in tree.entries {
+        if e.is_dir { continue }
+        let .Some(bytes) = read_searchable(e.full_path) else { continue }
+        let room = std.num.min(SEARCH_FILE_HITS, SEARCH_TOTAL_HITS - result.total_hits)
+        // Una de más dice si se quedan fuera.
+        let hits = bemd_core.search_bytes_lines(bytes, query, room + 1)
+        if hits.len() > room {
+            result.truncated = true
+            hits.truncate(room)
+        }
+        result.total_hits += hits.len()
+        if !hits.is_empty() { result.groups.push(FileMatchGroup { rel_path: e.rel_path.clone(), full_path: e.full_path.clone(), hits }) }
+        // Lleno y sabiendo que sobra algo, no queda nada que averiguar.
+        if result.truncated && result.total_hits == SEARCH_TOTAL_HITS { break }
+    }
+    result
+}
+
+priv fn read_searchable(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, SEARCH_FILE_LIMIT)?
+        std.bytes.validate_utf8(bytes)?
+        .Some(bytes)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
