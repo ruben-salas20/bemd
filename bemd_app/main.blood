@@ -110,7 +110,7 @@ pub struct Session {
     priv home: Option<str>
     /// La carpeta de la pestaña «Archivos».
     priv tree: Option<FolderTree>
-    /// La última carpeta pulsada o creada: sobre ella actúan los botones, en vez de sobre el archivo abierto.
+    /// La última carpeta pulsada o creada: es la que renombra `F2`, en vez del archivo abierto.
     priv picked: Option<str>
     priv task: Option<FileTask>
     /// Solo cuenta con el panel de revisión abierto.
@@ -260,8 +260,8 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             }
         }
         _ => {
-            // Con la ayuda o la revisión abiertas, los atajos de archivo cambiarían lo que hay debajo sin que se viera.
-            if ev.kind == EV_KEY && !s.editor.view.help.open && !s.editor.view.diff_open() && s.shortcut(ev) { return }
+            // Con la ayuda, la revisión o el menú abiertos, los atajos de archivo cambiarían lo que hay debajo sin que se viera.
+            if ev.kind == EV_KEY && !s.editor.view.help.open && !s.editor.view.diff_open() && !s.editor.view.file_menu.open && s.shortcut(ev) { return }
             if (ev.kind == EV_TEXT || ev.kind == EV_KEY) && s.pending.is_some() { s.cancel() }
             // El aviso de que el archivo se borró pudo perderse: se mira antes de cerrar.
             if ev.kind == EV_QUIT || ev.kind == EV_KEY && ev.key == 'q' && (ev.mods & MOD_CTRL) != 0 { s.sync_disk() }
@@ -319,7 +319,7 @@ priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, be
         }
         KEY_F2 => {
             s.settle_notice()
-            s.ask_file_action(.RenameEntry)
+            s.rename_current()
         }
         'd' if alt && s.pending.is_some() => {
             if std.mem.take(mut s.pending) is .Some(next) { s.go(next) }
@@ -376,7 +376,7 @@ priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bem
             s.list_files()
             s.open_or_go(path, .Start)
         }
-        .FileAction { action } => { s.ask_file_action(action) }
+        .FileCommand { command, on } => { s.run_file_command(command, on) }
         .AcceptPrompt => { s.accept_prompt() }
         .SearchFolder => { s.find_in_folder() }
         .OpenFound { index } => {
@@ -484,44 +484,63 @@ priv fn Session.find_in_folder(mut s: Session) needs { Platform, std.sys.Fs } {
 
 // ---- Crear, renombrar y tirar ----
 
-/// Pregunta lo que haga falta en el panel lateral, que se abre si no se veía.
-priv fn Session.ask_file_action(mut s: Session, action: bemd_render.SidebarHit) needs { Platform, std.sys.Fs } {
+/// Enseña la pestaña «Archivos», que es donde se pregunta. Falso si el panel no cabe, y lo dice.
+priv fn Session.show_file_tab(mut s: Session) -> bool needs { Platform, std.sys.Fs } {
     s.editor.leave_text()
     if s.tree is .None { s.read_own_folder() }
     s.editor.view.set_side_tab(.Files)
     s.editor.view.set_index(true)
-    if !s.editor.view.has_side() { return s.tell(NO_SIDE_NOTICE) }
-    if action is .NewFile | .NewFolder {
-        let .Some(dir) = s.target_dir() else { return s.editor.hint(NO_FOLDER_NOTICE) }
-        let inside = if s.tree is .Some(t) && t.root == dir { "" } else { " en ${std.path.file_name(dir) ?? dir.clone()}" }
-        if action is .NewFile {
+    let shown = s.editor.view.has_side()
+    if !shown { s.tell(NO_SIDE_NOTICE) }
+    shown
+}
+
+/// `F2`: la carpeta elegida o, si no hay ninguna, el archivo abierto.
+priv fn Session.rename_current(mut s: Session) needs { Platform, std.sys.Fs } {
+    if !s.show_file_tab() { return }
+    let current = if s.picked.is_some() { s.picked.clone() } else { s.editor.path.clone() }
+    let .Some(path) = current else { return s.editor.hint("Este documento aún no tiene archivo. Ctrl+S lo guarda.") }
+    s.ask_rename(path)
+}
+
+priv fn Session.ask_rename(mut s: Session, path: str) {
+    s.editor.view.ask_file_name("Renombrar", std.path.file_name(path) ?? path.clone())
+    s.task = .Some(.Rename(path.clone()))
+}
+
+/// Lo elegido en el menú de clic derecho: pregunta el nombre, o si se tira. Sobre una carpeta se crea dentro de
+/// ella; sobre un archivo, en su misma carpeta.
+priv fn Session.run_file_command(mut s: Session, command: bemd_render.FileCommand, on: bemd_render.MenuTarget) needs { Platform, std.sys.Fs } {
+    if !s.show_file_tab() { return }
+    let .Some(t) = s.tree else { return s.editor.hint(NO_FOLDER_NOTICE) }
+    // La carpeta abierta ni se renombra ni se tira.
+    if on is .Root && command is .Rename | .Trash { return }
+    let root = t.root.clone()
+    let path = root.clone()
+    let dir = root.clone()
+    let is_dir = true
+    if on is .Row(index) {
+        let .Some(entry) = t.entries.get_view(index) else { return }
+        path = entry.full_path.clone()
+        is_dir = entry.is_dir
+        if is_dir { dir = path.clone() } else if entry.depth > 0 { dir = parent_dir(path) ?? root.clone() }
+    }
+    let inside = if dir == root { "" } else { " en ${std.path.file_name(dir) ?? dir.clone()}" }
+    match command {
+        .NewFile => {
             s.editor.view.ask_file_name("Nuevo archivo$inside", "")
             s.task = .Some(.NewFile(dir))
-        } else {
+        }
+        .NewFolder => {
             s.editor.view.ask_file_name("Nueva carpeta$inside", "")
             s.task = .Some(.NewFolder(dir))
         }
-        return
+        .Rename => { s.ask_rename(path) }
+        .Trash => {
+            s.editor.view.ask_file_confirm(if is_dir { "¿Enviar la carpeta a la papelera?" } else { "¿Enviar a la papelera?" }, std.path.file_name(path) ?? path.clone())
+            s.task = .Some(.Trash(path))
+        }
     }
-    let current = if s.picked.is_some() { s.picked.clone() } else { s.editor.path.clone() }
-    let .Some(path) = current else { return s.editor.hint("Este documento aún no tiene archivo. Ctrl+S lo guarda.") }
-    let name = std.path.file_name(path) ?? path.clone()
-    if action is .RenameEntry {
-        s.editor.view.ask_file_name("Renombrar", name)
-        s.task = .Some(.Rename(path))
-    } else {
-        s.editor.view.ask_file_confirm(if s.picked.is_some() { "¿Carpeta a la papelera?" } else { "¿Enviar a la papelera?" }, name)
-        s.task = .Some(.Trash(path))
-    }
-}
-
-/// Dónde se crea: en la carpeta elegida, en la del archivo abierto o en la raíz. `.None` sin carpeta abierta.
-priv fn Session.target_dir(s: Session) -> Option<str> needs { std.sys.Fs } {
-    let .Some(t) = s.tree else { return .None }
-    if s.picked is .Some(dir) { return .Some(dir.clone()) }
-    let own = s.own_path()
-    for e in t.entries { if own.is(e.full_path) && e.depth > 0 { return parent_dir(e.full_path) } }
-    .Some(t.root.clone())
 }
 
 /// Hace lo que se preguntó. Si no se puede, lo dice y deja la pregunta abierta para corregir el nombre.
@@ -541,7 +560,8 @@ priv fn Session.accept_prompt(mut s: Session) needs { Platform, std.sys.Fs, std.
                 s.picked = .Some(create_subfolder(dir, name)?)
                 s.editor.view.close_file_prompt()
                 s.rescan()
-                s.editor.hint("Carpeta «$name» creada. Saldrá en la lista cuando tenga un .md: «+ Arch» lo crea en ella.")
+                if s.picked.clone() is .Some(made) { s.unfold_to(made) }
+                s.editor.hint("Carpeta «$name» creada.")
             }
             .Rename { path } => {
                 // Después de renombrar ya no se puede saber a dónde llevaba la ruta de antes.
@@ -649,7 +669,7 @@ priv fn Session.rescan(mut s: Session) needs { Platform, std.sys.Fs } {
         for e in t.entries { if e.is_dir { let _ = known.insert(e.rel_path.clone()) } }
     } else { return }
     if s.picked is .Some(dir) && kind_of(dir) != .Some(.Dir) { s.picked = .None }
-    s.tree = .Some(FolderTree.scan(root))
+    s.tree = .Some(FolderTree.scan_keeping(root, s.picked.clone() ?? ""))
     let own = s.own_path()
     if s.tree is .Some(t) {
         for e in t.entries { if e.is_dir && !known.contains(e.rel_path) && own.after(e.full_path, "").is_none() { s.editor.view.fold_dir(e.rel_path) } }
@@ -1071,6 +1091,7 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
             s.handle(ev)
             more = Platform.next_event(mut ev, 0)
         }
+        Platform.follow_pointer(if s.editor.view.file_menu.open { 1 } else { 0 })
         s.tick(std.perf.now_ns())
         s.editor.render()
         let r = s.editor.view.caret_rect()

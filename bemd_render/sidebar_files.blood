@@ -1,39 +1,43 @@
 /// El explorador de archivos del panel lateral y la cabecera que comparte con el índice de títulos:
-/// las pestañas «Títulos», «Archivos» y «Buscar». Bajo la de «Archivos» van una fila con la carpeta abierta,
-/// otra con las acciones y, si hace falta, una pregunta que se contesta con el teclado.
+/// las pestañas «Títulos», «Archivos» y «Buscar». Bajo la de «Archivos» van una fila con la carpeta abierta y,
+/// si hace falta, una pregunta que se contesta con el teclado. Crear, renombrar y tirar está en `file_menu.blood`.
 ///
 /// Con las otras dos solo dibuja las pestañas, y deja en `body` el sitio del índice o el de la búsqueda.
 namespace bemd_render
 
-const TABS_HEIGHT: f32 = 32.0
+const TABS_HEIGHT: f32 = 40.0
 const TAB_UNDERLINE: f32 = 2.0
-/// Lo que ocupan las pestañas a 12,5 px en Adwaita Sans, medido con Pango. Un `OverlayLabel` no sabe
-/// centrarse a lo ancho, y aquí aún no se conoce la medida real.
-const OUTLINE_TAB_TEXT: f32 = 40.0
-const FILES_TAB_TEXT: f32 = 52.0
-const SEARCH_TAB_TEXT: f32 = 42.0
-/// Lo mismo para las acciones, a 11,5 px.
-const NEW_FILE_TEXT: f32 = 37.0
-const NEW_FOLDER_TEXT: f32 = 38.0
-const RENAME_TEXT: f32 = 38.0
-const TRASH_TEXT: f32 = 49.0
-const ACTIONS_HEIGHT: f32 = 26.0
-/// La pregunta: una línea con lo que se pide y otra con el campo.
-const PROMPT_LABEL_HEIGHT: f32 = 24.0
-const PROMPT_FIELD_HEIGHT: f32 = 28.0
+/// Lo que el subrayado deja libre a cada lado de su pestaña.
+const TAB_UNDERLINE_INSET: f32 = 16.0
+/// Entre las pestañas y el índice de títulos.
+const OUTLINE_TOP: f32 = 8.0
+const FOLDER_ROW_HEIGHT: f32 = 38.0
+/// El botón «Cambiar».
+const CHANGE_WIDTH: f32 = 64.0
+const CHANGE_HEIGHT: f32 = 24.0
+/// Margen exterior de «Cambiar» y de la pregunta.
+const PANEL_MARGIN: f32 = 12.0
+/// Aire entre la línea que cierra la cabecera y el árbol.
+const TREE_TOP: f32 = 6.0
+/// La pregunta: lo que se pide, el campo y la pista, en una tarjeta.
+const PROMPT_PAD: f32 = 12.0
+const PROMPT_TEXT_HEIGHT: f32 = 20.0
+const PROMPT_FIELD_HEIGHT: f32 = 32.0
 const PROMPT_GAP: f32 = 8.0
-/// Sitio de «Enter · Esc».
-const PROMPT_HINT_WIDTH: f32 = 64.0
-const FOLDER_ROW_HEIGHT: f32 = 28.0
-/// Sitio de «Cambiar».
-const FOLDER_CHANGE_WIDTH: f32 = 56.0
+/// Entre el borde del campo y lo que se escribe.
+const FIELD_PAD: f32 = 10.0
+/// Lo que la tarjeta de una fila deja libre a los lados, y arriba y abajo.
+const CARD_MARGIN: f32 = 6.0
+const CARD_GAP: f32 = 2.0
 /// Sitio de la flecha de una carpeta. Es un paso de sangría: su nombre queda a la altura de su contenido.
 const ARROW_WIDTH: f32 = SIDEBAR_STEP
+/// Los triángulos de la fuente son pequeños para su tamaño.
+const ARROW_SIZE: f32 = 20.0
 
 @derive(Copy, Eq, Show)
 pub enum SidebarTab { Outline, Files, Search }
 
-/// Lo que se pregunta bajo las acciones. `Enter` acepta y `Esc` cancela; las dos teclas son cosa de la app.
+/// Lo que se pregunta bajo la carpeta abierta. `Enter` acepta y `Esc` cancela; las dos teclas son cosa de la app.
 @derive(Copy, Eq, Show)
 pub enum SidebarPrompt {
     None
@@ -50,7 +54,7 @@ pub struct FileItem {
     pub is_dir: bool
     /// El archivo abierto.
     pub active: bool
-    /// La carpeta sobre la que actúan los botones, si no es el archivo abierto.
+    /// La carpeta que renombra `F2`, en vez del archivo abierto.
     pub picked: bool = false
 }
 
@@ -63,10 +67,6 @@ pub enum SidebarHit {
     TabFiles
     TabSearch
     OpenFolder
-    NewFile
-    NewFolder
-    RenameEntry
-    TrashEntry
     /// Posición en la lista que recibió `update`, contando lo que esconden las carpetas plegadas. También
     /// puede ser una carpeta.
     FileIndex { index: u64 }
@@ -83,6 +83,8 @@ pub struct FilesSidebar {
     /// Las carpetas plegadas, por su `dir_key`.
     pub collapsed: Set<str>
     pub prompt: SidebarPrompt
+    /// La fila sobre la que se abrió el menú, para marcarla.
+    pub aimed: Option<u64>
     /// Lo que se pide: «Nuevo archivo» o «¿Enviar a la papelera?».
     pub prompt_label: str
     /// Lo escrito hasta ahora o, en una confirmación, a qué afecta. En un `.Input` es `paint.labels()[0]`, para
@@ -91,8 +93,6 @@ pub struct FilesSidebar {
     priv tabs: Rect
     /// La fila de la carpeta, que se pulsa entera. Mide 0 fuera de la pestaña «Archivos».
     priv button: Rect
-    /// Las cuatro acciones. Mide 0 si no hay carpeta abierta: no habría dónde crear nada.
-    priv actions: Rect
     priv row: f32
     /// Posición en la lista de cada fila que no esconde una carpeta plegada.
     priv rows: Vec<u64>
@@ -104,7 +104,7 @@ pub struct FilesSidebar {
 pub fn FilesSidebar.new() -> FilesSidebar {
     FilesSidebar {
         tab: .Outline, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, body: Rect {}, collapsed: Set.new()
-        prompt: .None, prompt_label: "", prompt_text: "", tabs: Rect {}, button: Rect {}, actions: Rect {}
+        prompt: .None, prompt_label: "", prompt_text: "", tabs: Rect {}, button: Rect {}, aimed: .None
         row: 0.0, rows: [], scroll: 0.0, followed: .None
     }
 }
@@ -197,7 +197,6 @@ pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, it
     s.area = l.side
     s.body = Rect {}
     s.button = Rect {}
-    s.actions = Rect {}
     if s.area.w <= 0.0 || s.area.h <= 0.0 {
         s.followed = .None
         return
@@ -215,16 +214,18 @@ pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, it
     let y = s.tabs.y + s.tabs.h
     if !(s.tab is .Files) {
         s.header(inside, k)
-        s.body = below(a, y, s.row)
+        s.body = below(a, if s.tab is .Outline { y + std.f32.round(OUTLINE_TOP * k) } else { y }, s.row)
         return
     }
     // El primero: el cursor se dibuja detrás de la primera etiqueta.
-    let actions_h = if folder.is_empty() { 0.0 } else { std.f32.round(ACTIONS_HEIGHT * k) }
-    let asked = s.prompt_block(inside, y + std.f32.round(FOLDER_ROW_HEIGHT * k) + actions_h, k)
+    let end = y + std.f32.round(FOLDER_ROW_HEIGHT * k)
+    let margin = std.f32.round(PANEL_MARGIN * k)
+    let asked = s.prompt_block(inside, end + b + margin, k)
     s.header(inside, k)
     s.folder_row(folder, inside, y, k)
-    if actions_h > 0.0 { s.action_row(Rect { x: inside.x, y: y + s.button.h, w: inside.w, h: actions_h }, inside, k) }
-    s.body = below(a, y + s.button.h + actions_h + asked, s.row)
+    fill_in(mut s.paint, LINEA, Rect { x: inside.x, y: end, w: inside.w, h: b }, inside)
+    if asked > 0.0 { end += margin + asked }
+    s.body = below(a, end + b + std.f32.round(TREE_TOP * k), s.row)
     if s.body.h > 0.0 { s.list(Rect { w: inside.w, ..s.body }, items, k) }
 }
 
@@ -239,13 +240,14 @@ priv fn FilesSidebar.header(mut s: FilesSidebar, inside: Rect, k: f32) {
     let b = hairline(k)
     fill_in(mut s.paint, LINEA, Rect { y: s.tabs.y + s.tabs.h - b, h: b, ..s.tabs }, inside)
     let line = std.num.max(std.f32.round(TAB_UNDERLINE * k), 1.0)
-    let tabs = [("Títulos", OUTLINE_TAB_TEXT, SidebarTab.Outline), ("Archivos", FILES_TAB_TEXT, SidebarTab.Files), ("Buscar", SEARCH_TAB_TEXT, SidebarTab.Search)]
+    let inset = std.f32.round(TAB_UNDERLINE_INSET * k)
+    let tabs = [("Títulos", SidebarTab.Outline), ("Archivos", SidebarTab.Files), ("Buscar", SidebarTab.Search)]
     for i in 0..tabs.len() {
-        let (text, wide, tab) = tabs[i]
+        let (text, tab) = tabs[i]
         let on = s.tab == tab
         let r = cell(s.tabs, i, tabs.len())
-        add_centered(mut s.paint, text, wide * k, ui_para(12.5, if on { HUESO_VIVO } else { CENIZA }), Rect { h: r.h - line, ..r }, inside)
-        if on { fill_in(mut s.paint, CARMESI, Rect { y: r.y + r.h - line, h: line, ..r }, inside) }
+        add_label(mut s.paint, text, ui_para(12.5, if on { HUESO_VIVO } else { CENIZA }), .Center, Rect { h: r.h - line, ..r }, inside)
+        if on { fill_in(mut s.paint, CARMESI, Rect { x: r.x + inset, y: r.y + r.h - line, w: r.w - 2.0 * inset, h: line }, inside) }
     }
 }
 
@@ -262,52 +264,64 @@ priv fn cell_at(r: Rect, x: f32, n: u64) -> u64 {
     i
 }
 
-/// Un texto que mide `wide`, en el centro de `r`.
-priv fn add_centered(mut p: OverlayPaint, text: str, wide: f32, para: Para, r: Rect, clip: Rect) {
-    let x = r.x + std.f32.round((r.w - wide) / 2.0)
-    // Llega hasta el final de su sitio: con otra fuente más ancha, el texto no se corta.
-    add_label(mut p, text, para, .Start, Rect { x, w: r.x + r.w - x, ..r }, clip)
-}
-
-priv fn FilesSidebar.action_row(mut s: FilesSidebar, row: Rect, inside: Rect, k: f32) {
-    s.actions = row
-    let names = [("+ Arch", NEW_FILE_TEXT), ("+ Carp", NEW_FOLDER_TEXT), ("Renom", RENAME_TEXT), ("Papelera", TRASH_TEXT)]
-    for i in 0..names.len() {
-        let (text, wide) = names[i]
-        add_centered(mut s.paint, text, wide * k, ui_para(11.5, CENIZA), cell(row, i, names.len()), inside)
-    }
+/// Caja `color` con borde de 1 px.
+priv fn boxed(mut p: OverlayPaint, border: u32, color: u32, r: Rect, clip: Rect, k: f32) {
+    let b = hairline(k)
+    fill_in(mut p, border, r, clip)
+    fill_in(mut p, color, Rect { x: r.x + b, y: r.y + b, w: r.w - 2.0 * b, h: r.h - 2.0 * b }, clip)
 }
 
 /// La pregunta, desde `y`. Devuelve lo que ocupa a lo alto: 0 si no hay ninguna.
 priv fn FilesSidebar.prompt_block(mut s: FilesSidebar, inside: Rect, y: f32, k: f32) -> f32 {
     if s.prompt is .None { return 0.0 }
-    let inset = std.f32.round(INSET * k)
-    let hint = std.f32.round(PROMPT_HINT_WIDTH * k)
-    let top = Rect { x: inside.x + inset, y, w: inside.w - 2.0 * inset - hint, h: std.f32.round(PROMPT_LABEL_HEIGHT * k) }
-    let field = Rect { x: top.x, y: y + top.h, w: inside.w - 2.0 * inset, h: std.f32.round(PROMPT_FIELD_HEIGHT * k) }
+    let margin = std.f32.round(PANEL_MARGIN * k)
+    let pad = std.f32.round(PROMPT_PAD * k)
+    let gap = std.f32.round(PROMPT_GAP * k)
+    let text_h = std.f32.round(PROMPT_TEXT_HEIGHT * k)
+    let field_h = std.f32.round(PROMPT_FIELD_HEIGHT * k)
+    let card = Rect { x: inside.x + margin, y, w: inside.w - 2.0 * margin, h: 2.0 * (pad + text_h + gap) + field_h }
+    boxed(mut s.paint, COAGULO, SUPERFICIE, card, inside, k)
+    let top = Rect { x: card.x + pad, y: y + pad, w: card.w - 2.0 * pad, h: text_h }
+    let field = Rect { y: top.y + text_h + gap, h: field_h, ..top }
     if s.prompt is .Input {
-        let b = hairline(k)
-        let pad = std.f32.round(PROMPT_GAP * k)
-        fill_in(mut s.paint, COAGULO, field, inside)
-        fill_in(mut s.paint, SUPERFICIE, Rect { x: field.x + b, y: field.y + b, w: field.w - 2.0 * b, h: field.h - 2.0 * b }, inside)
+        boxed(mut s.paint, ARTERIAL, PANEL, field, inside, k)
+        let inset = std.f32.round(FIELD_PAD * k)
         // Se ve siempre el final, que es donde se escribe.
-        add_label(mut s.paint, s.prompt_text, ui_para(12.5, HUESO), .Tail, Rect { x: field.x + pad, w: field.w - 2.0 * pad, ..field }, inside)
+        add_label(mut s.paint, s.prompt_text, ui_para(13.0, HUESO), .Tail, Rect { x: field.x + inset, w: field.w - 2.0 * inset, ..field }, inside)
     } else {
-        add_label(mut s.paint, s.prompt_text, ui_para(12.5, HUESO_VIVO), .Start, field, inside)
+        add_label(mut s.paint, s.prompt_text, ui_para(13.0, HUESO_VIVO), .Start, field, inside)
     }
-    add_label(mut s.paint, s.prompt_label, ui_para(11.5, HUESO_MEDIO), .Start, top, inside)
-    add_label(mut s.paint, "Enter · Esc", ui_para(11.5, CENIZA), .End, Rect { x: top.x + top.w, w: hint, ..top }, inside)
-    top.h + field.h + std.f32.round(PROMPT_GAP * k)
+    add_label(mut s.paint, s.prompt_label, ui_para(12.0, HUESO_MEDIO), .Start, top, inside)
+    add_label(mut s.paint, "Enter · Esc", ui_para(11.5, CENIZA), .Start, Rect { y: field.y + field_h + gap, ..top }, inside)
+    card.h
 }
 
 /// El nombre de la carpeta abierta y, a la derecha, «Cambiar».
 priv fn FilesSidebar.folder_row(mut s: FilesSidebar, folder: str, inside: Rect, y: f32, k: f32) {
-    let inset = std.f32.round(INSET * k)
+    let inset = std.f32.round(SIDEBAR_INSET * k)
+    let margin = std.f32.round(PANEL_MARGIN * k)
     s.button = Rect { x: inside.x, y, w: inside.w, h: std.f32.round(FOLDER_ROW_HEIGHT * k) }
-    let change = std.f32.round(FOLDER_CHANGE_WIDTH * k)
-    let name = Rect { x: inside.x + inset, w: inside.w - 2.0 * inset - change, ..s.button }
-    if !folder.is_empty() { add_label(mut s.paint, folder, ui_para(12.5, HUESO), .Start, name, inside) }
-    add_label(mut s.paint, "Cambiar", ui_para(11.5, CENIZA), .End, Rect { x: name.x + name.w, w: change, ..s.button }, inside)
+    let w = std.f32.round(CHANGE_WIDTH * k)
+    let h = std.f32.round(CHANGE_HEIGHT * k)
+    let change = Rect { x: inside.x + inside.w - margin - w, y: y + std.f32.round((s.button.h - h) / 2.0), w, h }
+    let name = Rect { x: inside.x + inset, w: change.x - margin - inside.x - inset, ..s.button }
+    if !folder.is_empty() { add_label(mut s.paint, folder, Para { flags: BOLD, ..ui_para(13.0, HUESO) }, .Start, name, inside) }
+    boxed(mut s.paint, LINEA, SUPERFICIE, change, inside, k)
+    add_label(mut s.paint, "Cambiar", ui_para(11.5, CENIZA), .Center, change, inside)
+}
+
+/// La tarjeta de una fila, separada de los bordes del panel.
+priv fn card_of(row: Rect, k: f32) -> Rect {
+    let side = std.f32.round(CARD_MARGIN * k)
+    let gap = std.f32.round(CARD_GAP * k)
+    Rect { x: row.x + side, y: row.y + gap, w: row.w - 2.0 * side, h: row.h - 2.0 * gap }
+}
+
+/// La fila del título activo o del archivo abierto: tarjeta `seleccion` con una barra a la izquierda.
+priv fn active_card(mut p: OverlayPaint, row: Rect, clip: Rect, k: f32) {
+    let card = card_of(row, k)
+    fill_in(mut p, SELECCION, card, clip)
+    fill_in(mut p, ARTERIAL, Rect { w: std.f32.round(2.0 * k), ..card }, clip)
 }
 
 priv fn FilesSidebar.list(mut s: FilesSidebar, clip: Rect, items: [FileItem], k: f32) {
@@ -323,25 +337,31 @@ priv fn FilesSidebar.list(mut s: FilesSidebar, clip: Rect, items: [FileItem], k:
     }
     s.scroll_by(0.0)
 
-    let inset = std.f32.round(INSET * k)
+    let inset = std.f32.round(SIDEBAR_INSET * k)
     let arrow = std.f32.round(ARROW_WIDTH * k)
     let i = (s.scroll / s.row).to_u64()
     while i < s.rows.len() {
         let y = clip.y + i.to_f32() * s.row - s.scroll
         if y >= clip.y + clip.h { break }
         let f = items[s.rows[i]]
-        if f.active { fill_in(mut s.paint, SELECCION, Rect { y, h: s.row, ..clip }, clip) }
-        if f.picked { fill_in(mut s.paint, ARTERIAL, Rect { y, w: std.f32.round(2.0 * k), h: s.row, ..clip }, clip) }
+        // Una raya bajo la flecha de cada carpeta que la contiene.
+        for level in 0..f.depth.to_u64() {
+            let x = clip.x + inset + std.f32.round(level.to_f32() * SIDEBAR_STEP * k) + std.f32.round(arrow / 2.0)
+            if x >= clip.x + clip.w { break }
+            fill_in(mut s.paint, LINEA, Rect { x, y, w: hairline(k), h: s.row }, clip)
+        }
+        let row = Rect { y, h: s.row, ..clip }
+        if f.active { active_card(mut s.paint, row, clip, k) } else if f.picked || s.aimed == .Some(s.rows[i]) { boxed(mut s.paint, COAGULO, SUPERFICIE, card_of(row, k), clip, k) }
         let x = clip.x + inset + std.f32.round(f.depth.to_f32() * SIDEBAR_STEP * k)
         if f.is_dir {
             // Etiqueta aparte: tiene otro color, y el nombre se queda tal cual.
             let mark = if s.is_folded(items, s.rows[i]) { "▸" } else { "▾" }
-            add_label(mut s.paint, mark, ui_para(12.5, CARMESI), .Start, Rect { x, y, w: arrow, h: s.row }, clip)
+            add_label(mut s.paint, mark, ui_para(ARROW_SIZE, CARMESI), .Center, Rect { x, y, w: arrow, h: s.row }, clip)
             x += arrow
         }
         let band = Rect { x, y, w: std.num.max(clip.x + clip.w - inset - x, 0.0), h: s.row }
-        let color = if f.active { ARTERIAL } else if f.is_dir { CENIZA } else { HUESO_MEDIO }
-        add_label(mut s.paint, f.label, ui_para(12.5, color), .Start, band, clip)
+        let color = if f.active { HUESO_VIVO } else if f.is_dir { HUESO } else { HUESO_MEDIO }
+        add_label(mut s.paint, f.label, ui_para(12.5, color), .Start, band, up_to(band, clip))
         i += 1
     }
 }
@@ -351,6 +371,9 @@ priv fn FilesSidebar.row_of(s: FilesSidebar, at: u64) -> Option<u64> {
     for i in 0..s.rows.len() { if s.rows[i] == at { return .Some(i) } }
     .None
 }
+
+/// `clip` hasta donde acaba `band`: un texto que no cabe se corta en el margen, y no unos píxeles después.
+priv fn up_to(band: Rect, clip: Rect) -> Rect { Rect { w: std.num.max(band.x + band.w - clip.x, 0.0), ..clip } }
 
 /// Un rectángulo, sin lo que se salga de `clip`.
 priv fn fill_in(mut p: OverlayPaint, color: u32, r: Rect, clip: Rect) {
@@ -392,15 +415,14 @@ pub fn FilesSidebar.hit(s: FilesSidebar, x: f32, y: f32) -> SidebarHit {
         }
     }
     if contains(s.button, x, y) { return .OpenFolder }
-    if contains(s.actions, x, y) {
-        return match cell_at(s.actions, x, 4) {
-            0 => .NewFile
-            1 => .NewFolder
-            2 => .RenameEntry
-            _ => .TrashEntry
-        }
-    }
     if !(s.tab is .Files) || !contains(s.body, x, y) { return .None }
     let i = ((y - s.body.y + s.scroll) / s.row).to_u64()
     if i < s.rows.len() { .FileIndex(s.rows[i]) } else { .None }
+}
+
+/// Sobre qué se abre el menú con un clic derecho en un punto. `.None` fuera de la pestaña «Archivos», y sobre
+/// las propias pestañas.
+pub fn FilesSidebar.menu_target(s: FilesSidebar, x: f32, y: f32) -> Option<MenuTarget> {
+    if !(s.tab is .Files) || !contains(s.area, x, y) || contains(s.tabs, x, y) { return .None }
+    .Some(if s.hit(x, y) is .FileIndex(index) { .Row(index) } else { .Root })
 }

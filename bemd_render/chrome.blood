@@ -6,10 +6,10 @@
 namespace bemd_render
 
 pub const BOTTOM_BAR: f32 = 28.0
-pub const SIDEBAR: f32 = 248.0
+pub const SIDEBAR: f32 = 300.0
 pub const SCROLLBAR: f32 = 3.0
 /// Con una ventana más estrecha no cabe el índice.
-pub const NARROW: f32 = 860.0
+pub const NARROW: f32 = 900.0
 /// Un documento enorme no deja el pulgar tan pequeño que no se vea.
 const MIN_THUMB: f32 = 24.0
 const WORDS_PER_MINUTE: u64 = 220

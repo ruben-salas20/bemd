@@ -1,0 +1,77 @@
+namespace bemd_render
+
+priv fn menu_at(target: MenuTarget, x: f32, y: f32) -> FileMenu {
+    let m = FileMenu.new()
+    m.show(target, x, y)
+    m.update(ov_frame_of(1536.0, 960.0, 1.0))
+    m
+}
+
+test "el menú sale en el puntero, con la papelera aparte" {
+    let m = menu_at(.Row(3), 100.0, 200.0)
+    // Cuatro filas de 32, la separación de 9 y 6 px arriba y abajo.
+    assert m.area == Rect { x: 100.0, y: 200.0, w: 228.0, h: 149.0 }
+    assert ov_is_box(m.paint.draws[0], COAGULO, 100.0, 200.0, 228.0, 149.0) && ov_is_box(m.paint.draws[1], SUPERFICIE, 101.0, 201.0, 226.0, 147.0)
+    let line = painted(m.paint, LINEA)
+    assert line.len() == 1 && ov_is_box(line[0], LINEA, 106.0, 306.0, 216.0, 1.0)
+    let names = ["Nuevo archivo", "Nueva carpeta", "Renombrar", "F2", "Enviar a la papelera"]
+    assert m.paint.labels().len() == names.len()
+    for i in 0..names.len() { assert label_text(m.paint, i) == names[i] }
+    assert m.paint.labels()[0].para.color == HUESO && m.paint.labels()[4].para.color == MARCADOR
+    assert painted(m.paint, SELECCION).len() == 0
+}
+
+test "sobre la carpeta abierta solo se puede crear" {
+    let m = menu_at(.Root, 100.0, 200.0)
+    assert m.paint.labels().len() == 2 && m.area.h == 76.0 && painted(m.paint, LINEA).len() == 0
+    assert m.rename() is .None && m.open
+    m.step(false)
+    assert m.selected == .Some(1) && m.accept() == .Some(.NewFolder) && !m.open
+}
+
+test "el puntero marca su fila, y un clic la elige" {
+    for (y, command, at) in [(206.0f32, FileCommand.NewFile, 0u64), (238.0, .NewFolder, 1), (301.0, .Rename, 2), (311.0, .Trash, 3), (342.0, .Trash, 3)] {
+        let m = menu_at(.Row(0), 100.0, 200.0)
+        m.point(150.0, y)
+        assert m.selected == .Some(at)
+        m.update(ov_frame_of(1536.0, 960.0, 1.0))
+        assert painted(m.paint, SELECCION).len() == 1
+        assert m.click(150.0, y) == .Some(command) && !m.open && m.target == .Row(0)
+    }
+    // El borde y la separación no eligen ni cierran.
+    let m = menu_at(.Row(0), 100.0, 200.0)
+    for (x, y) in [(102.0f32, 220.0f32), (150.0, 202.0), (150.0, 305.0)] { assert m.click(x, y) is .None && m.open && m.selected is .None }
+    // Fuera, se cierra.
+    assert m.click(99.0, 220.0) is .None && !m.open
+    m.update(ov_frame_of(1536.0, 960.0, 1.0))
+    assert m.paint.draws.len() == 0 && m.paint.labels().len() == 0 && m.area.w == 0.0
+}
+
+test "las flechas recorren el menú y dan la vuelta" {
+    let m = menu_at(.Row(0), 100.0, 200.0)
+    assert m.accept() is .None && m.open
+    m.step(true)
+    assert m.selected == .Some(0)
+    m.step(false)
+    assert m.selected == .Some(3)
+    m.step(true)
+    assert m.selected == .Some(0)
+    assert m.rename() == .Some(.Rename) && !m.open
+}
+
+test "junto a un borde el menú se arrima sin salirse, y a escala 1.25 cae en píxeles enteros" {
+    for scale in [1.0f32, 1.25, 2.0] {
+        let l = ov_frame_of(1000.0 * scale, 600.0 * scale, scale)
+        for (x, y) in [(0.0f32, 0.0f32), (999.0, 599.0), (120.3, 590.7), (990.0, 40.0)] {
+            let m = FileMenu.new()
+            m.show(.Row(0), x * scale, y * scale)
+            // Antes de dibujarlo no se puede elegir nada.
+            m.point(x * scale + 20.0, y * scale + 20.0)
+            assert m.selected is .None
+            m.step(true)
+            m.update(l)
+            assert m.area.x >= 0.0 && m.area.y >= 0.0 && m.area.x + m.area.w <= l.width && m.area.y + m.area.h <= l.height
+            for d in m.paint.draws { assert whole_pixels(d) }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 /// La búsqueda, la paleta de títulos, el panel lateral, la revisión de cambios externos y la ayuda dentro de
 /// `View`: cuándo están abiertos, qué contienen y cómo se dibujan sobre el documento. Sus medidas están en
-/// `overlay.blood`, `sidebar_files.blood`, `diff_panel.blood` y `help.blood`.
+/// `overlay.blood`, `sidebar_files.blood`, `file_menu.blood`, `diff_panel.blood` y `help.blood`.
 namespace bemd_render
 
 /// Quién recibe lo que se teclea.
@@ -33,8 +33,6 @@ pub enum PanelHit {
     OpenFolder
     /// Una fila de la lista que recibió `set_files`.
     File { index: u64 }
-    /// Uno de los cuatro botones de la pestaña «Archivos».
-    FileAction { action: SidebarHit }
     /// La pestaña «Buscar», que ya es la que se ve.
     SearchTab
     /// Una fila de la lista que recibió `set_folder_found`.
@@ -68,6 +66,7 @@ priv struct Panels {
     unified: Vec<Label>
     index: Vec<Label>
     files: Vec<Label>
+    menu: Vec<Label>
     found: Vec<Label>
     diff: Vec<Label>
     help: Vec<Label>
@@ -379,13 +378,26 @@ pub fn View.hit_diff(v: View, x: f32, y: f32) -> DiffAction { v.diff.hit(x, y) }
 pub fn View.set_files(mut v: View, folder: str, move items: Vec<FileItem>) {
     v.files_folder = folder.clone()
     v.file_items = items
+    // Apuntaba a una fila de la lista anterior: ahora podría ser otro archivo.
+    v.file_menu.close()
 }
 
 pub fn View.side_tab(v: View) -> SidebarTab { v.files.tab }
 
 pub fn View.set_side_tab(mut v: View, tab: SidebarTab) { v.files.tab = tab }
 
-/// Pide un nombre bajo los botones de la pestaña «Archivos», que tiene que ser la que se ve. `text` ya sale escrito.
+/// Abre el menú de la pestaña «Archivos» en el punto de un clic derecho. Falso si ahí no hay menú, y entonces
+/// cierra el que hubiera.
+pub fn View.open_file_menu(mut v: View, x: f32, y: f32) -> bool {
+    v.file_menu.close()
+    if has_palette(v) || v.files_folder.is_empty() { return false }
+    let .Some(target) = v.files.menu_target(x, y) else { return false }
+    v.type_in_document()
+    v.file_menu.show(target, x, y)
+    true
+}
+
+/// Pide un nombre en la pestaña «Archivos», que tiene que ser la que se ve. `text` ya sale escrito.
 pub fn View.ask_file_name(mut v: View, label: str, text: str) {
     v.type_in_document()
     v.files.ask_name(label, text)
@@ -488,7 +500,6 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
             v.focused = .Folder
             return .SearchTab
         }
-        .NewFile | .NewFolder | .RenameEntry | .TrashEntry => { return .FileAction { action: v.files.hit(x, y) } }
         .OpenFolder => {
             v.close_file_prompt()
             return .OpenFolder
@@ -511,6 +522,8 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
 priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Painter } {
     let k = v.ui_scale
     let typing = v.typing()
+    if !(v.files.tab is .Files) || frame.side.w <= 0.0 { v.file_menu.close() }
+    v.files.aimed = if v.file_menu.open && v.file_menu.target is .Row(index) { .Some(index) } else { .None }
     v.files.update(frame, v.files_folder, v.file_items)
     let naming = typing == .FilePrompt && v.files.prompt is .Input
     if !emit_paint(v.files.paint, mut v.panels.files, mut v.atlas, mut v.cost, mut v.draws, k, naming) { return false }
@@ -532,6 +545,8 @@ priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Pa
     if !emit_paint(v.unified.paint, mut v.panels.unified, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Unified) { return false }
     v.diff.update(frame, v.hunks)
     if !emit_paint(v.diff.paint, mut v.panels.diff, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
+    v.file_menu.update(frame)
+    if !emit_paint(v.file_menu.paint, mut v.panels.menu, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
     // La última: su velo tapa todo lo demás.
     v.help.update(frame)
     emit_paint(v.help.paint, mut v.panels.help, mut v.atlas, mut v.cost, mut v.draws, k, false)

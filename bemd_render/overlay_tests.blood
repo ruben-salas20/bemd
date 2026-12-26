@@ -180,21 +180,27 @@ test "el índice ocupa el panel izquierdo, con sangría por nivel" {
     let hs = outline_of("# Uno\n\n## Dos\n\n###### Seis\n\n#\n")
     let s = Sidebar.new()
     s.update(ov_frame_of(1536.0, 960.0, 1.0), hs, .Some(1))
-    assert ov_is_box(s.paint.draws[0], PANEL, 0.0, 36.0, 248.0, 896.0)
-    assert ov_is_box(s.paint.draws[1], LINEA, 247.0, 36.0, 1.0, 896.0)
-    assert ov_is_box(s.paint.draws[2], ARTERIAL, 0.0, 64.0, 2.0, 28.0) && s.paint.draws.len() == 3
+    assert ov_is_box(s.paint.draws[0], PANEL, 0.0, 36.0, 300.0, 896.0)
+    assert ov_is_box(s.paint.draws[1], LINEA, 299.0, 36.0, 1.0, 896.0)
+    // La tarjeta del activo no toca los bordes ni las filas vecinas.
+    assert ov_is_box(s.paint.draws[2], SELECCION, 6.0, 70.0, 287.0, 28.0)
+    assert ov_is_box(s.paint.draws[3], ARTERIAL, 6.0, 70.0, 2.0, 28.0) && s.paint.draws.len() == 4
     let rows = s.paint.labels()
     assert rows.len() == 4
-    assert rows[0].band.x == 12.0 && rows[1].band.x == 24.0 && rows[2].band.x == 72.0
-    assert rows[0].para.color == CENIZA && rows[1].para.color == ARTERIAL && rows[2].para.color == CENIZA
+    assert rows[0].band.x == 14.0 && rows[1].band.x == 30.0 && rows[2].band.x == 94.0
+    assert rows[0].para.color == HUESO_VIVO && rows[1].para.color == HUESO_VIVO && rows[2].para.color == CENIZA
+    assert rows[0].para.flags == BOLD && rows[1].para.flags == 0 && rows[0].para.size > rows[1].para.size && rows[1].para.size > rows[2].para.size
     assert label_text(s.paint, 2) == "Seis" && label_text(s.paint, 3) == "sin título"
-    for r in rows { assert r.band.x + r.band.w == 236.0 }
+    for r in rows { assert r.band.x + r.band.w == 286.0 && r.clip.x + r.clip.w == 286.0 }
+    // Sin ser el activo, un H2 se apaga un poco.
+    s.update(ov_frame_of(1536.0, 960.0, 1.0), hs, .None)
+    assert s.paint.labels()[1].para.color == HUESO && painted(s.paint, SELECCION).len() == 0
 }
 
-test "el índice se oculta por debajo de 860 px lógicos y en modo zen" {
+test "el índice se oculta por debajo de 900 px lógicos y en modo zen" {
     let hs = many(3)
     let s = Sidebar.new()
-    for (width, scale, seen) in [(860.0f32, 1.0f32, true), (859.0, 1.0, false), (1075.0, 1.25, true), (1074.0, 1.25, false)] {
+    for (width, scale, seen) in [(900.0f32, 1.0f32, true), (899.0, 1.0, false), (1125.0, 1.25, true), (1124.0, 1.25, false)] {
         s.update(ov_frame_of(width, 600.0, scale), hs, .Some(0))
         assert (s.area.w > 0.0) == seen
         assert (s.paint.draws.len() > 0) == seen && (s.paint.labels().len() == 3) == seen
@@ -211,27 +217,27 @@ test "un clic en el índice da su título" {
     let s = Sidebar.new()
     assert s.hit_sidebar(0.0, 0.0) is .None
     s.update(ov_frame_of(1536.0, 960.0, 1.0), hs, .None)
-    // Las filas miden 28 px y empiezan bajo la barra superior.
+    // Las filas miden 32 px y empiezan bajo la barra superior.
     assert s.hit_sidebar(20.0, 35.0) is .None
     assert s.hit_sidebar(0.0, 36.0) == .Some(0)
-    assert s.hit_sidebar(20.0, 63.0) == .Some(0)
-    assert s.hit_sidebar(247.0, 64.0) == .Some(1)
-    assert s.hit_sidebar(20.0, 119.0) == .Some(2)
-    assert s.hit_sidebar(20.0, 120.0) is .None
-    assert s.hit_sidebar(248.0, 64.0) is .None
-    assert s.hit_sidebar(20.0, 64.0) is .Some(i) && hs[i].byte_offset == 15
+    assert s.hit_sidebar(20.0, 67.0) == .Some(0)
+    assert s.hit_sidebar(299.0, 68.0) == .Some(1)
+    assert s.hit_sidebar(20.0, 131.0) == .Some(2)
+    assert s.hit_sidebar(20.0, 132.0) is .None
+    assert s.hit_sidebar(300.0, 68.0) is .None
+    assert s.hit_sidebar(20.0, 68.0) is .Some(i) && hs[i].byte_offset == 15
 }
 
 test "un índice largo sigue al título activo y se desplaza sin salirse" {
     let hs = many(200)
-    let l = ov_frame_of(1000.0, 624.0, 1.0)
+    let l = ov_frame_of(1000.0, 704.0, 1.0)
     let s = Sidebar.new()
     s.update(l, hs, .Some(0))
-    // Caben 20 filas justas en 560 px.
+    // Caben 20 filas justas en 640 px.
     assert s.paint.labels().len() == 20
     s.update(l, hs, .Some(150))
     let mine = painted(s.paint, ARTERIAL)
-    assert mine.len() == 1 && mine[0].y >= 36.0 && mine[0].y + mine[0].h <= 596.0
+    assert mine.len() == 1 && mine[0].y >= 36.0 && mine[0].y + mine[0].h <= 676.0
     assert s.hit_sidebar(20.0, mine[0].y + 1.0) == .Some(150)
 
     // Con la rueda se puede mirar otra parte: no vuelve hasta que cambia el título.
@@ -240,7 +246,7 @@ test "un índice largo sigue al título activo y se desplaza sin salirse" {
     assert s.hit_sidebar(20.0, 40.0) == .Some(0) && painted(s.paint, ARTERIAL).len() == 0
     s.scroll_by(99999.0)
     s.update(l, hs, .Some(150))
-    assert s.hit_sidebar(20.0, 595.0) == .Some(199)
+    assert s.hit_sidebar(20.0, 675.0) == .Some(199)
 
     // Al acortarse el documento no queda desplazado de más.
     s.update(l, many(3), .Some(2))
@@ -250,23 +256,24 @@ test "un índice largo sigue al título activo y se desplaza sin salirse" {
 test "en un panel más bajo que una fila el índice sigue dibujando y se desplaza" {
     let hs = many(5)
     let s = Sidebar.new()
-    for h in [1.0f32, 10.0, 27.0, 28.0, 40.0] {
-        let l = ChromeLayout { side: Rect { x: 0.0, y: 100.0, w: 248.0, h }, ..ov_frame_of(1000.0, 624.0, 1.0) }
+    for h in [1.0f32, 10.0, 31.0, 32.0, 40.0] {
+        let l = ChromeLayout { side: Rect { x: 0.0, y: 100.0, w: 300.0, h }, ..ov_frame_of(1000.0, 624.0, 1.0) }
         for at in 0..5u64 {
             s.update(l, hs, .Some(at))
-            assert s.area.h == h && painted(s.paint, ARTERIAL).len() == 1
+            // La tarjeta deja 2 px por encima: en 1 px no se ve.
+            assert s.area.h == h && painted(s.paint, ARTERIAL).len() == if h > 2.0 { 1 } else { 0 }
             for d in s.paint.draws { assert d.h > 0.0 && d.y >= 100.0 && d.y + d.h <= 100.0 + h }
         }
         s.scroll_by(-99999.0)
         assert s.hit_sidebar(20.0, 100.0) == .Some(0)
-        s.scroll_by(28.0)
+        s.scroll_by(32.0)
         assert s.hit_sidebar(20.0, 100.0) == .Some(1)
         s.scroll_by(99999.0)
         assert s.hit_sidebar(20.0, 100.0 + h - 1.0) == .Some(4) && s.hit_sidebar(20.0, 100.0 + h) is .None
         s.update(l, hs, .None)
         assert s.hit_sidebar(20.0, 100.0 + h - 1.0) == .Some(4)
     }
-    s.update(ChromeLayout { side: Rect { w: 248.0 }, ..ov_frame_of(1000.0, 624.0, 1.0) }, hs, .Some(4))
+    s.update(ChromeLayout { side: Rect { w: 300.0 }, ..ov_frame_of(1000.0, 624.0, 1.0) }, hs, .Some(4))
     assert s.paint.draws.len() == 0 && s.area.w == 0.0
 }
 
@@ -275,16 +282,16 @@ test "una fila a medio salir se corta en el borde del índice" {
     let l = ov_frame_of(1000.0, 624.0, 1.0)
     let s = Sidebar.new()
     s.update(l, hs, .Some(0))
-    s.scroll_by(14.0)
+    s.scroll_by(16.0)
     s.update(l, hs, .Some(0))
-    assert s.paint.labels().len() == 21
+    assert s.paint.labels().len() == 18
     let bar = painted(s.paint, ARTERIAL)
-    assert bar.len() == 1 && ov_is_box(bar[0], ARTERIAL, 0.0, 36.0, 2.0, 14.0)
+    assert bar.len() == 1 && ov_is_box(bar[0], ARTERIAL, 6.0, 36.0, 2.0, 14.0)
     // La franja de 20 px va de 26 a 46: se ven los 10 últimos.
     let cut = s.paint.labels()[0].draw(strip_of(60, 20), 1.0)
     assert cut is .Some(d) && d.y == 36.0 && d.h == 10.0 && d.sy == 74.0 && d.page == 1
     for r in s.paint.labels() {
-        if r.draw(strip_of(900, 20), 1.0) is .Some(x) { assert x.y >= 36.0 && x.y + x.h <= 596.0 && x.x + x.w <= 247.0 }
+        if r.draw(strip_of(900, 20), 1.0) is .Some(x) { assert x.y >= 36.0 && x.y + x.h <= 596.0 && x.x + x.w <= 286.0 }
     }
 }
 

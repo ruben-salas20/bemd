@@ -5,14 +5,19 @@
 /// textos, y `View` los pinta.
 namespace bemd_render
 
-const QUERY_HEIGHT: f32 = 30.0
+const QUERY_HEIGHT: f32 = 34.0
 /// Alrededor de la caja de consulta.
-const QUERY_MARGIN: f32 = 8.0
-const STATUS_HEIGHT: f32 = 22.0
-const RESULT_ROW: f32 = 24.0
+const QUERY_MARGIN: f32 = 12.0
+const STATUS_HEIGHT: f32 = 26.0
+/// Entre la caja y el contador.
+const STATUS_GAP: f32 = 4.0
+const FILE_ROW: f32 = 30.0
+const RESULT_ROW: f32 = 28.0
+/// Lo que separa un archivo de los resultados del anterior, con una línea en medio. Forma parte de su cabecera.
+const FILE_GAP: f32 = 12.0
 /// Sitio del número de línea, y lo que lo separa de su texto.
 const LINE_NUMBER: f32 = 32.0
-const NUMBER_GAP: f32 = 8.0
+const NUMBER_GAP: f32 = 10.0
 /// Sitio de la cifra de coincidencias de un archivo.
 const FILE_COUNT: f32 = 32.0
 
@@ -48,8 +53,8 @@ pub struct SearchSidebar {
     pub area: Rect
     priv query_box: Rect
     priv list: Rect
-    priv row: f32
-    priv count: u64
+    /// Dónde empieza cada fila, contado desde la primera, y al final dónde acaba la última.
+    priv tops: Vec<f32>
     priv scroll: f32
     /// Al cambiar, la lista vuelve arriba.
     priv query: str
@@ -58,7 +63,7 @@ pub struct SearchSidebar {
 pub fn SearchSidebar.new() -> SearchSidebar {
     SearchSidebar {
         paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, query_box: Rect {}, list: Rect {}
-        row: 0.0, count: 0, scroll: 0.0, query: ""
+        tops: [0.0], scroll: 0.0, query: ""
     }
 }
 
@@ -70,14 +75,15 @@ pub fn SearchSidebar.update(mut s: SearchSidebar, body: Rect, scale: f32, query:
     s.area = Rect {}
     s.query_box = Rect {}
     s.list = Rect {}
-    s.row = std.f32.round(RESULT_ROW * scale)
-    s.count = rows.len()
+    s.tops.clear()
+    s.tops.push(0.0)
     if s.query != query {
         s.query = query.clone()
         s.scroll = 0.0
     }
     if body.w <= 0.0 || body.h <= 0.0 { return }
     s.area = body
+    s.place_rows(rows, scale)
 
     let b = hairline(scale)
     let inside = Rect { w: body.w - b, ..body }
@@ -92,10 +98,10 @@ pub fn SearchSidebar.update(mut s: SearchSidebar, body: Rect, scale: f32, query:
     let text = Rect { x: frame.x + margin, w: std.num.max(frame.w - 2.0 * margin, 0.0), ..frame }
     add_label(mut s.paint, query, ui_para(13.0, HUESO), .Tail, text, inside)
 
-    let status = Rect { x: frame.x, y: frame.y + frame.h + std.f32.round(margin / 2.0), w: frame.w, h: std.f32.round(STATUS_HEIGHT * scale) }
+    let status = Rect { x: frame.x, y: frame.y + frame.h + std.f32.round(STATUS_GAP * scale), w: frame.w, h: std.f32.round(STATUS_HEIGHT * scale) }
     add_label(mut s.paint, status_text(query, total_hits, truncated), ui_para(11.5, CENIZA), .Start, status, inside)
 
-    s.list = below(inside, status.y + status.h, s.row)
+    s.list = below(inside, status.y + status.h, std.f32.round(FILE_ROW * scale))
     if s.list.h <= 0.0 { return }
     s.scroll_by(0.0)
     s.result_rows(rows, scale)
@@ -109,6 +115,28 @@ priv fn status_text(query: str, total_hits: u64, truncated: bool) -> str {
     else { "$total_hits resultados" }
 }
 
+priv fn SearchSidebar.place_rows(mut s: SearchSidebar, rows: [SearchResultRow], k: f32) {
+    let file = std.f32.round(FILE_ROW * k)
+    let gap = std.f32.round(FILE_GAP * k)
+    let line = std.f32.round(RESULT_ROW * k)
+    let y: f32 = 0.0
+    for i in 0..rows.len() {
+        y += if !rows[i].is_file { line } else if i > 0 { gap + file } else { file }
+        s.tops.push(y)
+    }
+}
+
+/// La fila que hay a `y` píxeles de la primera, o cuántas hay si queda por debajo de la última.
+priv fn SearchSidebar.row_at(s: SearchSidebar, y: f32) -> u64 {
+    let low: u64 = 0
+    let high = s.tops.len() - 1
+    while low < high {
+        let mid = (low + high) / 2
+        if s.tops[mid + 1] <= y { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
 /// La parte de `r` que cae dentro de `clip`.
 priv fn visible(r: Rect, clip: Rect) -> Rect {
     let x = std.num.max(r.x, clip.x)
@@ -118,23 +146,26 @@ priv fn visible(r: Rect, clip: Rect) -> Rect {
 
 priv fn SearchSidebar.result_rows(mut s: SearchSidebar, rows: [SearchResultRow], k: f32) {
     let clip = s.list
-    let inset = std.f32.round(INSET * k)
+    let inset = std.f32.round(QUERY_MARGIN * k)
     let number = std.f32.round(LINE_NUMBER * k)
-    let gap = std.f32.round(NUMBER_GAP * k)
+    let space = std.f32.round(NUMBER_GAP * k)
     let count = std.f32.round(FILE_COUNT * k)
-    let i = (s.scroll / s.row).to_u64()
+    let b = hairline(k)
+    let i = s.row_at(s.scroll)
     while i < rows.len() {
-        let y = clip.y + i.to_f32() * s.row - s.scroll
+        let y = clip.y + s.tops[i] - s.scroll
         if y >= clip.y + clip.h { break }
-        let full = Rect { x: clip.x + inset, y, w: std.num.max(clip.w - 2.0 * inset, 0.0), h: s.row }
+        let gap = if rows[i].is_file && i > 0 { std.f32.round(FILE_GAP * k) } else { 0.0 }
+        if gap > 0.0 { fill_in(mut s.paint, LINEA, Rect { x: clip.x + inset, y: y + std.f32.round((gap - b) / 2.0), w: clip.w - 2.0 * inset, h: b }, clip) }
+        let full = Rect { x: clip.x + inset, y: y + gap, w: std.num.max(clip.w - 2.0 * inset, 0.0), h: s.tops[i + 1] - s.tops[i] - gap }
         if rows[i].is_file {
             // Pierde el principio: el nombre del archivo está al final de la ruta.
             add_label(mut s.paint, rows[i].label, ui_para(12.5, HUESO), .Tail, Rect { w: std.num.max(full.w - count, 0.0), ..full }, clip)
             add_label(mut s.paint, rows[i].detail, ui_para(11.5, CENIZA), .End, Rect { x: full.x + full.w - count, w: count, ..full }, clip)
         } else {
             add_label(mut s.paint, "${rows[i].line}", ui_para(11.5, CARMESI), .End, Rect { w: number, ..full }, clip)
-            let text = Rect { x: full.x + number + gap, w: std.num.max(full.w - number - gap, 0.0), ..full }
-            add_label(mut s.paint, rows[i].label, ui_para(12.0, HUESO_MEDIO), .Start, text, clip)
+            let text = Rect { x: full.x + number + space, w: std.num.max(full.w - number - space, 0.0), ..full }
+            add_label(mut s.paint, rows[i].label, ui_para(12.0, HUESO_MEDIO), .Start, text, up_to(text, clip))
         }
         i += 1
     }
@@ -142,12 +173,12 @@ priv fn SearchSidebar.result_rows(mut s: SearchSidebar, rows: [SearchResultRow],
 
 /// Desplaza la lista sin salirse de ella.
 pub fn SearchSidebar.scroll_by(mut s: SearchSidebar, dy: f32) {
-    s.scroll = std.f32.round(std.num.clamp(s.scroll + dy, 0.0, std.num.max(s.count.to_f32() * s.row - s.list.h, 0.0)))
+    s.scroll = std.f32.round(std.num.clamp(s.scroll + dy, 0.0, std.num.max(s.tops[s.tops.len() - 1] - s.list.h, 0.0)))
 }
 
 pub fn SearchSidebar.hit(s: SearchSidebar, x: f32, y: f32) -> SearchSidebarHit {
     if contains(s.query_box, x, y) { return .QueryBox }
     if !contains(s.list, x, y) { return .None }
-    let i = ((y - s.list.y + s.scroll) / s.row).to_u64()
-    if i < s.count { .ResultRow(i) } else { .None }
+    let i = s.row_at(y - s.list.y + s.scroll)
+    if i + 1 < s.tops.len() { .ResultRow(i) } else { .None }
 }

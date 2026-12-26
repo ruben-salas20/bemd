@@ -62,8 +62,8 @@ pub enum SideRequest {
     /// Los botones «Abrir» y «Guardar» de la barra superior.
     OpenFile
     Save
-    /// Un botón de la pestaña «Archivos».
-    FileAction { action: bemd_render.SidebarHit }
+    /// Lo elegido en el menú de clic derecho de la pestaña «Archivos».
+    FileCommand { command: bemd_render.FileCommand, on: bemd_render.MenuTarget }
     /// Se aceptó la pregunta del panel de archivos.
     AcceptPrompt
     /// Hay que buscar en la carpeta lo que está escrito.
@@ -375,6 +375,7 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
     }
     if e.view.help.open && e.help_takes(ev) { return }
     if e.view.diff_open() && !e.view.help.open && e.diff_takes(ev) { return }
+    if e.view.file_menu.open && e.menu_takes(ev) { return }
     match ev.kind {
         EV_TEXT if e.view.typing() != .Document => {
             e.take_text(ev)
@@ -410,6 +411,7 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
             if e.edits != edits && (cuts || ev.key == KEY_ENTER) && r.h > 0.0 { e.splash(r.x, r.y + r.h * 0.5) }
         }
         EV_MOUSE_DOWN => { e.press(ev) }
+        EV_MOUSE_RIGHT => { if e.view.open_file_menu(ev.x, ev.y) { e.leave_text() } }
         EV_MOUSE_MOVE => {
             e.pointer = (ev.x, ev.y)
             e.drag_to(ev)
@@ -464,6 +466,42 @@ priv fn Editor.help_takes(mut e: Editor, ev: Event) -> bool {
         _ => { return false }
     }
     true
+}
+
+/// Lo mismo con el menú de la pestaña «Archivos» abierto. Otro clic derecho lo abre en su sitio nuevo.
+priv fn Editor.menu_takes(mut e: Editor, ev: Event) -> bool {
+    match ev.kind {
+        EV_KEY => {
+            if (ev.mods & MOD_CTRL) != 0 && ev.key == 'q' || is_help_key(ev) {
+                e.view.file_menu.close()
+                return false
+            }
+            match ev.key {
+                KEY_ESCAPE => { e.view.file_menu.close() }
+                KEY_UP => { e.view.file_menu.step(false) }
+                KEY_DOWN => { e.view.file_menu.step(true) }
+                KEY_ENTER if ev.repeat == 0 => { e.take_command(e.view.file_menu.accept()) }
+                KEY_F2 if ev.repeat == 0 => { e.take_command(e.view.file_menu.rename()) }
+                _ => {}
+            }
+        }
+        EV_TEXT | EV_PREEDIT | EV_WHEEL => {}
+        EV_MOUSE_DOWN => {
+            // El segundo clic de un doble clic no es para lo que había debajo.
+            e.on_panel = true
+            e.take_command(e.view.file_menu.click(ev.x, ev.y))
+        }
+        EV_MOUSE_MOVE => {
+            e.pointer = (ev.x, ev.y)
+            e.view.file_menu.point(ev.x, ev.y)
+        }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn Editor.take_command(mut e: Editor, command: Option<bemd_render.FileCommand>) {
+    if command is .Some(c) { e.asked = .FileCommand { command: c, on: e.view.file_menu.target } }
 }
 
 /// Lo mismo con la revisión de cambios externos abierta. Deshacer sigue funcionando: es la vuelta atrás de
@@ -909,10 +947,6 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         }
         .File { index } => {
             e.asked = .Open(index)
-            return
-        }
-        .FileAction { action } => {
-            e.asked = .FileAction { action }
             return
         }
         .SearchTab => {

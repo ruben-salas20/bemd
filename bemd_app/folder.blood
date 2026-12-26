@@ -44,7 +44,10 @@ priv struct Found {
 ///
 /// Va por niveles: si se alcanza un límite, falta lo más profundo y no lo que está a la vista en la
 /// raíz. Sigue los enlaces simbólicos, porque es habitual enlazar carpetas de skills.
-pub fn FolderTree.scan(root: str) -> FolderTree needs { std.sys.Fs } {
+pub fn FolderTree.scan(root: str) -> FolderTree needs { std.sys.Fs } { FolderTree.scan_keeping(root, "") }
+
+/// Como `scan`, pero la carpeta `kept` sale aunque no tenga ningún Markdown: así se ve la recién creada.
+pub fn FolderTree.scan_keeping(root: str, kept: str) -> FolderTree needs { std.sys.Fs } {
     let found: Vec<Found> = []
     let top: Vec<u64> = []
     let shown: u64 = 0
@@ -60,6 +63,14 @@ pub fn FolderTree.scan(root: str) -> FolderTree needs { std.sys.Fs } {
             found[i].children = children
         }
         i += 1
+    }
+    for i in 0..found.len() {
+        if !found[i].is_dir || found[i].shown || std.path.join(root, found[i].rel_path) != kept { continue }
+        let up: Option<u64> = .Some(i)
+        while up is .Some(at) {
+            found[at].shown = true
+            up = found[at].parent
+        }
     }
     let tree = FolderTree { root: root.clone(), entries: [] }
     emit_folder(root, found, top, mut tree.entries)

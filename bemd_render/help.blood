@@ -6,6 +6,8 @@ namespace bemd_render
 
 /// `VACIO` al 72 %: el documento se adivina detrás.
 const VELO: u32 = VACIO - 0xff + 0xb8
+/// Con una ventana más estrecha no caben dos columnas.
+const HELP_NARROW: f32 = 860.0
 /// Ancho con dos columnas y con una.
 const HELP_WIDE: f32 = 720.0
 const HELP_SLIM: f32 = 420.0
@@ -24,13 +26,14 @@ priv struct Shortcut {
     action: str
 }
 
-const FILE_SHORTCUTS: [Shortcut; 8] = [
+const FILE_SHORTCUTS: [Shortcut; 9] = [
     Shortcut { keys: "Ctrl+P", action: "Abrir archivo" }
     Shortcut { keys: "Ctrl+Shift+P", action: "Abrir carpeta" }
     Shortcut { keys: "Ctrl+N", action: "Nuevo" }
     Shortcut { keys: "Ctrl+S", action: "Guardar" }
     Shortcut { keys: "Ctrl+Shift+S", action: "Guardar como" }
     Shortcut { keys: "F2", action: "Renombrar" }
+    Shortcut { keys: "Clic derecho", action: "Crear, renombrar o tirar archivos" }
     Shortcut { keys: "Alt+V", action: "Revisar cambios externos" }
     Shortcut { keys: "Ctrl+Q", action: "Cerrar" }
 ]
@@ -92,14 +95,14 @@ pub fn HelpModal.hit_inside(h: HelpModal, x: f32, y: f32) -> bool { h.open && co
 /// Desplaza los grupos si la ventana es tan baja que no caben. El título no se mueve.
 pub fn HelpModal.scroll_by(mut h: HelpModal, dy: f32) { h.scroll = std.f32.round(std.num.clamp(h.scroll + dy, 0.0, h.hidden)) }
 
-/// Dos columnas, o una por debajo de `NARROW`.
+/// Dos columnas, o una por debajo de `HELP_NARROW`.
 pub fn HelpModal.update(mut h: HelpModal, l: ChromeLayout) {
     h.paint.draws.clear()
     h.paint.used = 0
     h.area = Rect {}
     if !h.open { return }
     let k = l.scale
-    let wide = l.width / k >= NARROW
+    let wide = l.width / k >= HELP_NARROW
     let margin = std.f32.round(MARGIN * k)
     let pad = std.f32.round(HELP_PAD * k)
     let head = std.f32.round(HELP_HEAD * k)

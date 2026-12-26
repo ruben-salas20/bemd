@@ -308,6 +308,8 @@ pub struct View {
     priv sidebar: Sidebar
     /// La cabecera del panel lateral y su pestaña «Archivos».
     priv files: FilesSidebar
+    /// El menú de clic derecho de la pestaña «Archivos».
+    pub file_menu: FileMenu
     priv files_folder: str
     priv file_items: Vec<FileItem>
     /// La pestaña «Buscar», con lo escrito y lo que encontró la app.
@@ -405,10 +407,10 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         folder: "", pictures: [], targets: [], image_fragments: Fragments.new()
         focused: .Document, search: bemd_core.SearchState.new(), search_bar: SearchBar.new(), unsearched: false, found_now: 1
         palette: Palette.new(), unified: UnifiedPalette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
-        files: FilesSidebar.new(), files_folder: "", file_items: [], folder_search: SearchSidebar.new(), folder_query: "", folder_found: FolderFound.new(), help: HelpModal.new()
+        files: FilesSidebar.new(), file_menu: FileMenu.new(), files_folder: "", file_items: [], folder_search: SearchSidebar.new(), folder_query: "", folder_found: FolderFound.new(), help: HelpModal.new()
         diff: DiffPanel.new(), hunks: [], fold: FoldState.new(), spots: [], spots_stale: true, refold: false, unveiled: .None, tucked: .None, copying: false
         captions: [], covers: [], veils: [], cards: []
-        panels: Panels { search: [], palette: [], unified: [], index: [], files: [], found: [], diff: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
+        panels: Panels { search: [], palette: [], unified: [], index: [], files: [], menu: [], found: [], diff: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
     }
 }
 

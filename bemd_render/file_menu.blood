@@ -1,0 +1,161 @@
+/// El menú de clic derecho de la pestaña «Archivos»: crear, renombrar y tirar lo que hay bajo el puntero.
+///
+/// Decide rectángulos y textos, y `View` los pinta. Lo elegido lo hace la app, que es quien toca el disco.
+namespace bemd_render
+
+const MENU_WIDTH: f32 = 228.0
+const MENU_ROW: f32 = 32.0
+/// Aire por encima de la primera fila y por debajo de la última.
+const MENU_PAD: f32 = 6.0
+/// La línea que aparta «Enviar a la papelera», con su aire.
+const MENU_BREAK: f32 = 9.0
+/// Desde el borde del menú hasta el texto.
+const MENU_INSET: f32 = 18.0
+/// Sitio de la tecla, a la derecha.
+const MENU_KEYS: f32 = 32.0
+
+@derive(Copy, Eq, Show)
+pub enum FileCommand { NewFile, NewFolder, Rename, Trash }
+
+/// Sobre qué se abrió el menú.
+@derive(Copy, Eq, Show)
+pub enum MenuTarget {
+    /// La carpeta abierta: el espacio vacío bajo la lista, o su nombre.
+    Root
+    /// Una fila de la lista que recibió `View.set_files`.
+    Row { index: u64 }
+}
+
+/// Las dos primeras valen también para la raíz, que ni se renombra ni se tira desde aquí.
+const MENU: [FileCommand; 4] = [.NewFile, .NewFolder, .Rename, .Trash]
+const ROOT_COMMANDS: u64 = 2
+
+pub struct FileMenu {
+    pub open: bool
+    /// Las filas y, detrás de «Renombrar», su tecla.
+    pub paint: OverlayPaint
+    /// Mide 0 si está cerrado.
+    pub area: Rect
+    /// Sigue valiendo tras elegir algo, que cierra el menú.
+    pub target: MenuTarget
+    /// La fila bajo el puntero o la elegida con las flechas.
+    pub selected: Option<u64>
+    /// Dónde se hizo clic.
+    priv at: (f32, f32)
+    priv scale: f32
+}
+
+pub fn FileMenu.new() -> FileMenu {
+    FileMenu { open: false, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, target: .Root, selected: .None, at: (0.0, 0.0), scale: 1.0 }
+}
+
+pub fn FileMenu.show(mut m: FileMenu, target: MenuTarget, x: f32, y: f32) {
+    m.open = true
+    m.target = target
+    m.selected = .None
+    m.at = (x, y)
+    // Hasta el próximo fotograma no se sabe dónde cae cada fila.
+    m.area = Rect {}
+}
+
+pub fn FileMenu.close(mut m: FileMenu) {
+    m.open = false
+    m.area = Rect {}
+}
+
+priv fn FileMenu.count(m: FileMenu) -> u64 { if m.target is .Root { ROOT_COMMANDS } else { MENU.len() } }
+
+/// El menú sale con la esquina en el puntero. Si no cabe, se arrima al borde de la ventana.
+pub fn FileMenu.update(mut m: FileMenu, l: ChromeLayout) {
+    m.paint.draws.clear()
+    m.paint.used = 0
+    m.area = Rect {}
+    if !m.open { return }
+    let k = l.scale
+    m.scale = k
+    let margin = std.f32.round(CARD_MARGIN * k)
+    let n = m.count()
+    let w = std.f32.round(MENU_WIDTH * k)
+    let h = 2.0 * std.f32.round(MENU_PAD * k) + n.to_f32() * std.f32.round(MENU_ROW * k) + (if n == MENU.len() { std.f32.round(MENU_BREAK * k) } else { 0.0 })
+    let x = std.num.max(std.num.min(std.f32.round(m.at.0), l.width - margin - w), 0.0)
+    let y = std.num.max(std.num.min(std.f32.round(m.at.1), l.height - margin - h), 0.0)
+    m.area = Rect { x, y, w, h }
+    boxed(mut m.paint, COAGULO, SUPERFICIE, m.area, m.area, k)
+
+    let inset = std.f32.round(MENU_INSET * k)
+    let keys = std.f32.round(MENU_KEYS * k)
+    for i in 0..n {
+        let row = m.row(i)
+        let on = m.selected == .Some(i)
+        if MENU[i] is .Trash {
+            let b = hairline(k)
+            let gap = std.f32.round(MENU_BREAK * k)
+            fill_in(mut m.paint, LINEA, Rect { x: row.x, y: row.y - gap + std.f32.round((gap - b) / 2.0), w: row.w, h: b }, m.area)
+        }
+        if on { fill_in(mut m.paint, SELECCION, row, m.area) }
+        let color = if MENU[i] is .Trash { if on { ARTERIAL } else { MARCADOR } } else if on { HUESO_VIVO } else { HUESO }
+        let band = Rect { x: x + inset, w: w - 2.0 * inset - keys, ..row }
+        add_label(mut m.paint, command_text(MENU[i]), ui_para(12.5, color), .Start, band, m.area)
+        if MENU[i] is .Rename { add_label(mut m.paint, "F2", ui_para(11.5, CENIZA), .End, Rect { x: band.x + band.w, w: keys, ..row }, m.area) }
+    }
+}
+
+priv fn command_text(command: FileCommand) -> str {
+    match command {
+        .NewFile => "Nuevo archivo"
+        .NewFolder => "Nueva carpeta"
+        .Rename => "Renombrar"
+        .Trash => "Enviar a la papelera"
+    }
+}
+
+/// La fila `i`, separada de los bordes como las tarjetas del panel.
+priv fn FileMenu.row(m: FileMenu, i: u64) -> Rect {
+    let k = m.scale
+    let side = std.f32.round(CARD_MARGIN * k)
+    let h = std.f32.round(MENU_ROW * k)
+    let skip = if MENU[i] is .Trash { std.f32.round(MENU_BREAK * k) } else { 0.0 }
+    Rect { x: m.area.x + side, y: m.area.y + std.f32.round(MENU_PAD * k) + i.to_f32() * h + skip, w: m.area.w - 2.0 * side, h }
+}
+
+priv fn FileMenu.row_at(m: FileMenu, x: f32, y: f32) -> Option<u64> {
+    if !m.open || !contains(m.area, x, y) { return .None }
+    for i in 0..m.count() { if contains(m.row(i), x, y) { return .Some(i) } }
+    .None
+}
+
+/// El puntero está en `(x, y)`: marca su fila.
+pub fn FileMenu.point(mut m: FileMenu, x: f32, y: f32) { m.selected = m.row_at(x, y) }
+
+/// Las flechas dan la vuelta en los extremos.
+pub fn FileMenu.step(mut m: FileMenu, down: bool) {
+    let n = m.count()
+    m.selected = .Some(match m.selected {
+        .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n }
+        .None => if down { 0 } else { n - 1 }
+    })
+}
+
+/// Elige la fila marcada, y cierra el menú. Sin ninguna marcada no hace nada.
+pub fn FileMenu.accept(mut m: FileMenu) -> Option<FileCommand> {
+    let .Some(i) = m.selected else { return .None }
+    m.close()
+    .Some(MENU[i])
+}
+
+/// `F2` con el menú abierto renombra lo que hay debajo, como dice su fila. En la raíz no hace nada.
+pub fn FileMenu.rename(mut m: FileMenu) -> Option<FileCommand> {
+    if m.target is .Root { return .None }
+    m.close()
+    .Some(.Rename)
+}
+
+/// Un clic en una fila la elige; fuera del menú, lo cierra; entre dos filas no hace nada.
+pub fn FileMenu.click(mut m: FileMenu, x: f32, y: f32) -> Option<FileCommand> {
+    if !contains(m.area, x, y) {
+        m.close()
+        return .None
+    }
+    m.point(x, y)
+    m.accept()
+}

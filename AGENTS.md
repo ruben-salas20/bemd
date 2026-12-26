@@ -33,7 +33,7 @@ Blood cambia entre versiones sin mantener compatibilidad. Trabaja con la 0.0.20,
 | La revisión de cambios externos | `bemd_core/diff.blood`, `bemd_render/diff_panel.blood` |
 | El plegado | `bemd_core/fold.blood`, `bemd_render/folds.blood`, `bemd_render/fold_ui.blood` |
 | Buscar en la carpeta | `bemd_core/folder_search.blood`, `bemd_app/folder_search_io.blood`, `bemd_render/sidebar_search.blood` |
-| Crear, renombrar o tirar | `bemd_app/file_ops.blood`, `bemd_render/sidebar_files.blood` |
+| Crear, renombrar o tirar | `bemd_app/file_ops.blood`, `bemd_render/file_menu.blood` (el menú de clic derecho) |
 | La paleta `Ctrl+T` | `bemd_render/unified_palette.blood` |
 | Un color | `bemd_render/theme.blood`, el único sitio con colores |
 | Un tamaño o un margen | `bemd_render/style.blood` |

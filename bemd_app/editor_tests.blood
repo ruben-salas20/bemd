@@ -1336,6 +1336,23 @@ priv fn click_side(mut s: Session, text: str) needs { Platform, bemd_render.Shap
     s.editor.render()
 }
 
+/// Clic derecho en la fila `on` del panel, o en el hueco de abajo si está vacío, y clic en `command`.
+priv fn choose_in_menu(mut s: Session, on: str, command: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc, std.test.Asserts } {
+    s.editor.render()
+    let area = s.editor.view.files.area
+    let (x, y) = if on.is_empty() { (area.x + 60.0, area.y + area.h - 20.0) } else { label_center(s.editor.view.files.paint, on) }
+    assert x > 0.0
+    s.handle(Event { kind: EV_MOUSE_RIGHT, x, y, clicks: 1 })
+    s.editor.render()
+    assert s.editor.view.file_menu.open
+    let (cx, cy) = label_center(s.editor.view.file_menu.paint, command)
+    assert cx > 0.0
+    s.handle(Event { kind: EV_MOUSE_DOWN, x: cx, y: cy, clicks: 1 })
+    s.handle(Event { kind: EV_MOUSE_UP, x: cx, y: cy, clicks: 1 })
+    s.editor.render()
+    assert !s.editor.view.file_menu.open
+}
+
 test "Ctrl+Shift+P abre una carpeta en el panel lateral, y pulsar un archivo lo abre sin perder cambios" {
     provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
         assert Platform.open("carpeta", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
@@ -2702,7 +2719,7 @@ test "crear, renombrar y tirar a la papelera desde el panel de archivos" {
             click_side(mut s, "a.md")
 
             // Un nombre imposible o repetido deja la pregunta abierta para corregirlo.
-            click_side(mut s, "+ Arch")
+            choose_in_menu(mut s, "a.md", "Nuevo archivo")
             assert s.editor.view.typing() == .FilePrompt && s.editor.view.files.prompt_label == "Nuevo archivo"
             push(mut s, EV_KEY, KEY_ENTER, 0, "")
             assert s.editor.view.chrome.notice == "Escribe un nombre."
@@ -2718,16 +2735,17 @@ test "crear, renombrar y tirar a la papelera desde el panel de archivos" {
             assert s.editor.view.files.is_collapsed("guías") && s.editor.view.files.is_collapsed("otra")
 
             // Esc no crea nada.
-            click_side(mut s, "+ Carp")
+            choose_in_menu(mut s, "", "Nueva carpeta")
             type_text(mut s, "no")
             push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
             assert s.editor.view.typing() == .Document && kind_of(dir.join("no")?).is_none() && content(s) == ""
-            // Una carpeta nueva es donde se crea lo siguiente.
-            click_side(mut s, "+ Carp")
+            choose_in_menu(mut s, "", "Nueva carpeta")
+            assert s.editor.view.files.prompt_label == "Nueva carpeta"
             type_text(mut s, "nueva")
             push(mut s, EV_KEY, KEY_ENTER, 0, "")
             assert kind_of(dir.join("nueva")?) == .Some(.Dir) && s.editor.view.chrome.notice.starts_with("Carpeta «nueva» creada")
-            click_side(mut s, "+ Arch")
+            // Aún vacía ya sale en la lista: si no, no habría dónde hacer clic para crear dentro.
+            choose_in_menu(mut s, "nueva", "Nuevo archivo")
             assert s.editor.view.files.prompt_label == "Nuevo archivo en nueva"
             type_text(mut s, "dentro")
             push(mut s, EV_KEY, KEY_ENTER, 0, "")
@@ -2763,13 +2781,12 @@ test "crear, renombrar y tirar a la papelera desde el panel de archivos" {
             assert s.editor.path == .Some(dir.join("nueva2/hondo.md")?) && s.editor.view.folder == dir.join("nueva2")?
 
             // A la papelera: Esc no hace nada, y tirar otro archivo no cambia el documento.
-            click_side(mut s, "otra")
-            click_side(mut s, "Papelera")
-            assert s.editor.view.files.prompt is .Confirm && s.editor.view.files.prompt_text == "otra"
+            choose_in_menu(mut s, "otra", "Enviar a la papelera")
+            assert s.editor.view.files.prompt is .Confirm && s.editor.view.files.prompt_label == "¿Enviar la carpeta a la papelera?" && s.editor.view.files.prompt_text == "otra"
             type_text(mut s, "x")
             push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
             assert kind_of(dir.join("otra")?) == .Some(.Dir) && content(s) == "ajeno"
-            click_side(mut s, "Papelera")
+            choose_in_menu(mut s, "otra", "Enviar a la papelera")
             push(mut s, EV_KEY, KEY_ENTER, 0, "")
             assert kind_of(dir.join("otra")?).is_none() && holds(trash.join("Trash/files/otra/o.md")?, "otra")? && content(s) == "ajeno"
             assert s.editor.view.chrome.notice == "«otra» está en la papelera."
@@ -2777,18 +2794,112 @@ test "crear, renombrar y tirar a la papelera desde el panel de archivos" {
             // El abierto con cambios: el texto se queda, sin archivo.
             push(mut s, EV_TEXT, 0, 0, "mío ")
             let text = content(s)
-            click_side(mut s, "Papelera")
+            choose_in_menu(mut s, "hondo.md", "Enviar a la papelera")
             push(mut s, EV_KEY, KEY_ENTER, 0, "")
             assert s.editor.path.is_none() && content(s) == text && s.editor.at_risk() && holds(trash.join("Trash/files/hondo.md")?, "ajeno")?
             push(mut s, EV_KEY, 'n', MOD_CTRL, "")
             push(mut s, EV_KEY, 'd', MOD_ALT, "")
             // Y sin cambios, queda uno en blanco.
             click_side(mut s, "a.md")
-            click_side(mut s, "Papelera")
+            choose_in_menu(mut s, "a.md", "Enviar a la papelera")
             push(mut s, EV_KEY, KEY_ENTER, 0, "")
             assert s.editor.path.is_none() && content(s) == "" && !s.editor.at_risk() && kind_of(file).is_none()
             assert s.state.last_file.is_none() && !s.state.recent_files.contains(file)
         }
+        Platform.close()
+    }
+}
+
+test "el menú de clic derecho actúa sobre lo que hay debajo, y Esc o un clic fuera lo cierran" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("menú", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("sub")?)?
+        let file = dir.join("a.md")?
+        put(file, "uno dos")?
+        put(dir.join("b.md")?, "b")?
+        put(dir.join("sub/s.md")?, "s")?
+        let s = Session.new("uno dos", .Some(file.clone()), .None)
+        // Fuera de la pestaña «Archivos» el botón derecho no hace nada.
+        s.handle(Event { kind: EV_MOUSE_RIGHT, x: 700.0, y: 300.0, clicks: 1 })
+        assert !s.editor.view.file_menu.open
+        push(mut s, EV_KEY, 'o', MOD_CTRL | MOD_SHIFT, "")
+        click_side(mut s, "Archivos")
+        let (x, y) = label_center(s.editor.view.files.paint, "b.md")
+
+        // Esc lo cierra, y lo que se teclea mientras tanto no llega al documento.
+        s.handle(Event { kind: EV_MOUSE_RIGHT, x, y, clicks: 1 })
+        s.editor.render()
+        assert s.editor.view.file_menu.open && s.editor.view.file_menu.target == .Row(3)
+        type_text(mut s, "x")
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        assert !s.editor.view.file_menu.open && content(s) == "uno dos" && s.editor.path == .Some(file.clone())
+
+        // Un clic fuera solo lo cierra: ni abre el archivo de debajo ni mueve el cursor.
+        s.handle(Event { kind: EV_MOUSE_RIGHT, x, y, clicks: 1 })
+        s.editor.render()
+        let before = s.editor.selection
+        for (cx, cy) in [(800.0f32, 300.0f32), (x, y - 32.0)] {
+            s.handle(Event { kind: EV_MOUSE_RIGHT, x, y, clicks: 1 })
+            s.editor.render()
+            s.handle(Event { kind: EV_MOUSE_DOWN, x: cx, y: cy, clicks: 1 })
+            s.handle(Event { kind: EV_MOUSE_UP, x: cx, y: cy, clicks: 1 })
+            assert !s.editor.view.file_menu.open && s.editor.selection == before && s.editor.path == .Some(file.clone())
+        }
+
+        // `F2` y «Renombrar» van al archivo de debajo, y no al abierto.
+        s.handle(Event { kind: EV_MOUSE_RIGHT, x, y, clicks: 1 })
+        s.editor.render()
+        push(mut s, EV_KEY, KEY_F2, 0, "")
+        assert s.editor.view.query() == "b.md"
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        choose_in_menu(mut s, "b.md", "Renombrar")
+        type_text(mut s, "x")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert kind_of(dir.join("b.md")?).is_none() && s.editor.path == .Some(file.clone())
+
+        // Con las flechas, sobre una carpeta: se crea dentro.
+        let (fx, fy) = label_center(s.editor.view.files.paint, "sub")
+        s.handle(Event { kind: EV_MOUSE_RIGHT, x: fx, y: fy, clicks: 1 })
+        push(mut s, EV_KEY, KEY_DOWN, 0, "")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert s.editor.view.typing() == .FilePrompt && s.editor.view.files.prompt_label == "Nuevo archivo en sub"
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+
+        // Si la carpeta cambia con el menú abierto se cierra: sus filas ya no son las mismas.
+        s.handle(Event { kind: EV_MOUSE_RIGHT, x, y, clicks: 1 })
+        assert s.editor.view.file_menu.open
+        put(dir.join("0.md")?, "0")?
+        s.handle(Event { kind: EV_DIR_CHANGED })
+        assert !s.editor.view.file_menu.open
+
+        // Cambiar de pestaña con el teclado también lo cierra.
+        s.handle(Event { kind: EV_MOUSE_RIGHT, x, y, clicks: 1 })
+        s.editor.view.set_side_tab(.Outline)
+        s.editor.render()
+        assert !s.editor.view.file_menu.open
+        Platform.close()
+    }
+}
+
+test "el botón derecho y el movimiento del ratón llegan traducidos desde SDL" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("ratón", 800, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        let ev = Event {}
+        while Platform.next_event(mut ev, 0) == 1 {}
+        let at: u32 = 120 | 90 << 16
+        Platform.inject(EV_MOUSE_RIGHT, at, 0, "")
+        assert Platform.next_event(mut ev, 1000) == 1 && ev.kind == EV_MOUSE_RIGHT && ev.x == 120.0 && ev.y == 90.0
+        // Mover el ratón sin botones solo despierta a la app cuando lo pide.
+        Platform.inject(EV_MOUSE_MOVE, at, 0, "")
+        assert Platform.next_event(mut ev, 0) == 0
+        Platform.follow_pointer(1)
+        Platform.inject(EV_MOUSE_MOVE, at, 0, "")
+        assert Platform.next_event(mut ev, 1000) == 1 && ev.kind == EV_MOUSE_MOVE && ev.x == 120.0 && ev.y == 90.0
+        Platform.follow_pointer(0)
+        Platform.inject(EV_MOUSE_MOVE, at, 0, "")
+        assert Platform.next_event(mut ev, 0) == 0
         Platform.close()
     }
 }

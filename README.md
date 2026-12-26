@@ -66,9 +66,9 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 | Buscar en todos los `.md` | `Ctrl+Shift+F` |
 | Buscar y reemplazar en el archivo | `Ctrl+H` |
 | Ver el panel lateral | `Ctrl+Shift+O`. Tiene tres pestañas: **Títulos**, **Archivos** y **Buscar** |
-| Crear un archivo o una carpeta | `+ Arch` y `+ Carp`, en la pestaña **Archivos** |
-| Renombrar | `F2` o `Renom` |
-| Tirar | `Papelera`. Va a la papelera del escritorio, así que se puede recuperar |
+| Crear un archivo o una carpeta | Clic derecho en la pestaña **Archivos**: sobre una carpeta, para crear dentro; en el espacio vacío, para crear en la raíz |
+| Renombrar | `F2`, o clic derecho y `Renombrar` |
+| Tirar | Clic derecho y `Enviar a la papelera`. Va a la papelera del escritorio, así que se puede recuperar |
 
 La lista de archivos se actualiza sola cuando otro programa crea, borra o renombra algo.
 
@@ -153,6 +153,7 @@ También puedes arrastrar un `.md` a la ventana.
 | `Ctrl+O` | Ir a un título. Basta con escribir parte del nombre |
 | `Ctrl+Shift+O` | Mostrar u ocultar el panel lateral, con títulos, archivos y búsqueda |
 | `F2` | Renombrar el archivo abierto, o la carpeta que acabas de pulsar en el panel lateral |
+| Clic derecho en la pestaña **Archivos** | Crear, renombrar o tirar lo que hay bajo el puntero |
 
 ### Texto
 

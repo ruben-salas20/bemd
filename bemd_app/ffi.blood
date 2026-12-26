@@ -46,6 +46,8 @@ pub const EV_DIALOG_FOLDER: u32 = 15
 /// Algo se creó, se borró o cambió de nombre en la carpeta vigilada. También llega tras guardar un archivo de
 /// esa carpeta. No dice qué cambió: hay que volver a leerla.
 pub const EV_DIR_CHANGED: u32 = 16
+/// Se pulsó el botón derecho. Soltarlo no avisa.
+pub const EV_MOUSE_RIGHT: u32 = 17
 
 pub const KEY_BACKSPACE: u32 = 0x100
 pub const KEY_DELETE: u32 = 0x101
@@ -79,6 +81,7 @@ pub extern service Platform {
     fn set_title(title: [u8]) = "bp_set_title"
     fn set_body_font(name: [u8]) = "bp_set_body_font"
     fn next_event(mut out: Event, timeout_ms: i32) -> i32 = "bp_next_event"
+    fn follow_pointer(on: u32) = "bp_follow_pointer"
     fn event_text(mut out: [u8]) -> u32 = "bp_event_text"
     fn text_area(x: f32, y: f32, h: f32) = "bp_text_area"
     fn inject(kind: u32, key: u32, mods: u32, text: [u8]) = "bp_inject"

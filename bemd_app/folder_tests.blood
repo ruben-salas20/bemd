@@ -115,3 +115,15 @@ test "el diálogo de carpeta y F1 llegan como eventos" {
         Platform.close()
     }
 }
+
+test "una carpeta sin Markdown solo sale si es la que hay que conservar, con las que la contienen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for sub in ["a/b/nueva", "otra"] { std.sys.Fs.make_dir_all(dir.join(sub)?)? }
+        put(dir.join("z.md")?, "z")?
+        assert outline(FolderTree.scan(dir.path())) == "0 z.md"
+        assert outline(FolderTree.scan_keeping(dir.path(), dir.join("a/b/nueva")?)) == "0 a/\n1 a/b/\n2 a/b/nueva/\n0 z.md"
+        assert outline(FolderTree.scan_keeping(dir.path(), dir.join("no-existe")?)) == "0 z.md"
+    }
+}

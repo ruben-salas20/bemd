@@ -146,7 +146,9 @@ Tampoco cambian los márgenes de la página.
 | Barra superior | 36 px | Botones `☰`, `Abrir`, `Carpeta` y `Guardar` (con gota si hay cambios sin guardar), ruta, y botones del modo, `Buscar` y `?` |
 | Lienzo | 720 px, centrado | Margen de 64 px a la izquierda para marcadores |
 | Barra inferior | 28 px | Línea y columna, tamaño de letra (`−  18 px  +`), palabras, minutos de lectura y la pista `F1 atajos`. El tamaño y la pista se pueden pulsar, y se esconden si no caben |
-| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos», «Archivos» y «Buscar». En «Archivos»: el nombre de la carpeta con «Cambiar», las acciones `+ Arch`, `+ Carp`, `Renom` y `Papelera`, y el árbol. Las subcarpetas empiezan plegadas |
+| Panel lateral | 300 px, oculto al abrir | Pestañas «Títulos», «Archivos» y «Buscar», de 40 px de alto. En «Archivos»: el nombre de la carpeta con «Cambiar», y el árbol. Las subcarpetas empiezan plegadas |
+| Filas del panel lateral | 32 px, sangría de 16 | La activa es una tarjeta `seleccion` con barra `arterial` de 2 px, a 6 px de los bordes. En «Buscar», 30 px la cabecera de cada archivo y 28 px sus líneas |
+| Menú de clic derecho | 228 px, en el puntero | Solo en «Archivos»: `Nuevo archivo`, `Nueva carpeta`, `Renombrar` y, aparte, `Enviar a la papelera`. En el espacio vacío, solo los dos primeros |
 | Paleta (`Ctrl+T`) | Centrada | Archivos de la carpeta y recientes; con `>`, comandos; con `#`, títulos |
 | Revisión de cambios (`Alt+V`) | El ancho de la columna | Cada bloque distinto, con «Aceptar» y «Rechazar» |
 | Botones de tabla | 22 px, 4 px por encima de la tabla | `+ Fila`, `− Fila`, `+ Col`, `− Col`. Solo en la tabla del cursor, en la vista viva |
@@ -156,7 +158,7 @@ Tampoco cambian los márgenes de la página.
 | Cursor | 2 px, `arterial` | Fijo, sin parpadeo |
 
 - **Modo zen (`F11`):** quita barras y panel lateral, y mantiene la línea activa a media altura.
-- **Ventana estrecha:** por debajo de 860 px se oculta el panel lateral; después se reduce la columna.
+- **Ventana estrecha:** por debajo de 900 px se oculta el panel lateral; después se reduce la columna.
   - `☰` avisa si el panel no cabe.
   - Si falta sitio para la ruta, los botones se esconden en este orden: `Carpeta`, `Buscar`, `?`, `Abrir`, `☰`, modo y `Guardar`.
 - **Botones de tabla:** el que no cambiaría nada va en `ceniza`. El margen de 20 px sobre la tabla, sumado al del bloque anterior, les deja sitio sin tapar nada.
@@ -226,6 +228,7 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 - **Rueda:** desplaza lo que hay debajo del puntero, la página o la lista del panel lateral.
   - La página se queda donde la deja la rueda, en todos los modos. Vuelve al cursor solo al teclear o al moverlo.
   - En Wayland, SDL manda un `SDL_EVENT_TEXT_EDITING` vacío cada vez que cambia la posición del cursor en pantalla. Una composición igual a la anterior no cuenta como teclear.
+- **Menú de clic derecho:** el C descarta los movimientos del ratón sin botón, que despertarían a la app sin motivo. Solo los deja pasar con el menú abierto (`bp_follow_pointer`), para marcar la fila bajo el puntero.
 - **Selección:** arrastre, doble clic (palabra), triple clic (bloque), `Shift` + movimiento.
 - **Deshacer:** agrupa lo tecleado hasta una pausa de 600 ms, un salto de línea o un movimiento del cursor.
 - **Portapapeles:** copia Markdown. En modo Lectura copia el texto sin marcas.
@@ -245,6 +248,7 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 | `Ctrl+H` | Buscar y reemplazar. `Tab` cambia de campo; en el de reemplazo, `Enter` cambia una y `Ctrl+Enter`, todas |
 | `Ctrl+Shift+F` | Buscar en la carpeta |
 | `F2` | Renombrar el archivo abierto o la carpeta elegida |
+| Clic derecho en «Archivos» | Menú para crear, renombrar o tirar |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Negrita / cursiva / enlace |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
 | `Ctrl+Enter` / `Ctrl+Shift+→` | En una tabla, añadir una fila debajo / una columna a la derecha |
@@ -282,9 +286,11 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
   - Si el archivo ya no está o no es UTF-8, se abre la muestra. Si falta la carpeta, se usa la del archivo.
 - **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas. Se omiten las ocultas, `node_modules` y `target`.
 - **Carpeta vigilada:** la lista se vuelve a leer sola si algo se crea, se borra o cambia de nombre. Lo plegado y lo desplegado siguen igual, y una carpeta nueva sale plegada.
-- **Crear, renombrar y tirar:** los botones de «Archivos» actúan sobre la última carpeta pulsada, que lleva una raya a la izquierda, o sobre el archivo abierto.
+- **Crear, renombrar y tirar:** el menú de clic derecho actúa sobre la fila que hay bajo el puntero, que queda con un borde. Sobre una carpeta, crea dentro de ella; en el espacio vacío, en la raíz.
+  - `F2` sin menú renombra la última carpeta pulsada, que lleva un borde, o el archivo abierto.
+  - Si la lista cambia con el menú abierto, el menú se cierra: su fila podría ser ya otro archivo.
   - Nada sustituye un archivo que ya existe. Lo que se tira va a la papelera del escritorio.
-  - Una carpeta sin `.md` no sale en la lista. Tras crear una, «+ Arch» crea en ella.
+  - Una carpeta sin `.md` no sale en la lista, salvo la recién creada mientras siga elegida.
   - Tirar el archivo abierto deja un documento en blanco. Con cambios sin guardar, se queda el texto, sin archivo.
 - **Buscar en la carpeta:** lee los archivos del disco, así que no ve los cambios sin guardar. Como mucho, 20 líneas por archivo y 300 en total.
 

@@ -47,16 +47,16 @@ test "a escala 1.25 las medidas crecen y caen en píxeles enteros" {
     }
 }
 
-test "el índice ocupa 248 px y desaparece por debajo de 860" {
+test "el índice ocupa 300 px y desaparece por debajo de 900" {
     let with_index = ChromeParts { index: true }
     let l = ChromeLayout.new(1536.0, 960.0, 1.0, with_index)
-    assert l.side == Rect { x: 0.0, y: 36.0, w: 248.0, h: 896.0 }
-    assert l.page.w == 720.0 && l.page.x == 248.0 + (1288.0 - 720.0) / 2.0
-    assert ChromeLayout.new(860.0, 600.0, 1.0, with_index).side.w == 248.0
-    assert ChromeLayout.new(859.0, 600.0, 1.0, with_index).side.w == 0.0
+    assert l.side == Rect { x: 0.0, y: 36.0, w: 300.0, h: 896.0 }
+    assert l.page.w == 720.0 && l.page.x == 300.0 + (1236.0 - 720.0) / 2.0
+    assert ChromeLayout.new(900.0, 600.0, 1.0, with_index).side.w == 300.0
+    assert ChromeLayout.new(899.0, 600.0, 1.0, with_index).side.w == 0.0
     // El límite es de píxeles lógicos.
-    assert ChromeLayout.new(1074.0, 600.0, 1.25, with_index).side.w == 0.0
-    assert ChromeLayout.new(1075.0, 600.0, 1.25, with_index).side.w == 310.0
+    assert ChromeLayout.new(1124.0, 600.0, 1.25, with_index).side.w == 0.0
+    assert ChromeLayout.new(1125.0, 600.0, 1.25, with_index).side.w == 375.0
     assert ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts { index: true, zen: true }).side.w == 0.0
 }
 
@@ -254,7 +254,7 @@ test "las barras dicen ruta, modo, posición y cifras" {
     c.mode = .Split
     c.update(ChromeLayout.new(1536.0, 960.0, 1.0, ChromeParts { index: true }), DocStats.new())
     assert shown_text(c, .Path) == "sin título" && shown_text(c, .Mode) == "Doble"
-    assert c.draws.len() == 3 && c.draws[0].color == PANEL && c.draws[0].w == 248.0
+    assert c.draws.len() == 3 && c.draws[0].color == PANEL && c.draws[0].w == 300.0
 }
 
 test "el aviso ocupa el sitio de la ruta y no se pierde en modo zen" {

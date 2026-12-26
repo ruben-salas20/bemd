@@ -302,11 +302,11 @@ test "el índice se esconde si la ventana es estrecha, y un clic da su título" 
         let left = v.caret_rect().x
         v.set_index(true)
         v.render(d, 2, "")
-        assert v.sidebar.area.w == 248.0 && v.caret_rect().x > left
+        assert v.sidebar.area.w == 300.0 && v.caret_rect().x > left
         let hit = v.hit_panel(d, v.sidebar.area.x + 40.0, v.sidebar.area.y + v.sidebar.row * 1.5)
         assert hit == .Heading { at: place_of(d, "Dos") }
         assert v.hit_panel(d, 800.0, 400.0) == .None
-        v.resize(859.0, 900.0, 1.0)
+        v.resize(899.0, 900.0, 1.0)
         v.render(d, 2, "")
         assert v.sidebar.area.w == 0.0 && v.index
     }

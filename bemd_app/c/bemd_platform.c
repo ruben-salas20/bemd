@@ -26,7 +26,7 @@ _Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 &
                    offsetof(BpEvent, repeat) == 32,
                "espejo de ffi.blood");
 _Static_assert(BP_EV_DROP_FILE == 10 && BP_EV_GPU_RESET == 11 && BP_EV_DIALOG_OPEN == 12 && BP_EV_DIALOG_SAVE == 13 &&
-                   BP_EV_FILE_CHANGED == 14 && BP_EV_DIALOG_FOLDER == 15 && BP_EV_DIR_CHANGED == 16,
+                   BP_EV_FILE_CHANGED == 14 && BP_EV_DIALOG_FOLDER == 15 && BP_EV_DIR_CHANGED == 16 && BP_EV_MOUSE_RIGHT == 17,
                "constantes EV_* de ffi.blood");
 _Static_assert(BP_KEY_PAGE_DOWN == 0x10c && BP_KEY_F11 == 0x10d && BP_KEY_F1 == 0x10e && BP_KEY_F2 == 0x10f,
                "constantes KEY_* de ffi.blood");
@@ -110,6 +110,7 @@ static struct {
     GString *event_text;
     BpEvent wheel; /* sale justo después del BP_EV_MOUSE_MOVE que da su posición */
     bool wheel_waiting;
+    bool follow_pointer;
     char *opened_url; /* la última pedida con BP_OFFSCREEN; NULL si ninguna */
     char error[256];
 } g;
@@ -413,22 +414,23 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
         return true;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e->button.button != SDL_BUTTON_LEFT) return false;
-        out->kind = e->button.down ? BP_EV_MOUSE_DOWN : BP_EV_MOUSE_UP;
+        if (e->button.button == SDL_BUTTON_RIGHT && e->button.down) out->kind = BP_EV_MOUSE_RIGHT;
+        else if (e->button.button == SDL_BUTTON_LEFT) out->kind = e->button.down ? BP_EV_MOUSE_DOWN : BP_EV_MOUSE_UP;
+        else return false;
         out->clicks = e->button.clicks;
         out->mods = mods_from_sdl(SDL_GetModState());
         out->x = e->button.x * d;
         out->y = e->button.y * d;
         return true;
     case SDL_EVENT_MOUSE_MOTION:
-        if (!(e->motion.state & SDL_BUTTON_LMASK)) return false;
+        if (!(e->motion.state & SDL_BUTTON_LMASK) && !g.follow_pointer) return false;
         out->kind = BP_EV_MOUSE_MOVE;
         out->x = e->motion.x * d;
         out->y = e->motion.y * d;
         return true;
     case SDL_EVENT_MOUSE_WHEEL:
-        /* En la rueda, x e y son el desplazamiento, y los movimientos sin botón se descartan arriba para
-           no despertar a la aplicación. Sin este movimiento previo no se sabría sobre qué panel gira. */
+        /* En la rueda, x e y son el desplazamiento, y los movimientos sin botón se suelen descartar arriba
+           para no despertar a la aplicación. Sin este movimiento previo no se sabría sobre qué panel gira. */
         g.wheel = (BpEvent){.kind = BP_EV_WHEEL, .mods = mods_from_sdl(SDL_GetModState()),
                             .x = e->wheel.x, .y = e->wheel.y, .cursor = -1};
         g.wheel_waiting = true;
@@ -473,6 +475,8 @@ int32_t bp_next_event(BpEvent *out, int32_t timeout_ms) {
     }
 }
 
+void bp_follow_pointer(uint32_t on) { g.follow_pointer = on != 0; }
+
 uint32_t bp_event_text(uint8_t *out, size_t cap) {
     return copy_out(g.event_text->str, g.event_text->len, out, cap);
 }
@@ -513,6 +517,19 @@ void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, 
         e.key.key = key_to_sdl(key);
         e.key.mod = (mods & BP_SHIFT ? SDL_KMOD_LSHIFT : 0) | (mods & BP_CTRL ? SDL_KMOD_LCTRL : 0) |
                     (mods & BP_ALT ? SDL_KMOD_LALT : 0);
+    } else if (kind == BP_EV_MOUSE_RIGHT) {
+        e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        e.button.windowID = id;
+        e.button.button = SDL_BUTTON_RIGHT;
+        e.button.down = true;
+        e.button.clicks = 1;
+        e.button.x = (float)(key & 0xffff);
+        e.button.y = (float)(key >> 16);
+    } else if (kind == BP_EV_MOUSE_MOVE) {
+        e.type = SDL_EVENT_MOUSE_MOTION;
+        e.motion.windowID = id;
+        e.motion.x = (float)(key & 0xffff);
+        e.motion.y = (float)(key >> 16);
     } else if (kind == BP_EV_DROP_FILE) {
         e.type = SDL_EVENT_DROP_FILE;
         e.drop.windowID = id;

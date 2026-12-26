@@ -326,7 +326,7 @@ priv fn UnifiedPalette.entry_labels(mut p: UnifiedPalette, entry: PaletteEntry, 
             if keys > 0.0 { add_label(mut p.paint, shortcut, ui_para(11.5, CENIZA), .End, Rect { x: row.x + row.w - keys, w: keys, ..row }, area) }
         }
         .Heading { label, level, .. } => {
-            let indent = std.f32.round((level.to_u64().saturating_sub(1)).to_f32() * SIDEBAR_STEP * k)
+            let indent = std.f32.round((level.to_u64().saturating_sub(1)).to_f32() * PALETTE_STEP * k)
             add_label(mut p.paint, label, para, .Start, Rect { x: row.x + indent, w: std.num.max(row.w - indent, 0.0), ..row }, area)
         }
     }

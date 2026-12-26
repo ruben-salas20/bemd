@@ -17,8 +17,12 @@ const PALETTE_INPUT: f32 = 40.0
 const PALETTE_ROW: f32 = 30.0
 /// Títulos que enseña la paleta a la vez. Con más, la lista se desplaza.
 pub const PALETTE_ROWS: u64 = 10
-const SIDEBAR_ROW: f32 = 28.0
-const SIDEBAR_STEP: f32 = 12.0
+/// Sangría por nivel de los títulos en la paleta `Ctrl+T`.
+const PALETTE_STEP: f32 = 12.0
+/// Lo que comparten las listas de «Títulos» y «Archivos»: alto de fila, sangría por nivel y margen.
+const SIDEBAR_ROW: f32 = 32.0
+const SIDEBAR_STEP: f32 = 16.0
+const SIDEBAR_INSET: f32 = 14.0
 /// Distancia entre una caja flotante y lo que la rodea.
 const MARGIN: f32 = 12.0
 const INSET: f32 = 12.0
@@ -392,7 +396,7 @@ priv fn OverlayPaint.heading(mut p: OverlayPaint, h: bemd_core.Heading, para: Pa
 }
 
 /// El índice de `Ctrl+Shift+O`. Si se ve, lo decide `ChromeLayout.side`: así el marco y el índice
-/// no pueden discrepar en el límite de 860 px ni en el modo zen.
+/// no pueden discrepar en el límite de `NARROW` ni en el modo zen.
 pub struct Sidebar {
     pub paint: OverlayPaint
     /// Mide 0 si no se ve.
@@ -433,21 +437,29 @@ pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Head
     s.paint.fill(PANEL, a.x, a.y, a.w, a.h)
     s.paint.fill(LINEA, a.x + a.w - b, a.y, b, a.h)
     let inside = Rect { w: a.w - b, ..a }
-    let inset = std.f32.round(INSET * k)
+    let inset = std.f32.round(SIDEBAR_INSET * k)
     let i = (s.scroll / s.row).to_u64()
     while i < headings.len() {
         let y = a.y + i.to_f32() * s.row - s.scroll
         if y >= a.y + a.h { break }
         let lit = active == .Some(i)
-        if lit {
-            let top = std.num.max(y, a.y)
-            s.paint.fill(ARTERIAL, a.x, top, std.f32.round(2.0 * k), std.num.min(y + s.row, a.y + a.h) - top)
-        }
+        if lit { active_card(mut s.paint, Rect { y, h: s.row, ..inside }, inside, k) }
         let x = a.x + inset + std.f32.round((headings[i].level.to_u64() - 1).to_f32() * SIDEBAR_STEP * k)
         let band = Rect { x, y, w: a.x + a.w - inset - x, h: s.row }
-        s.paint.heading(headings[i], ui_para(12.5, if lit { ARTERIAL } else { CENIZA }), band, inside)
+        s.paint.heading(headings[i], outline_para(headings[i].level, lit), band, up_to(band, inside))
         i += 1
     }
+}
+
+/// Cuanto más hondo el título, más pequeño y apagado.
+priv fn outline_para(level: u8, lit: bool) -> Para {
+    let p = match level {
+        1 => Para { flags: BOLD, ..ui_para(13.0, HUESO_VIVO) }
+        2 => ui_para(12.5, HUESO)
+        3 => ui_para(12.0, HUESO_MEDIO)
+        _ => ui_para(12.0, CENIZA)
+    }
+    if lit { Para { color: HUESO_VIVO, ..p } } else { p }
 }
 
 /// Desplaza el índice sin salirse de la lista.
