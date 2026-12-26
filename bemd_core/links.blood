@@ -31,11 +31,21 @@ pub fn link_at(doc: Document, offset: u64) -> Option<Link> {
 }
 
 /// Como `link_url_at`, pero además reconoce los enlaces a otros archivos y a títulos.
-pub fn link_target_at(doc: Document, offset: u64) -> Option<LinkTarget> {
+pub fn link_target_at(doc: Document, offset: u64) -> Option<LinkTarget> { target_link_at(doc, offset).map { move l => l.target } }
+
+/// Como `Link`, con el destino ya clasificado.
+pub struct TargetLink {
+    pub from: u64
+    pub to: u64
+    pub target: LinkTarget
+}
+
+/// Como `link_target_at`, y además dónde está el enlace.
+pub fn target_link_at(doc: Document, offset: u64) -> Option<TargetLink> {
     let .Some(f) = found_at(doc, offset) else { return .None }
-    if safe_url(f.dest) is .Some(url) { return .Some(.Url { url }) }
-    if f.web_only { return .None }
-    local_target(f.dest)
+    let found: Option<LinkTarget> = if safe_url(f.dest) is .Some(url) { .Some(.Url { url }) } else if f.web_only { .None } else { local_target(f.dest) }
+    let .Some(target) = found else { return .None }
+    .Some(TargetLink { from: f.from, to: f.to, target })
 }
 
 /// Un enlace encontrado, con su dirección todavía sin filtrar.

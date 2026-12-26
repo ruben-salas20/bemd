@@ -68,7 +68,7 @@ const COMMANDS: [CommandSpec; 17] = [
     CommandSpec { label: "Nuevo archivo", shortcut: "Ctrl+N", id: CommandId.NewFile }
     CommandSpec { label: "Guardar", shortcut: "Ctrl+S", id: CommandId.Save }
     CommandSpec { label: "Guardar como", shortcut: "Ctrl+Shift+S", id: CommandId.SaveAs }
-    CommandSpec { label: "Buscar y reemplazar", shortcut: "Ctrl+F", id: CommandId.FindReplace }
+    CommandSpec { label: "Buscar y reemplazar", shortcut: "Ctrl+H", id: CommandId.FindReplace }
     CommandSpec { label: "Buscar en carpeta", shortcut: "Ctrl+Shift+F", id: CommandId.FindInFolder }
     CommandSpec { label: "Modo Vista Viva", shortcut: "", id: CommandId.ModeLive }
     CommandSpec { label: "Modo Lectura", shortcut: "Ctrl+E", id: CommandId.ModeRead }

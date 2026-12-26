@@ -35,7 +35,7 @@ pub struct Editor {
     /// El último clic simple fue de un panel, que puede haberse ido: el resto de un doble clic no es
     /// para el documento.
     priv on_panel: bool
-    /// Lo que pidió un clic en el panel lateral o en la barra superior, hasta que `Session` lo atiende.
+    /// Lo que pidió un clic o una tecla y necesita el disco, hasta que `Session` lo atiende.
     pub asked: SideRequest
     priv scanner: bemd_core.InlineScanner
     priv fragments: bemd_render.Fragments
@@ -47,8 +47,8 @@ pub struct Editor {
     priv wheel_rest: f32
 }
 
-/// Lo que un clic no puede hacer sin tocar el disco.
-@derive(Copy, Eq, Show)
+/// Lo que un clic o una tecla no puede hacer sin tocar el disco.
+@derive(Eq, Show)
 pub enum SideRequest {
     None
     /// Se abrió la pestaña «Archivos».
@@ -59,6 +59,19 @@ pub enum SideRequest {
     /// Los botones «Abrir» y «Guardar» de la barra superior.
     OpenFile
     Save
+    /// Un botón de la pestaña «Archivos».
+    FileAction { action: bemd_render.SidebarHit }
+    /// Se aceptó la pregunta del panel de archivos.
+    AcceptPrompt
+    /// Hay que buscar en la carpeta lo que está escrito.
+    SearchFolder
+    /// Una fila de los resultados.
+    OpenFound { index: u64 }
+    /// Un archivo o un comando de la paleta de `Ctrl+T`.
+    OpenPath { path: str }
+    Run { id: bemd_render.CommandId }
+    /// Un enlace a otro archivo, tal como está escrito.
+    FollowLink { path: str, anchor: Option<str> }
 }
 
 /// Lo que abarca cada paso de un arrastre: depende de si empezó con uno, dos o tres clics.
@@ -77,7 +90,7 @@ priv struct Drag {
 }
 
 priv struct LinkPress {
-    url: str
+    target: bemd_core.LinkTarget
     /// La pulsación: si el puntero se aparta, empieza ahí una selección.
     ev: Event
 }
@@ -124,6 +137,13 @@ pub fn Editor.set_path(mut e: Editor, move path: str) {
     e.follow_path()
 }
 
+/// El documento se queda sin archivo, con su texto.
+pub fn Editor.clear_path(mut e: Editor) {
+    e.path = .None
+    e.orphan = false
+    e.follow_path()
+}
+
 /// La ruta decide el título y de dónde parten las imágenes.
 priv fn Editor.follow_path(mut e: Editor) {
     e.view.set_folder(if e.path is .Some(p) { std.path.parent(p) ?? "" } else { "" })
@@ -155,7 +175,7 @@ priv fn Editor.refresh_title(mut e: Editor) {
 }
 
 /// Un aviso que dura hasta la próxima tecla.
-priv fn Editor.hint(mut e: Editor, text: str) {
+pub fn Editor.hint(mut e: Editor, text: str) {
     e.view.set_notice(text)
     e.hinting = true
 }
@@ -276,6 +296,7 @@ priv fn edits(key: u32, ctrl: bool) -> bool {
     }
 }
 
+const READ_ONLY: str = "En Lectura no se puede reemplazar. Ctrl+E vuelve a la vista viva."
 const NOT_TEXT: str = "Lo copiado no es texto UTF-8; no lo pego para no dañar el archivo."
 /// Bytes que se pegan como mucho en la búsqueda. Con una línea enorme se notaría al dibujar la caja.
 const PASTED_QUERY: u64 = 1000
@@ -371,7 +392,7 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         EV_MOUSE_UP => {
             let pressed = std.mem.take(mut e.link_press)
             e.release()
-            if pressed is .Some(p) { open_link(mut e, p.url) }
+            if pressed is .Some(p) { e.follow_link(p.target) }
         }
         EV_WHEEL => {
             if (ev.mods & MOD_CTRL) != 0 {
@@ -427,7 +448,7 @@ priv fn is_help_key(ev: Event) -> bool {
     ev.key == KEY_F1 || (ev.mods & MOD_CTRL) != 0 && (ev.key == '/' || ev.key == '7' && (ev.mods & MOD_SHIFT) != 0)
 }
 
-priv fn Editor.open_help(mut e: Editor) {
+pub fn Editor.open_help(mut e: Editor) {
     e.release()
     e.preedit.clear()
     e.view.help.toggle()
@@ -514,6 +535,7 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
         'e' if ctrl && !shift => { e.set_mode(if e.is_reading() { .Live } else { .Read }) }
         'e' | '\\' if ctrl => { e.set_mode(if e.view.mode() == .Split { .Live } else { .Split }) }
         'f' if ctrl => { e.start_search() }
+        'h' if ctrl => { e.start_replace() }
         'o' if ctrl && shift => { e.view.set_index(!e.view.index) }
         'o' if ctrl => {
             e.preedit.clear()
@@ -580,6 +602,40 @@ priv fn Editor.start_search(mut e: Editor) {
     e.view.open_search()
 }
 
+/// Abre la búsqueda con la fila de reemplazo. Si se abre ahora, busca lo seleccionado en un solo renglón.
+pub fn Editor.start_replace(mut e: Editor) {
+    if e.is_reading() { return e.hint(READ_ONLY) }
+    let s = e.selection
+    let picked = if e.view.is_searching() || s.end() - s.start() > PASTED_QUERY { "" } else { std.text.from_utf8_lossy(e.bytes(s.start(), s.end())) }
+    e.start_search()
+    e.view.open_replace()
+    if !picked.is_empty() && !picked.contains("\n") && !picked.contains("\r") { e.set_query(picked) }
+}
+
+/// Sustituye la coincidencia activa y pasa a la siguiente.
+priv fn Editor.replace_one(mut e: Editor) {
+    if e.is_reading() { return e.hint(READ_ONLY) }
+    let .Some(r) = e.view.replace_one(e.doc) else { return }
+    e.edit_alone(r.at, r.removed, r.text, bemd_core.Selection.at(r.next_caret))
+    e.origin = r.next_caret
+    if e.view.search_near(e.doc, r.next_caret) is .Some(m) {
+        e.origin = m.start
+        e.show_match(m)
+    }
+}
+
+/// Sustituye todas las coincidencias como una sola edición, y el cursor se queda junto al mismo texto.
+priv fn Editor.replace_all(mut e: Editor) {
+    if e.is_reading() { return e.hint(READ_ONLY) }
+    let .Some(r) = e.view.replace_all(e.doc, e.selection.head) else { return e.hint("Nada que reemplazar") }
+    // Solo el trozo que cambia: así el historial no guarda el documento entero.
+    let d = difference(e.doc.buffer, r.bytes)
+    if d.removed > 0 || d.added > 0 { e.edit_alone(d.at, d.removed, r.bytes[d.at..d.at + d.added], bemd_core.Selection.at(r.caret)) }
+    e.move_to(bemd_core.floor_boundary(e.doc.buffer, std.num.min(r.caret, e.doc.buffer.len())), false)
+    e.origin = e.selection.head
+    e.hint(if r.count == 1 { "1 reemplazo" } else { "${r.count} reemplazos" })
+}
+
 /// Un clic en un botón de las barras. Falso si ahí no hay ninguno.
 priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
     let action = e.view.toolbar_at(ev.x, ev.y)
@@ -611,7 +667,7 @@ priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
 }
 
 /// Muestra u oculta el panel lateral. Si no cabe, queda pedido y lo dice.
-priv fn Editor.toggle_side(mut e: Editor) {
+pub fn Editor.toggle_side(mut e: Editor) {
     let on = !e.view.has_side()
     e.view.set_index(on)
     if on && !e.view.has_side() { e.hint("Ensancha la ventana para ver el panel lateral") }
@@ -628,23 +684,38 @@ priv fn Editor.paste_query(mut e: Editor) needs { Platform } {
     }
 }
 
-/// Una tecla con el teclado en la búsqueda o en la paleta. Falso si es un atajo de toda la ventana. Las
-/// demás se quedan aquí: ninguna toca el documento.
+/// Una tecla con el teclado en un panel. Falso si es un atajo de toda la ventana. Las demás se quedan aquí:
+/// solo reemplazar toca el documento.
 priv fn Editor.panel_key(mut e: Editor, ev: Event, ctrl: bool, shift: bool) -> bool needs { Platform } {
-    let choosing = e.view.typing() == .Palette
+    let typing = e.view.typing()
+    let choosing = typing == .Palette
     match ev.key {
-        'f' | 'o' | 'e' | '\\' | 's' | '0' | '+' | '=' | '-' if ctrl => { return false }
+        'f' | 'h' | 'o' | 'e' | '\\' | 's' | '0' | '+' | '=' | '-' if ctrl => { return false }
         KEY_F11 => { return false }
-        'v' if ctrl && !choosing => { e.paste_query() }
+        'v' if ctrl && !choosing && typing != .Unified => { e.paste_query() }
         KEY_BACKSPACE => {
             let q = e.view.query()
             if q.len() > 0 { e.set_query("${q[0..q.floor_char_boundary(q.len() - 1)]}") }
         }
+        KEY_UP | KEY_DOWN | KEY_ENTER | KEY_ESCAPE if typing == .Unified => {
+            let key: bemd_render.PaletteKey = match ev.key {
+                KEY_UP => .Up
+                KEY_DOWN => .Down
+                KEY_ENTER => .Enter
+                _ => .Esc
+            }
+            e.take_choice(e.view.unified_key(key))
+        }
+        KEY_ENTER if typing == .Folder => { e.asked = .SearchFolder }
+        KEY_ENTER if typing == .FilePrompt => { e.asked = .AcceptPrompt }
+        KEY_ESCAPE if typing == .Folder || typing == .FilePrompt => { e.view.type_in_document() }
         KEY_UP if choosing => { let _ = e.view.palette_key(e.doc, .Up) }
         KEY_DOWN if choosing => { let _ = e.view.palette_key(e.doc, .Down) }
         KEY_ENTER if choosing => { if e.view.palette_key(e.doc, .Enter) is .Some(at) { e.go_to_heading(at) } }
         KEY_ESCAPE if choosing => { let _ = e.view.palette_key(e.doc, .Esc) }
-        KEY_ENTER => {
+        KEY_TAB if typing == .Search => { e.view.toggle_replace_focus() }
+        KEY_ENTER if e.view.replace_focus() => { if ctrl { e.replace_all() } else { e.replace_one() } }
+        KEY_ENTER if typing == .Search => {
             if e.view.search_step(e.doc, shift) is .Some(m) {
                 e.origin = m.start
                 e.show_match(m)
@@ -656,9 +727,31 @@ priv fn Editor.panel_key(mut e: Editor, ev: Event, ctrl: bool, shift: bool) -> b
     true
 }
 
-/// Filtra la paleta, o busca desde donde estaba el cursor. Sin resultados, el cursor vuelve allí.
+/// Lo elegido en la paleta de `Ctrl+T`.
+priv fn Editor.take_choice(mut e: Editor, action: bemd_render.UnifiedAction) {
+    match action {
+        .Stay | .Close => {}
+        .OpenFile { path } => { e.asked = .OpenPath(path.clone()) }
+        .RunCommand { id } => { e.asked = .Run(id) }
+        .JumpHeading { byte_offset } => { e.go_to_block(byte_offset) }
+    }
+}
+
+/// Cambia lo escrito en el campo que recibe el teclado. En la búsqueda, busca desde donde estaba el cursor; sin
+/// resultados, el cursor vuelve allí.
 priv fn Editor.set_query(mut e: Editor, query: str) {
-    if e.view.typing() == .Palette { return e.view.filter_palette(query) }
+    match e.view.typing() {
+        .Palette => return e.view.filter_palette(query)
+        .Unified => return e.view.filter_unified(query)
+        .FilePrompt => return e.view.set_file_name(query)
+        .Folder => {
+            e.view.set_folder_query(query)
+            e.asked = .SearchFolder
+            return
+        }
+        .Search if e.view.replace_focus() => return e.view.set_replace_query(query)
+        _ => {}
+    }
     if e.view.search_for(e.doc, query, e.origin) is .Some(m) { return e.show_match(m) }
     e.origin = bemd_core.floor_boundary(e.doc.buffer, std.num.min(e.origin, e.doc.buffer.len()))
     e.move_to(e.origin, false)
@@ -678,16 +771,53 @@ priv fn Editor.go_to_heading(mut e: Editor, at: u64) {
     e.view.pin_to_top()
 }
 
+/// Va al título cuyo bloque contiene `offset`.
+priv fn Editor.go_to_block(mut e: Editor, offset: u64) {
+    // El disco pudo cambiar el texto desde que se leyó la lista.
+    let pos = e.doc.blocks.find(std.num.min(offset, e.doc.buffer.len()))
+    e.go_to_heading(pos.start + e.doc.blocks.get(pos.index).prefix)
+}
+
+/// Va al título al que apunta `#slug`, o avisa de que no está.
+pub fn Editor.go_to_anchor(mut e: Editor, slug: str) {
+    if bemd_core.find_heading_by_slug(e.doc.buffer, e.doc.blocks, slug) is .Some(at) { e.go_to_block(at) } else { e.hint("No hay ningún título «$slug»") }
+}
+
+/// Va a un sitio encontrado en el disco, que puede no ser ya el mismo aquí.
+pub fn Editor.go_to_offset(mut e: Editor, offset: u64) {
+    e.view.type_in_document()
+    e.move_to(bemd_core.floor_boundary(e.doc.buffer, std.num.min(offset, e.doc.buffer.len())), false)
+    e.view.center_caret()
+}
+
+/// Suelta el ratón y deja a medias lo que se componía: el teclado pasa a un panel.
+pub fn Editor.leave_text(mut e: Editor) {
+    e.release()
+    e.preedit.clear()
+    e.disarm()
+}
+
+pub fn Editor.open_unified(mut e: Editor, folder: [bemd_render.PaletteFile], recent: [str]) {
+    e.leave_text()
+    e.view.open_unified(e.doc, folder, recent)
+}
+
+pub fn Editor.open_folder_search(mut e: Editor) {
+    e.leave_text()
+    e.view.open_folder_search()
+}
+
 // ---- Ratón ----
 
 priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper } {
     e.preedit.clear()
     e.release()
     if e.press_toolbar(ev) || e.press_table(ev) { return }
-    if ev.clicks >= 2 && e.on_panel { return }
-    e.on_panel = e.view.typing() == .Palette
+    if ev.clicks >= 2 && e.on_panel && !e.view.on_replace_one(ev.x, ev.y) { return }
+    e.on_panel = e.view.typing() is .Palette | .Unified
     if e.view.hit_help(ev.x, ev.y) && !e.on_panel { return e.open_help() }
     if e.view.palette_at(e.doc, ev.x, ev.y) is .Some(at) { return e.go_to_heading(at) }
+    if e.view.unified_click(ev.x, ev.y) is .Some(action) { return e.take_choice(action) }
     let hit = e.view.hit_panel(e.doc, ev.x, ev.y)
     if hit != .None { e.on_panel = true }
     match hit {
@@ -706,6 +836,20 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
             e.asked = .Open(index)
             return
         }
+        .FileAction { action } => {
+            e.asked = .FileAction { action }
+            return
+        }
+        .SearchTab => {
+            e.asked = .SearchFolder
+            return
+        }
+        .Found { index } => {
+            e.asked = .OpenFound(index)
+            return
+        }
+        .ReplaceOne => { return e.replace_one() }
+        .ReplaceAll => { return e.replace_all() }
     }
     if !e.is_reading() && e.view.checkbox_at(e.doc, ev.x, ev.y) is .Some(box) {
         // El cursor no se mueve, y la vista tampoco va a buscarlo.
@@ -723,15 +867,24 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
 priv fn Editor.press_link(mut e: Editor, ev: Event) -> bool needs { Platform, bemd_render.Shaper } {
     let ctrl = (ev.mods & MOD_CTRL) != 0
     if !ctrl && (ev.clicks >= 2 || ev.mods != 0 || !e.view.reads_at(ev.x)) { return false }
-    let .Some(url) = e.view.link_at(e.doc, ev.x, ev.y) else { return false }
+    let .Some(target) = e.view.link_target_at(e.doc, ev.x, ev.y) else { return false }
     if !ctrl {
         // Un doble clic selecciona la palabra de aquí.
         e.clicked = e.view.locate_edges(e.doc, ev.x, ev.y)
-        e.link_press = .Some(LinkPress { url, ev })
+        e.link_press = .Some(LinkPress { target, ev })
     } else if ev.clicks < 2 {
-        open_link(mut e, url)
+        e.follow_link(target)
     }
     true
+}
+
+/// Una dirección va al navegador; un título, al cursor. Un archivo lo abre `Session`, y nunca el sistema.
+priv fn Editor.follow_link(mut e: Editor, target: bemd_core.LinkTarget) needs { Platform } {
+    match target {
+        .Url { url } => { open_link(mut e, url) }
+        .Anchor { slug } => { e.go_to_anchor(slug) }
+        .File { path, anchor } => { e.asked = .FollowLink { path: path.clone(), anchor: anchor.clone() } }
+    }
 }
 
 priv fn open_link(mut e: Editor, url: str) needs { Platform } {

@@ -182,7 +182,10 @@ Tampoco cambian los márgenes de la página.
 
 - **Marcadores de bloque** (`#`, `>`, `-`): aparecen en el margen y el texto no se mueve.
 - **Marcadores en línea** (`**`, `*`, `` ` ``, `~~`): aparecen solo en el fragmento que toca el cursor.
-- **Enlaces:** al entrar se ve `[texto](url)`. `Ctrl+clic` los abre en el navegador predeterminado; al leer basta un clic. Solo `https`, `http` y `mailto`.
+- **Enlaces:** al entrar se ve `[texto](url)`. `Ctrl+clic` los abre; al leer basta un clic.
+  - Al navegador solo van `https`, `http` y `mailto`.
+  - `#título` salta a ese título, con los nombres que genera GitHub.
+  - Una ruta relativa parte de la carpeta del documento y se abre en `bemd`, con la pregunta por los cambios sin guardar. Nunca se ejecuta ni se pasa al sistema.
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
 - **Frontmatter:** siempre visible y completo, porque en un `SKILL.md` es contenido.
 - **Tablas:** se ven siempre dibujadas, también con el cursor dentro. La celda del cursor lleva fondo y borde, y solo ella enseña los marcadores que toca.
@@ -224,8 +227,12 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 | `Ctrl+N` / `Ctrl+P` | Nuevo / abrir |
 | `Ctrl+Shift+P` | Abrir una carpeta en el panel lateral |
 | `Ctrl+O` | Ir a un título, con búsqueda aproximada |
+| `Ctrl+T` | Ir a un archivo, a un comando (`>`) o a un título (`#`) |
 | `Ctrl+Shift+O` | Mostrar u ocultar el panel lateral |
 | `Ctrl+F`, `Enter`, `Shift+Enter` | Buscar, siguiente, anterior |
+| `Ctrl+H` | Buscar y reemplazar. `Tab` cambia de campo; en el de reemplazo, `Enter` cambia una y `Ctrl+Enter`, todas |
+| `Ctrl+Shift+F` | Buscar en la carpeta |
+| `F2` | Renombrar el archivo abierto o la carpeta elegida |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Negrita / cursiva / enlace |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
 | `Ctrl+Enter` / `Ctrl+Shift+→` | En una tabla, añadir una fila debajo / una columna a la derecha |
@@ -249,10 +256,16 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
 - **Carpeta:** al abrir un archivo se leen los `.md` de su carpeta, y se ven en la pestaña «Archivos». Pulsar uno lo abre con la misma pregunta. Abrir un archivo de fuera cambia a su carpeta.
 - **Carpetas plegadas:** una carpeta nueva empieza con sus subcarpetas plegadas, salvo las que llevan al archivo abierto. Abrir otro archivo de la misma carpeta no cambia lo que hayas desplegado.
 - **Retomar la sesión:** `bemd` sin argumentos abre el último archivo y la última carpeta.
-  - Las rutas están en `$XDG_STATE_HOME/bemd/state.toml`, o en `~/.local/state/bemd/state.toml`, con las claves `last_file` y `last_folder`.
+  - Las rutas están en `$XDG_STATE_HOME/bemd/state.toml`, o en `~/.local/state/bemd/state.toml`, con las claves `last_file`, `last_folder` y `recent_files`.
   - Se guardan completas y sin enlaces, al abrir un archivo o una carpeta por cualquier vía.
   - Si el archivo ya no está o no es UTF-8, se abre la muestra. Si falta la carpeta, se usa la del archivo.
-- **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas. Se omiten las ocultas, `node_modules` y `target`. La lista no se actualiza sola si otro programa crea archivos.
+- **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas. Se omiten las ocultas, `node_modules` y `target`.
+- **Carpeta vigilada:** la lista se vuelve a leer sola si algo se crea, se borra o cambia de nombre. Lo plegado y lo desplegado siguen igual, y una carpeta nueva sale plegada.
+- **Crear, renombrar y tirar:** los botones de «Archivos» actúan sobre la última carpeta pulsada, que lleva una raya a la izquierda, o sobre el archivo abierto.
+  - Nada sustituye un archivo que ya existe. Lo que se tira va a la papelera del escritorio.
+  - Una carpeta sin `.md` no sale en la lista. Tras crear una, «+ Arch» crea en ella.
+  - Tirar el archivo abierto deja un documento en blanco. Con cambios sin guardar, se queda el texto, sin archivo.
+- **Buscar en la carpeta:** lee los archivos del disco, así que no ve los cambios sin guardar. Como mucho, 20 líneas por archivo y 300 en total.
 
 ## 4. Arquitectura
 

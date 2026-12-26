@@ -5,7 +5,18 @@ namespace bemd_render
 
 /// Quién recibe lo que se teclea.
 @derive(Copy, Eq, Show)
-pub enum Typing { Document, Search, Palette }
+pub enum Typing {
+    Document
+    /// La búsqueda o, si tiene el foco, el reemplazo: ver `View.replace_focus`.
+    Search
+    Palette
+    /// La paleta de `Ctrl+T`.
+    Unified
+    /// La búsqueda en la carpeta.
+    Folder
+    /// La pregunta del panel de archivos.
+    FilePrompt
+}
 
 /// Lo que hay bajo un clic, si no es el documento.
 @derive(Copy, Eq, Show)
@@ -22,25 +33,67 @@ pub enum PanelHit {
     OpenFolder
     /// Una fila de la lista que recibió `set_files`.
     File { index: u64 }
+    /// Uno de los cuatro botones de la pestaña «Archivos».
+    FileAction { action: SidebarHit }
+    /// La pestaña «Buscar», que ya es la que se ve.
+    SearchTab
+    /// Una fila de la lista que recibió `set_folder_found`.
+    Found { index: u64 }
+    /// Los botones de la fila de reemplazo.
+    ReplaceOne
+    ReplaceAll
+}
+
+/// Lo que encontró una búsqueda en la carpeta.
+pub struct FolderFound {
+    pub rows: Vec<SearchResultRow>
+    pub total_hits: u64
+    pub truncated: bool
+}
+
+pub fn FolderFound.new() -> FolderFound { FolderFound { rows: [], total_hits: 0, truncated: false } }
+
+/// El documento con todas las coincidencias sustituidas.
+pub struct Replaced {
+    pub bytes: Vec<u8>
+    pub count: u64
+    /// Dónde queda el cursor.
+    pub caret: u64
 }
 
 /// Lo que ya está pintado de cada panel, un texto por posición.
 priv struct Panels {
     search: Vec<Label>
     palette: Vec<Label>
+    unified: Vec<Label>
     index: Vec<Label>
     files: Vec<Label>
+    found: Vec<Label>
     help: Vec<Label>
     table: Vec<Label>
 }
 
-pub fn View.typing(v: View) -> Typing { v.focused }
+/// Un campo del panel lateral solo cuenta si se ve: el panel puede ocultarse con él abierto.
+pub fn View.typing(v: View) -> Typing {
+    let shown = match v.focused {
+        .Folder => v.files.tab is .Search && v.has_side()
+        .FilePrompt => v.files.tab is .Files && !(v.files.prompt is .None) && v.has_side()
+        _ => true
+    }
+    if shown { v.focused } else { .Document }
+}
 
-/// El teclado vuelve al documento. La búsqueda sigue a la vista.
+/// El teclado vuelve al documento, y se cierran la paleta y la pregunta del panel de archivos. La búsqueda sigue
+/// a la vista.
 pub fn View.type_in_document(mut v: View) {
     v.palette.open = false
+    v.unified.open = false
+    v.files.close_prompt()
     v.focused = .Document
 }
+
+/// Hay una paleta abierta, que se cierra con un clic fuera de ella.
+priv fn has_palette(v: View) -> bool { v.palette.open || v.unified.open }
 
 // ---- Búsqueda ----
 
@@ -51,6 +104,7 @@ pub fn View.open_search(mut v: View) {
     v.type_in_document()
     if !v.search_bar.open { v.set_query("") }
     v.search_bar.open = true
+    v.search_bar.replace_focus = false
     v.focused = .Search
 }
 
@@ -63,7 +117,17 @@ pub fn View.close_search(mut v: View) {
     if v.focused == .Search { v.focused = .Document }
 }
 
-pub fn View.query(v: View) -> str { if v.focused == .Palette { "${v.palette.query()}" } else { "${v.search.query()}" } }
+/// Lo escrito en el campo que recibe el teclado o, si es el documento, en la búsqueda.
+pub fn View.query(v: View) -> str {
+    match v.typing() {
+        .Palette => "${v.palette.query()}"
+        .Unified => "${v.unified.query()}"
+        .Folder => v.folder_query.clone()
+        .FilePrompt => if v.files.prompt is .Input { v.files.prompt_text.clone() } else { "" }
+        .Search if v.replace_focus() => v.replace_query()
+        _ => "${v.search.query()}"
+    }
+}
 
 priv fn View.set_query(mut v: View, query: str) {
     v.search.set_query(query)
@@ -121,6 +185,59 @@ priv fn find_in_leaf(mut v: View, d: bemd_core.Document, group: u64, index: u64,
     }
 }
 
+// ---- Reemplazo ----
+
+/// Abre la búsqueda con la fila de reemplazo. Se empieza escribiendo qué buscar.
+pub fn View.open_replace(mut v: View) {
+    v.open_search()
+    v.search_bar.open_replace()
+}
+
+pub fn View.replace_open(v: View) -> bool { v.search_bar.open && v.search_bar.replace_open }
+
+/// Se teclea en «Reemplazar…» y no en la búsqueda.
+pub fn View.replace_focus(v: View) -> bool { v.replace_open() && v.search_bar.replace_focus }
+
+pub fn View.toggle_replace_focus(mut v: View) { v.search_bar.toggle_focus() }
+
+pub fn View.replace_query(v: View) -> str { v.search_bar.replace_query.clone() }
+
+pub fn View.set_replace_query(mut v: View, text: str) { v.search_bar.replace_query = text.clone() }
+
+/// La sustitución de la coincidencia activa. Tras aplicarla hay que llamar a `search_near(next_caret)`.
+pub fn View.replace_one(mut v: View, d: bemd_core.Document) -> Option<bemd_core.ReplaceEdit> {
+    search_again(mut v, d)
+    v.search.replace_current_edit(v.search_bar.replace_query)
+}
+
+/// Todas las sustituciones. El cursor `caret` se queda junto al mismo texto.
+pub fn View.replace_all(mut v: View, d: bemd_core.Document, caret: u64) -> Option<Replaced> {
+    search_again(mut v, d)
+    let .Some(done) = v.search.replace_all_bytes(d.buffer, v.search_bar.replace_query) else { return .None }
+    let (bytes, count) = done
+    // Dentro de una coincidencia, el cursor va a su principio.
+    let at = caret
+    let before: u64 = 0
+    for m in v.search.matches {
+        if m.end <= caret { before += 1 } else {
+            if m.start < caret { at = m.start }
+            break
+        }
+    }
+    let size = v.search.matches[0].end - v.search.matches[0].start
+    .Some(Replaced { bytes, count, caret: at - before * size + before * v.search_bar.replace_query.len() })
+}
+
+/// Pone al día la búsqueda y activa la coincidencia de `at` o la primera que la sigue.
+pub fn View.search_near(mut v: View, d: bemd_core.Document, at: u64) -> Option<bemd_core.Match> {
+    search_again(mut v, d)
+    v.found_now += 1
+    v.search.jump_near(at)
+}
+
+/// Hay un botón «Reemplazar» bajo un punto. Pulsarlo deprisa cuenta cada vez.
+pub fn View.on_replace_one(v: View, x: f32, y: f32) -> bool { !has_palette(v) && v.search_bar.hit(x, y) is .ReplaceOne }
+
 // ---- Títulos ----
 
 /// Pone al día la lista de títulos si cambió el documento.
@@ -163,9 +280,65 @@ pub fn View.set_index(mut v: View, on: bool) {
 /// Desplaza la lista del panel lateral si el puntero está encima. Falso si no lo está.
 pub fn View.scroll_index(mut v: View, x: f32, y: f32, dy: f32) -> bool {
     if !contains(v.files.area, x, y) { return false }
-    if v.files.tab is .Files { v.files.scroll_by(dy) } else { v.sidebar.scroll_by(dy) }
+    match v.files.tab {
+        .Files => { v.files.scroll_by(dy) }
+        .Outline => { v.sidebar.scroll_by(dy) }
+        .Search => { v.folder_search.scroll_by(dy) }
+    }
     true
 }
+
+// ---- Paleta de Ctrl+T ----
+
+/// Abre la paleta con los archivos de la carpeta y los recientes, y los títulos de `d`.
+pub fn View.open_unified(mut v: View, d: bemd_core.Document, folder: [PaletteFile], recent: [str]) {
+    v.type_in_document()
+    read_outline(mut v, d)
+    v.unified.open_files()
+    v.unified.set_sources(folder, recent, v.headings)
+    v.focused = .Unified
+}
+
+pub fn View.filter_unified(mut v: View, query: str) { v.unified.set_query(query) }
+
+pub fn View.unified_key(mut v: View, key: PaletteKey) -> UnifiedAction {
+    let action = v.unified.key(key)
+    if !v.unified.open { v.focused = .Document }
+    action
+}
+
+/// Un clic con la paleta abierta. `.None` si no lo está.
+pub fn View.unified_click(mut v: View, x: f32, y: f32) -> Option<UnifiedAction> {
+    if !v.unified.open { return .None }
+    let action = v.unified.hit_click(x, y)
+    if !v.unified.open { v.focused = .Document }
+    .Some(action)
+}
+
+// ---- Búsqueda en la carpeta ----
+
+/// Pasa el panel lateral a la pestaña «Buscar» y le da el teclado. Lo escrito sigue ahí.
+pub fn View.open_folder_search(mut v: View) {
+    v.type_in_document()
+    v.files.tab = .Search
+    v.set_index(true)
+    v.focused = .Folder
+}
+
+pub fn View.folder_query(v: View) -> str { v.folder_query.clone() }
+
+/// Cambia lo escrito. Buscarlo es cosa de la app, que contesta con `set_folder_found`.
+pub fn View.set_folder_query(mut v: View, query: str) { v.folder_query = query.clone() }
+
+pub fn View.set_folder_found(mut v: View, move found: FolderFound) { v.folder_found = found }
+
+/// Dónde lleva la fila `index`: la posición de su archivo entre los resultados y el byte de la coincidencia.
+pub fn View.found_at(v: View, index: u64) -> Option<(u64, u64)> {
+    let .Some(row) = v.folder_found.rows.get_view(index) else { return .None }
+    .Some((row.file_index, row.byte_offset))
+}
+
+// ---- Archivos ----
 
 /// Lo que enseña la pestaña «Archivos». `folder` es el nombre de la carpeta, vacío si no hay ninguna.
 pub fn View.set_files(mut v: View, folder: str, move items: Vec<FileItem>) {
@@ -177,11 +350,39 @@ pub fn View.side_tab(v: View) -> SidebarTab { v.files.tab }
 
 pub fn View.set_side_tab(mut v: View, tab: SidebarTab) { v.files.tab = tab }
 
+/// Pide un nombre bajo los botones de la pestaña «Archivos», que tiene que ser la que se ve. `text` ya sale escrito.
+pub fn View.ask_file_name(mut v: View, label: str, text: str) {
+    v.type_in_document()
+    v.files.ask_name(label, text)
+    v.focused = .FilePrompt
+}
+
+/// Pide confirmar ahí mismo algo que afecta a `name`.
+pub fn View.ask_file_confirm(mut v: View, label: str, name: str) {
+    v.type_in_document()
+    v.files.ask_confirm(label, name)
+    v.focused = .FilePrompt
+}
+
+pub fn View.close_file_prompt(mut v: View) {
+    v.files.close_prompt()
+    if v.focused == .FilePrompt { v.focused = .Document }
+}
+
+/// Cambia el nombre que se está escribiendo. En una confirmación no hay nada que cambiar.
+pub fn View.set_file_name(mut v: View, text: str) { if v.files.prompt is .Input { v.files.prompt_text = text.clone() } }
+
 /// El panel lateral se ve: está pedido y la ventana le deja sitio.
 pub fn View.has_side(v: View) -> bool { frame_of(v).side.w > 0.0 }
 
 /// Pliega o despliega una carpeta de la lista. `key` es su ruta desde la raíz.
 pub fn View.toggle_dir(mut v: View, key: str) { v.files.toggle_dir(key) }
+
+/// Pliega una carpeta de la lista. Si ya lo estaba, no cambia.
+pub fn View.fold_dir(mut v: View, key: str) { let _ = v.files.collapsed.insert(key.clone()) }
+
+/// Despliega las carpetas que llevan a la fila `index` de la lista.
+pub fn View.unfold_to(mut v: View, index: u64) { v.files.expand_ancestors(v.file_items, index) }
 
 /// La lista es de otra raíz: pliega todas sus carpetas, salvo las que llevan al archivo abierto.
 pub fn View.fold_files(mut v: View) {
@@ -190,9 +391,9 @@ pub fn View.fold_files(mut v: View) {
     for i in 0..v.file_items.len() { if v.file_items[i].active { v.files.expand_ancestors(v.file_items, i) } }
 }
 
-/// El botón de la barra superior que hay bajo un punto. `.None` con la paleta abierta, que se cierra con
+/// El botón de la barra superior que hay bajo un punto. `.None` con una paleta abierta, que se cierra con
 /// un clic fuera de ella.
-pub fn View.toolbar_at(v: View, x: f32, y: f32) -> ChromeAction { if v.palette.open { .None } else { v.chrome.hit_action(x, y) } }
+pub fn View.toolbar_at(v: View, x: f32, y: f32) -> ChromeAction { if has_palette(v) { .None } else { v.chrome.hit_action(x, y) } }
 
 /// El punto está sobre la pista `F1 atajos` de la barra inferior.
 pub fn View.hit_help(v: View, x: f32, y: f32) -> bool { v.chrome.hit_help(x, y) }
@@ -203,8 +404,8 @@ pub fn View.pin_to_top(mut v: View) { v.pin = .Some(std.f32.round(TOP * v.ui_sca
 /// Si el cursor no se ve, el próximo fotograma lo deja hacia el centro y no pegado al borde.
 pub fn View.center_caret(mut v: View) { v.centered = true }
 
-/// Qué panel hay bajo un clic. Pulsar en la caja de búsqueda le da el teclado, y fuera de la paleta la
-/// cierra.
+/// Qué panel hay bajo un clic. Pulsar en un campo le da el teclado, y fuera de la paleta la cierra. La de
+/// `Ctrl+T` va aparte, con `unified_click`.
 pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> PanelHit {
     if v.palette.open {
         if !contains(v.palette.area, x, y) { v.type_in_document() }
@@ -212,11 +413,28 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
     }
     if v.search_bar.open && contains(v.search_bar.area, x, y) {
         v.focused = .Search
+        match v.search_bar.hit(x, y) {
+            .None => {}
+            .FindBox => { v.search_bar.replace_focus = false }
+            .ReplaceBox => { v.search_bar.replace_focus = true }
+            .ReplaceOne => { return .ReplaceOne }
+            .ReplaceAll => { return .ReplaceAll }
+        }
         return .Panel
     }
     if !contains(v.files.area, x, y) {
-        v.focused = .Document
+        v.type_in_document()
         return .None
+    }
+    if v.files.tab is .Search {
+        match v.folder_search.hit(x, y) {
+            .None => {}
+            .QueryBox => {
+                v.focused = .Folder
+                return .Panel
+            }
+            .ResultRow { index } => { return .Found(index) }
+        }
     }
     match v.files.hit(x, y) {
         .TabOutline => {
@@ -229,26 +447,38 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
         }
         .TabSearch => {
             v.files.tab = .Search
-            return .Panel
+            v.focused = .Folder
+            return .SearchTab
         }
-        .NewFile | .NewFolder | .RenameEntry | .TrashEntry => { return .Panel }
-        .OpenFolder => { return .OpenFolder }
-        .FileIndex { index } => { return .File(index) }
+        .NewFile | .NewFolder | .RenameEntry | .TrashEntry => { return .FileAction { action: v.files.hit(x, y) } }
+        .OpenFolder => {
+            v.close_file_prompt()
+            return .OpenFolder
+        }
+        .FileIndex { index } => {
+            v.close_file_prompt()
+            return .File(index)
+        }
         .None => {}
     }
     // La lista tiene que ser la que se ve: los títulos se leen al dibujar.
-    if v.outline_stale { return .Panel }
+    if v.outline_stale || !(v.files.tab is .Outline) { return .Panel }
     if v.sidebar.hit_sidebar(x, y) is .Some(i) { .Heading { at: v.heading_at(d, i) } } else { .Panel }
 }
 
 // ---- Dibujo ----
 
-/// Dibuja los paneles abiertos encima de todo: el lateral, búsqueda, paleta y ayuda. Falso si faltó sitio
+/// Dibuja los paneles abiertos encima de todo: el lateral, búsqueda, paletas y ayuda. Falso si faltó sitio
 /// en el atlas.
 priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Painter } {
     let k = v.ui_scale
+    let typing = v.typing()
     v.files.update(frame, v.files_folder, v.file_items)
-    if !emit_paint(v.files.paint, mut v.panels.files, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
+    let naming = typing == .FilePrompt && v.files.prompt is .Input
+    if !emit_paint(v.files.paint, mut v.panels.files, mut v.atlas, mut v.cost, mut v.draws, k, naming) { return false }
+    let results = if v.files.tab is .Search { v.files.body } else { Rect {} }
+    v.folder_search.update(results, k, v.folder_query, typing == .Folder, v.folder_found.rows, v.folder_found.total_hits, v.folder_found.truncated)
+    if !emit_paint(v.folder_search.paint, mut v.panels.found, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Folder && results.h > 0.0) { return false }
     // El índice ocupa lo que queda bajo las pestañas, y nada si se ven los archivos.
     let list = if v.files.tab is .Outline { v.files.body } else { Rect {} }
     let active: Option<u64> = if list.w > 0.0 { bemd_core.active_heading(v.headings, v.lit_caret) } else { .None }
@@ -257,9 +487,11 @@ priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Pa
     // Encima del panel lateral, que llega hasta la barra, y debajo de lo que se abre sobre la página.
     if frame.top.h > 0.0 { emit_blood_bar_edge(frame.top.x, frame.top.h, frame.top.w, k, mut v.draws) }
     v.search_bar.update(frame, v.search)
-    if !emit_paint(v.search_bar.paint, mut v.panels.search, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Search) { return false }
+    if !emit_paint(v.search_bar.paint, mut v.panels.search, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Search) { return false }
     v.palette.update(frame, v.headings)
-    if !emit_paint(v.palette.paint, mut v.panels.palette, mut v.atlas, mut v.cost, mut v.draws, k, v.focused == .Palette) { return false }
+    if !emit_paint(v.palette.paint, mut v.panels.palette, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Palette) { return false }
+    v.unified.update(frame)
+    if !emit_paint(v.unified.paint, mut v.panels.unified, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Unified) { return false }
     // La última: su velo tapa todo lo demás.
     v.help.update(frame)
     emit_paint(v.help.paint, mut v.panels.help, mut v.atlas, mut v.cost, mut v.draws, k, false)

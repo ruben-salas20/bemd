@@ -128,9 +128,13 @@ También puedes arrastrar un `.md` a la ventana.
 | `Ctrl+Shift+P` | Abrir una carpeta y ver sus archivos `.md` |
 | `Ctrl+S` / `Ctrl+Shift+S` | Guardar / guardar como |
 | `Ctrl+Q` | Cerrar. Con cambios sin guardar, la segunda pulsación los descarta |
+| `Ctrl+T` | Ir a un archivo de la carpeta o reciente. Con `>` delante, a un comando; con `#`, a un título |
 | `Ctrl+F`, `Enter` / `Shift+Enter` | Buscar, coincidencia siguiente / anterior |
+| `Ctrl+H` | Buscar y reemplazar. `Tab` cambia de campo; en el segundo, `Enter` reemplaza una y `Ctrl+Enter`, todas |
+| `Ctrl+Shift+F` | Buscar en todos los `.md` de la carpeta |
 | `Ctrl+O` | Ir a un título. Basta con escribir parte del nombre |
-| `Ctrl+Shift+O` | Mostrar u ocultar el panel lateral, con títulos y archivos |
+| `Ctrl+Shift+O` | Mostrar u ocultar el panel lateral, con títulos, archivos y búsqueda |
+| `F2` | Renombrar el archivo abierto, o la carpeta que acabas de pulsar en el panel lateral |
 
 ### Texto
 
@@ -155,12 +159,13 @@ También puedes arrastrar un `.md` a la ventana.
 
 | Gesto | Acción |
 |---|---|
-| `Ctrl`+clic en un enlace | Abrirlo en el navegador predeterminado |
+| `Ctrl`+clic en un enlace | Abrirlo: una dirección, en el navegador; otro archivo, en `bemd`; `#título`, saltando a él |
 | Clic en un enlace, en Lectura o a la derecha en Doble | Lo mismo |
 | Clic en una casilla | Marcarla o desmarcarla |
 | Doble clic / triple clic | Seleccionar la palabra / el bloque |
 
-Solo se abren direcciones `https://`, `http://` y `mailto:`, y las que empiezan por `www.`.
+Al navegador solo van las direcciones `https://`, `http://` y `mailto:`, y las que empiezan por `www.`.
+Un enlace a un archivo nunca lo ejecuta: si no es texto, `bemd` avisa y no lo abre.
 
 <details>
 <summary><b>Cuando <code>bemd</code> pregunta, y otros teclados</b></summary>
@@ -212,7 +217,7 @@ blood_fx = true
 - `bemd` ignora sin avisar las claves que no conoce.
 - Si cambias la letra con `Ctrl++` o `Ctrl+-`, ese tamaño manda hasta que pulses `Ctrl+0`.
 
-`bemd` recuerda las rutas del último archivo y la última carpeta, y el tamaño de letra, en `~/.local/state/bemd/state.toml`. Nunca guarda ahí texto de tus documentos.
+`bemd` recuerda las rutas de los 12 últimos archivos y de la última carpeta, y el tamaño de letra, en `~/.local/state/bemd/state.toml`. Nunca guarda ahí texto de tus documentos.
 
 ## Arquitectura
 

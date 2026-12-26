@@ -8,6 +8,8 @@ const TEST_SCALE: f32 = 1.25
 const VERSION: str = "bemd 0.1.0 (Blood 0.0.20)\n"
 
 const CONFLICT_NOTICE: str = "Otro programa cambió este archivo. Alt+M: conservar lo mío. Alt+D: cargar lo del disco."
+const NO_SIDE_NOTICE: str = "El panel lateral no se ve en el modo zen ni en una ventana estrecha."
+const NO_FOLDER_NOTICE: str = "No hay ninguna carpeta abierta. Ctrl+Shift+P abre una."
 const MISSING_NOTICE: str = "El archivo ya no está en el disco. Ctrl+S lo vuelve a crear."
 
 const HELP: str = """
@@ -71,8 +73,23 @@ priv fn load(path: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.S
 
 /// Lo que espera respuesta, porque hacerlo descartaría el texto que hay.
 priv enum Next {
-    Open { path: str }
+    Open { path: str, place: Place }
     Blank
+}
+
+/// A qué parte ir de un documento recién abierto.
+priv enum Place {
+    Start
+    Byte { at: u64 }
+    Title { slug: str }
+}
+
+/// Lo que se hará si se acepta la pregunta del panel de archivos.
+priv enum FileTask {
+    NewFile { dir: str }
+    NewFolder { dir: str }
+    Rename { path: str }
+    Trash { path: str }
 }
 
 /// El editor junto con su archivo: abrir, guardar, vigilar y avisar. El teclado y el ratón pasan
@@ -85,6 +102,11 @@ pub struct Session {
     priv home: Option<str>
     /// La carpeta de la pestaña «Archivos».
     priv tree: Option<FolderTree>
+    /// La última carpeta pulsada o creada: sobre ella actúan los botones, en vez de sobre el archivo abierto.
+    priv picked: Option<str>
+    priv task: Option<FileTask>
+    /// Los archivos de los resultados de la búsqueda en la carpeta.
+    priv found: Vec<str>
     /// Lo que retomará la próxima sesión. Aquí solo se apunta: al disco lo lleva `save_state`.
     priv state: AppState
     priv state_changed: bool
@@ -102,11 +124,12 @@ pub fn Session.resume(move state: AppState, move home: Option<str>) -> Session n
     let last: Option<Vec<u8>> = if state.last_file is .Some(p) { reopen(p) } else { .None }
     let path: Option<str> = if last.is_some() { state.last_file.clone() } else { .None }
     let bytes = move last ?? std.bytes.of_str(SAMPLE)
-    let tree: Option<FolderTree> = if state.last_folder is .Some(dir) && kind_of(dir) == .Some(.Dir) { .Some(FolderTree.scan(dir)) } else { .None }
+    let folder: Option<str> = if state.last_folder is .Some(dir) && kind_of(dir) == .Some(.Dir) { .Some(dir.clone()) } else { .None }
     // La carpeta retomada manda aunque el archivo sea de otra.
-    if tree is .None { return Session.start(bytes, move path, move home, .None, move state) }
-    let s = Session.bare(bytes, move path, move home, move tree, move state)
+    let .Some(root) = folder else { return Session.start(bytes, move path, move home, .None, move state) }
+    let s = Session.bare(bytes, move path, move home, .None, move state)
     s.follow_file()
+    s.scan(root)
     s.list_files()
     s.editor.view.fold_files()
     s
@@ -138,7 +161,7 @@ priv fn Session.start(bytes: [u8], move path: Option<str>, move home: Option<str
 /// Sin vigilar el archivo ni mirar su carpeta.
 priv fn Session.bare(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>, move state: AppState) -> Session needs { Platform } {
     let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
-    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, state, state_changed: false, configured_size: 0.0 }
+    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, picked: .None, task: .None, found: [], state, state_changed: false, configured_size: 0.0 }
     s.configured_size = s.editor.view.font_size()
     if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
     s
@@ -182,6 +205,10 @@ priv fn Session.follow_file(mut s: Session) needs { Platform, std.sys.Fs } {
         s.state.last_file = .Some(full)
         s.state_changed = true
     }
+    if absolute(path) is .Some(full) && !(s.state.recent_files.get_view(0) is .Some(newest) && newest == full) {
+        s.state.push_recent(full)
+        s.state_changed = true
+    }
     Platform.set_title("${display_path(path, s.home)} · bemd")
     // Los cambios ocurren en la carpeta del destino, no en la del enlace.
     if Platform.watch_file(std.path.resolve(path) ?? path.clone()) != 0 {
@@ -197,17 +224,18 @@ priv fn Session.refresh_bar(mut s: Session) {
     if s.editor.path is .Some(p) { s.editor.view.set_title(p, unsaved) } else { s.editor.view.set_title("", unsaved) }
 }
 
-pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.sys.Env, std.os.Libc } {
     if is_held_confirmation(ev) { return }
     match ev.kind {
         EV_FILE_CHANGED => { let _ = s.sync_disk() }
-        EV_DROP_FILE => { s.request(.Open(event_string(ev))) }
+        EV_DIR_CHANGED => { s.rescan() }
+        EV_DROP_FILE => { s.request(.Open { path: event_string(ev), place: .Start }) }
         EV_DIALOG_OPEN | EV_DIALOG_SAVE => {
             let path = event_string(ev)
             if ev.key == 1 {
                 s.tell("No pude mostrar el diálogo: ${last_error()}")
             } else if path.len() > 0 {
-                if ev.kind == EV_DIALOG_OPEN { s.request(.Open(path)) } else { s.save_as(path) }
+                if ev.kind == EV_DIALOG_OPEN { s.request(.Open { path, place: .Start }) } else { s.save_as(path) }
             }
         }
         EV_DIALOG_FOLDER => {
@@ -228,7 +256,6 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             let edits = s.editor.edits
             let size = s.editor.view.font_size()
             s.editor.handle(ev)
-            if s.editor.view.font_size() != size { s.note_font_size() }
             // Al irse un aviso del editor vuelve el del archivo, si lo hay.
             if hinted && !s.editor.hinting { s.show_state() }
             // El ratón también edita: marca casillas.
@@ -236,6 +263,7 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
                 s.tracker.typed(std.perf.now_ns(), s.editor.unsaved())
             }
             s.answer(std.mem.replace(mut s.editor.asked, .None))
+            if s.editor.view.font_size() != size { s.note_font_size() }
         }
     }
 }
@@ -267,6 +295,18 @@ priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, be
             s.ask_file()
         }
         'n' if ctrl => { s.request(.Blank) }
+        't' if ctrl => {
+            s.settle_notice()
+            s.open_unified()
+        }
+        'f' if ctrl && (ev.mods & MOD_SHIFT) != 0 => {
+            s.settle_notice()
+            s.open_folder_search()
+        }
+        KEY_F2 => {
+            s.settle_notice()
+            s.ask_file_action(.RenameEntry)
+        }
         'd' if alt && s.pending.is_some() => {
             if std.mem.take(mut s.pending) is .Some(next) { s.go(next) }
         }
@@ -280,6 +320,9 @@ priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, be
     }
     true
 }
+
+/// Una tecla que abre un panel cancela, como cualquier otra, la pregunta a medias.
+priv fn Session.settle_notice(mut s: Session) { if s.pending.is_some() { s.cancel() } else if s.editor.hinting { s.show_state() } }
 
 priv fn folder_of(path: str) -> str needs { std.sys.Fs } {
     let full = std.path.resolve(path) ?? path.clone()
@@ -296,8 +339,8 @@ priv fn Session.ask_folder(s: Session) needs { Platform, std.sys.Fs } {
     Platform.dialog_folder(if s.tree is .Some(t) { t.root } else if s.editor.path is .Some(p) { folder_of(p) } else { "" })
 }
 
-/// Lo que se pulsó en el panel lateral o en la barra superior.
-priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+/// Lo que pidió el editor y necesita el disco.
+priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.sys.Env, std.os.Libc } {
     match asked {
         .None => {}
         .ShowFiles => { if s.tree is .Some(t) && t.entries.len() > 0 {} else { s.read_own_folder() } }
@@ -307,18 +350,302 @@ priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bem
         .Open { index } => {
             let .Some(t) = s.tree else { return }
             let .Some(entry) = t.entries.get_view(index) else { return }
-            if entry.is_dir { return s.editor.view.toggle_dir(entry.rel_path) }
             let path = entry.full_path.clone()
-            if !s.own_path().is(path) { s.request(.Open(path)) }
+            if entry.is_dir {
+                s.editor.view.toggle_dir(entry.rel_path)
+                s.picked = .Some(path)
+                s.list_files()
+                return
+            }
+            s.picked = .None
+            s.list_files()
+            s.open_or_go(path, .Start)
         }
+        .FileAction { action } => { s.ask_file_action(action) }
+        .AcceptPrompt => { s.accept_prompt() }
+        .SearchFolder => { s.find_in_folder() }
+        .OpenFound { index } => {
+            let .Some(place) = s.editor.view.found_at(index) else { return }
+            if s.found.get_cloned(place.0) is .Some(path) { s.open_or_go(path, .Byte(place.1)) }
+        }
+        .OpenPath { path } => { s.open_or_go(path, .Start) }
+        .Run { id } => { s.run_command(id) }
+        .FollowLink { path, anchor } => { s.follow_link(path, anchor) }
     }
+}
+
+/// Abre `path` con la pregunta de siempre si hay cambios sin guardar. Si ya es el abierto, solo va al sitio.
+priv fn Session.open_or_go(mut s: Session, path: str, move place: Place) needs { Platform, std.sys.Fs } {
+    let own = s.own_path()
+    if own.is(path) || absolute(path) == .Some(own.real.clone()) { s.arrive(place) } else { s.request(.Open { path: path.clone(), place }) }
+}
+
+priv fn Session.arrive(mut s: Session, place: Place) {
+    match place {
+        .Start => {}
+        .Byte { at } => { s.editor.go_to_offset(at) }
+        .Title { slug } => { s.editor.go_to_anchor(slug) }
+    }
+}
+
+/// Un enlace a otro archivo, relativo a la carpeta del documento. Solo se abre en `bemd`: nunca se ejecuta ni se
+/// pasa al sistema.
+priv fn Session.follow_link(mut s: Session, path: str, anchor: Option<str>) needs { Platform, std.sys.Fs } {
+    let .Some(from) = s.editor.path.clone() else { return s.editor.hint("Guarda este documento para poder abrir sus enlaces a otros archivos.") }
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(parent_dir(from) ?? ".", path) })
+    match kind_of(full) {
+        .Some(.File) => { s.open_or_go(full, if anchor is .Some(slug) { .Title(slug.clone()) } else { .Start }) }
+        .Some(_) => { s.editor.hint("${display_path(full, s.home)} no es un archivo.") }
+        .None => { s.editor.hint("No encuentro ${display_path(full, s.home)}") }
+    }
+}
+
+// ---- Paleta de Ctrl+T ----
+
+priv fn Session.open_unified(mut s: Session) needs { std.sys.Fs } {
+    let files: Vec<bemd_render.PaletteFile> = []
+    if s.tree is .Some(t) {
+        // Los recientes tienen la ruta completa: con otra, un archivo saldría dos veces.
+        let root = if t.root.starts_with("/") { t.root.clone() } else { absolute(t.root) ?? t.root.clone() }
+        for e in t.entries { if !e.is_dir { files.push(bemd_render.PaletteFile { label: e.rel_path.clone(), path: std.path.join(root, e.rel_path) }) } }
+    }
+    s.editor.open_unified(files, s.state.recent_files)
+}
+
+/// Lo mismo que hace su atajo.
+priv fn Session.run_command(mut s: Session, id: bemd_render.CommandId) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    match id {
+        .OpenFile => { s.ask_file() }
+        .OpenFolder => { s.ask_folder() }
+        .NewFile => { s.request(.Blank) }
+        .Save => { s.save() }
+        .SaveAs => { s.ask_save_as() }
+        .FindReplace => { s.editor.start_replace() }
+        .FindInFolder => { s.open_folder_search() }
+        .ModeLive => { s.editor.set_mode(.Live) }
+        .ModeRead => { s.editor.set_mode(.Read) }
+        .ModeSplit => { s.editor.set_mode(.Split) }
+        .ToggleZen => { s.editor.view.set_zen(!s.editor.view.zen) }
+        .ToggleSidebar => { s.editor.toggle_side() }
+        .ToggleHelp => { s.editor.open_help() }
+        .ZoomIn => { s.editor.view.step_font_size(1.0) }
+        .ZoomOut => { s.editor.view.step_font_size(-1.0) }
+        .ZoomReset => { s.editor.view.set_zoom(1.0) }
+        .ToggleBloodFx => { s.editor.view.blood_fx = !s.editor.view.blood_fx }
+    }
+}
+
+// ---- Buscar en la carpeta ----
+
+priv fn Session.open_folder_search(mut s: Session) needs { Platform, std.sys.Fs } {
+    s.editor.open_folder_search()
+    s.find_in_folder()
+    if !s.editor.view.has_side() { s.tell(NO_SIDE_NOTICE) }
+}
+
+/// Busca lo escrito en la pestaña «Buscar», tal como están los archivos en el disco.
+priv fn Session.find_in_folder(mut s: Session) needs { Platform, std.sys.Fs } {
+    if s.tree is .None { s.read_own_folder() }
+    let found = bemd_render.FolderFound.new()
+    let paths: Vec<str> = []
+    if s.tree is .Some(t) {
+        let result = search_folder(t, s.editor.view.folder_query())
+        found.total_hits = result.total_hits
+        found.truncated = result.truncated
+        for g in result.groups {
+            let file_index = paths.len()
+            // Pulsar la cabecera lleva a la primera coincidencia.
+            found.rows.push(bemd_render.SearchResultRow { is_file: true, label: g.rel_path.clone(), detail: "${g.hits.len()}", file_index, byte_offset: g.hits[0].byte_offset, line: 0 })
+            for h in g.hits { found.rows.push(bemd_render.SearchResultRow { is_file: false, label: h.snippet.clone(), detail: "", file_index, byte_offset: h.byte_offset, line: h.line }) }
+            paths.push(g.full_path.clone())
+        }
+    } else { s.editor.hint(NO_FOLDER_NOTICE) }
+    s.found = paths
+    s.editor.view.set_folder_found(move found)
+}
+
+// ---- Crear, renombrar y tirar ----
+
+/// Pregunta lo que haga falta en el panel lateral, que se abre si no se veía.
+priv fn Session.ask_file_action(mut s: Session, action: bemd_render.SidebarHit) needs { Platform, std.sys.Fs } {
+    s.editor.leave_text()
+    if s.tree is .None { s.read_own_folder() }
+    s.editor.view.set_side_tab(.Files)
+    s.editor.view.set_index(true)
+    if !s.editor.view.has_side() { return s.tell(NO_SIDE_NOTICE) }
+    if action is .NewFile | .NewFolder {
+        let .Some(dir) = s.target_dir() else { return s.editor.hint(NO_FOLDER_NOTICE) }
+        let inside = if s.tree is .Some(t) && t.root == dir { "" } else { " en ${std.path.file_name(dir) ?? dir.clone()}" }
+        if action is .NewFile {
+            s.editor.view.ask_file_name("Nuevo archivo$inside", "")
+            s.task = .Some(.NewFile(dir))
+        } else {
+            s.editor.view.ask_file_name("Nueva carpeta$inside", "")
+            s.task = .Some(.NewFolder(dir))
+        }
+        return
+    }
+    let current = if s.picked.is_some() { s.picked.clone() } else { s.editor.path.clone() }
+    let .Some(path) = current else { return s.editor.hint("Este documento aún no tiene archivo. Ctrl+S lo guarda.") }
+    let name = std.path.file_name(path) ?? path.clone()
+    if action is .RenameEntry {
+        s.editor.view.ask_file_name("Renombrar", name)
+        s.task = .Some(.Rename(path))
+    } else {
+        s.editor.view.ask_file_confirm(if s.picked.is_some() { "¿Carpeta a la papelera?" } else { "¿Enviar a la papelera?" }, name)
+        s.task = .Some(.Trash(path))
+    }
+}
+
+/// Dónde se crea: en la carpeta elegida, en la del archivo abierto o en la raíz. `.None` sin carpeta abierta.
+priv fn Session.target_dir(s: Session) -> Option<str> needs { std.sys.Fs } {
+    let .Some(t) = s.tree else { return .None }
+    if s.picked is .Some(dir) { return .Some(dir.clone()) }
+    let own = s.own_path()
+    for e in t.entries { if own.is(e.full_path) && e.depth > 0 { return parent_dir(e.full_path) } }
+    .Some(t.root.clone())
+}
+
+/// Hace lo que se preguntó. Si no se puede, lo dice y deja la pregunta abierta para corregir el nombre.
+priv fn Session.accept_prompt(mut s: Session) needs { Platform, std.sys.Fs, std.sys.Env } {
+    let name = s.editor.view.query()
+    let .Some(task) = std.mem.take(mut s.task) else { return s.editor.view.close_file_prompt() }
+    let failed: Option<FileOpError> = try {
+        match task {
+            .NewFile { dir } => {
+                let path = create_markdown_file(dir, name)?
+                s.editor.view.close_file_prompt()
+                s.rescan()
+                s.unfold_to(path)
+                s.open_or_go(path, .Start)
+            }
+            .NewFolder { dir } => {
+                s.picked = .Some(create_subfolder(dir, name)?)
+                s.editor.view.close_file_prompt()
+                s.rescan()
+                s.editor.hint("Carpeta «$name» creada. Saldrá en la lista cuando tenga un .md: «+ Arch» lo crea en ella.")
+            }
+            .Rename { path } => {
+                // Después de renombrar ya no se puede saber a dónde llevaba la ruta de antes.
+                let own = s.own_path()
+                let to = rename_path(path, name)?
+                s.editor.view.close_file_prompt()
+                s.renamed(own, path, to)
+            }
+            .Trash { path } => {
+                let own = s.own_path()
+                name = std.path.file_name(path) ?? path.clone()
+                let _ = trash_path(path)?
+                s.editor.view.close_file_prompt()
+                s.trashed(own, path, name)
+            }
+        }
+        .None
+    } catch { e => .Some(e) }
+    let .Some(e) = failed else { return }
+    if task is .Trash(_) { s.editor.view.close_file_prompt() } else { s.task = .Some(task) }
+    s.editor.hint(file_op_problem(name, e))
+}
+
+priv fn file_op_problem(name: str, e: FileOpError) -> str {
+    match e {
+        .InvalidName => if name.trim().is_empty() { "Escribe un nombre." } else { "«$name» no vale como nombre: no puede llevar «/» ni ser «.», «..» o demasiado largo." }
+        .AlreadyExists => "Ya existe «$name» en esa carpeta."
+        .NotFound => "Ya no está en el disco lo que ibas a cambiar."
+        .Io { detail } => "No pude hacerlo: $detail."
+    }
+}
+
+/// `path` se llama ahora `to`. `own` es la ruta que tenía el archivo abierto.
+priv fn Session.renamed(mut s: Session, own: OwnPath, path: str, to: str) needs { Platform, std.sys.Fs } {
+    if path == to { return }
+    s.forget(path)
+    if s.picked is .Some(p) && p == path { s.picked = .Some(to.clone()) }
+    if own.after(path, to) is .Some(now) {
+        // `path` puede ser relativa, y los recientes se guardan completos.
+        s.forget(own.real)
+        s.editor.set_path(now.clone())
+        s.tracker.path = now
+        s.follow_file()
+    }
+    s.rescan()
+}
+
+/// `path` está en la papelera. Si era el archivo abierto, o su carpeta, queda un documento en blanco; con
+/// cambios sin guardar, se queda el texto.
+priv fn Session.trashed(mut s: Session, own: OwnPath, path: str, name: str) needs { Platform, std.sys.Fs } {
+    s.forget(path)
+    s.picked = .None
+    let kept = ""
+    if own.after(path, path).is_some() {
+        s.forget(own.real)
+        if s.editor.unsaved() {
+            s.editor.clear_path()
+            let tracker = FileTracker.new("", "")
+            tracker.copy_autosave(s.tracker)
+            s.tracker = tracker
+            s.follow_file()
+            kept = " Tu texto sin guardar sigue aquí, sin archivo."
+        } else { s.replace_with("", .None) }
+    }
+    s.rescan()
+    s.editor.hint("«$name» está en la papelera.$kept")
+}
+
+/// Olvida lo que la próxima sesión ya no encontraría en `path`, que puede ser una carpeta.
+priv fn Session.forget(mut s: Session, path: str) {
+    let kept: Vec<str> = []
+    for p in s.state.recent_files { if !is_within(p, path) { kept.push(p.clone()) } }
+    if kept.len() != s.state.recent_files.len() {
+        s.state.recent_files = kept
+        s.state_changed = true
+    }
+    if s.state.last_file is .Some(p) && is_within(p, path) {
+        s.state.last_file = .None
+        s.state_changed = true
+    }
+}
+
+/// `path` es `top` o está dentro.
+priv fn is_within(path: str, top: str) -> bool { path == top || path.starts_with("$top/") }
+
+/// Despliega las carpetas que llevan a `path`.
+priv fn Session.unfold_to(mut s: Session, path: str) {
+    let .Some(t) = s.tree else { return }
+    for i in 0..t.entries.len() { if t.entries[i].full_path == path { return s.editor.view.unfold_to(i) } }
+}
+
+/// Lee `root` y la vigila.
+priv fn Session.scan(mut s: Session, root: str) needs { Platform, std.sys.Fs } {
+    // Primero vigilar: así, lo que cambie mientras se lee llega como aviso.
+    if Platform.watch_dir(root) != 0 { s.editor.view.set_notice("No puedo avisar si cambia esta carpeta: ${last_error()}") }
+    s.tree = .Some(FolderTree.scan(root))
+}
+
+/// Vuelve a leer la misma carpeta. Lo plegado y lo desplegado siguen igual, y lo nuevo sale plegado.
+priv fn Session.rescan(mut s: Session) needs { Platform, std.sys.Fs } {
+    let known: Set<str> = Set.new()
+    let root = ""
+    if s.tree is .Some(t) {
+        root = t.root.clone()
+        for e in t.entries { if e.is_dir { let _ = known.insert(e.rel_path.clone()) } }
+    } else { return }
+    if s.picked is .Some(dir) && kind_of(dir) != .Some(.Dir) { s.picked = .None }
+    s.tree = .Some(FolderTree.scan(root))
+    let own = s.own_path()
+    if s.tree is .Some(t) {
+        for e in t.entries { if e.is_dir && !known.contains(e.rel_path) && own.after(e.full_path, "").is_none() { s.editor.view.fold_dir(e.rel_path) } }
+    }
+    s.list_files()
+    if s.editor.view.side_tab() == .Search { s.find_in_folder() }
 }
 
 /// Lee `root` y pasa sus archivos al panel lateral. Una carpeta nueva empieza plegada; la misma sigue
 /// como estaba.
-priv fn Session.read_tree(mut s: Session, root: str) needs { std.sys.Fs } {
+priv fn Session.read_tree(mut s: Session, root: str) needs { Platform, std.sys.Fs } {
     let same = s.tree is .Some(t) && t.root == root
-    s.tree = .Some(FolderTree.scan(root))
+    if !same { s.picked = .None }
+    s.scan(root)
     s.list_files()
     if !same { s.editor.view.fold_files() }
     if absolute(root) is .Some(full) && !(s.state.last_folder is .Some(old) && old == full) {
@@ -335,12 +662,12 @@ priv fn Session.open_folder(mut s: Session, path: str) needs { Platform, std.sys
     if s.tree is .Some(t) && t.entries.len() == 0 {
         s.tell("Sin archivos .md en esa carpeta")
     } else if !s.editor.view.has_side() {
-        s.tell("Carpeta abierta. El panel lateral no se ve en el modo zen ni en una ventana estrecha.")
+        s.tell("Carpeta abierta. $NO_SIDE_NOTICE")
     }
 }
 
 /// Tras cambiar de archivo: si no está en la carpeta que se ve, pasa a verse la suya.
-priv fn Session.follow_folder(mut s: Session) needs { std.sys.Fs } {
+priv fn Session.follow_folder(mut s: Session) needs { Platform, std.sys.Fs } {
     let known = s.editor.path.is_none()
     let own = s.own_path()
     if s.tree is .Some(t) { for e in t.entries { if own.is(e.full_path) { known = true } } }
@@ -348,7 +675,7 @@ priv fn Session.follow_folder(mut s: Session) needs { std.sys.Fs } {
 }
 
 /// La carpeta del archivo abierto. Sin archivo, no cambia nada.
-priv fn Session.read_own_folder(mut s: Session) needs { std.sys.Fs } {
+priv fn Session.read_own_folder(mut s: Session) needs { Platform, std.sys.Fs } {
     if s.editor.path.is_none() { return }
     if parent_dir(s.own_path().real) is .Some(dir) { s.read_tree(dir) }
 }
@@ -366,12 +693,19 @@ priv fn Session.own_path(s: Session) -> OwnPath needs { std.sys.Fs } {
 
 priv fn OwnPath.is(o: OwnPath, path: str) -> bool { path == o.asked || path == o.real }
 
+/// Dónde queda el archivo si `path`, que es él o una carpeta que lo contiene, pasa a llamarse `to`. `.None` si no
+/// tiene que ver con él.
+priv fn OwnPath.after(o: OwnPath, path: str, to: str) -> Option<str> {
+    for p in [o.asked.clone(), o.real.clone()] { if is_within(p, path) { return .Some("$to${p[path.len()..p.len()]}") } }
+    .None
+}
+
 /// Pasa a la vista los archivos de `tree`.
 priv fn Session.list_files(mut s: Session) needs { std.sys.Fs } {
     let .Some(t) = s.tree else { return }
     let own = s.own_path()
     let items: Vec<bemd_render.FileItem> = []
-    for e in t.entries { items.push(bemd_render.FileItem { label: e.name.clone(), depth: e.depth, is_dir: e.is_dir, active: own.is(e.full_path) }) }
+    for e in t.entries { items.push(bemd_render.FileItem { label: e.name.clone(), depth: e.depth, is_dir: e.is_dir, active: own.is(e.full_path), picked: s.picked == .Some(e.full_path.clone()) }) }
     s.editor.view.set_files(std.path.file_name(t.root) ?? t.root.clone(), items)
 }
 
@@ -463,7 +797,7 @@ priv fn Session.save_as(mut s: Session, path: str) needs { Platform, bemd_render
     s.tracker.saved(s.editor.doc.buffer)
     s.follow_file()
     // El archivo puede ser nuevo en la carpeta que se ve.
-    if s.tree is .Some(t) { s.tree = .Some(FolderTree.scan(t.root)) }
+    s.rescan()
     s.follow_folder()
     if std.mem.take(mut s.pending) is .Some(next) { s.go(next) }
 }
@@ -498,7 +832,7 @@ priv fn Session.request(mut s: Session, move next: Next) needs { Platform, std.s
     let _ = s.sync_disk()
     if !s.editor.at_risk() { return s.go(next) }
     let action = match next {
-        .Open { path } => "abrir ${display_path(path, s.home)}"
+        .Open { path, .. } => "abrir ${display_path(path, s.home)}"
         .Blank => "empezar otro"
     }
     let why = if s.editor.orphan { "El archivo ya no está en el disco" } else { "Hay cambios sin guardar" }
@@ -508,7 +842,7 @@ priv fn Session.request(mut s: Session, move next: Next) needs { Platform, std.s
 
 priv fn Session.go(mut s: Session, next: Next) needs { Platform, std.sys.Fs } {
     match next {
-        .Open { path } => { s.open(path) }
+        .Open { path, place } => { if s.open(path) { s.arrive(place) } }
         .Blank => { s.replace_with("", .None) }
     }
 }
@@ -521,8 +855,13 @@ priv fn Session.replace_with(mut s: Session, bytes: [u8], move path: Option<str>
     next.configured_size = s.configured_size
     next.tracker.copy_autosave(s.tracker)
     next.editor.preserve_view_prefs(s.editor)
-    if !(next.tree is .Some(t) && t.root == root) { next.editor.view.fold_files() }
+    let same = next.tree is .Some(t) && t.root == root
+    next.found = std.mem.take(mut s.found)
     s = next
+    if same { return }
+    s.editor.view.fold_files()
+    // Los resultados eran de otra carpeta.
+    if s.editor.view.side_tab() == .Search { s.find_in_folder() }
 }
 
 priv fn Session.cancel(mut s: Session) {
@@ -530,8 +869,8 @@ priv fn Session.cancel(mut s: Session) {
     s.show_state()
 }
 
-/// Sustituye el documento. Si no se puede leer, se queda el que había.
-priv fn Session.open(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
+/// Sustituye el documento. Falso si no se puede leer: entonces se queda el que había.
+priv fn Session.open(mut s: Session, path: str) -> bool needs { Platform, std.sys.Fs } {
     s.pending = .None
     let problem = try {
         // `read_document` abre vacío lo que no existe, y aquí eso sería una errata.
@@ -544,6 +883,7 @@ priv fn Session.open(mut s: Session, path: str) needs { Platform, std.sys.Fs } {
         OpenError.Io { .. } | std.sys.IoError { .. } => "No pude leer $path"
     }
     if problem.len() > 0 { s.tell(problem) }
+    problem.is_empty()
 }
 
 /// Lleva al disco lo que retomará la próxima sesión, si cambió.
@@ -604,6 +944,7 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
         Platform.present()
         s.save_state()
     }
+    Platform.unwatch_dir()
     Platform.close()
     0
 }
@@ -635,7 +976,7 @@ priv fn smoke(image: str, path: Option<str>) -> u8 needs { Platform, bemd_render
     if code == 0 { 0 } else { 1 }
 }
 
-priv fn measure(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn measure(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let .Some(bytes) = load(path) else { return 1 }
     if !open_window("bemd", TEST_SCALE, HIDDEN) { return 1 }
     let (report, ok) = bench(bytes)

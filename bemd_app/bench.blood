@@ -218,7 +218,7 @@ priv fn bench_scroll(w: Window, mut out: str) -> u64 needs { Platform, bemd_rend
 /// Fotogramas que dibujaría la aplicación hasta `until`. Es el bucle de `edit`, con sus mismas esperas.
 /// Con `settle` acaba en cuanto no queda nada pendiente. `.None` si llegó la hora y aún preparaba hojas o
 /// esperaba a algo: entonces nunca duerme.
-priv fn frames_until(mut s: Session, until: u64, settle: bool) -> Option<u64> needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+priv fn frames_until(mut s: Session, until: u64, settle: bool) -> Option<u64> needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let frames: u64 = 0
     let ev = Event {}
     loop {
@@ -248,7 +248,7 @@ priv fn frames_until(mut s: Session, until: u64, settle: bool) -> Option<u64> ne
 }
 
 /// En reposo no se dibuja nada, tampoco después de mover el cursor y desplazarse.
-priv fn bench_rest(document: [u8], mut out: str) -> bool needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+priv fn bench_rest(document: [u8], mut out: str) -> bool needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let s = Session.new(document, .None, .None)
     s.editor.render()
     s.handle(Event { kind: EV_KEY, key: KEY_DOWN })
@@ -295,7 +295,7 @@ priv fn verdict(ok: bool) -> str { if ok { "SUPERADA" } else { "NO SUPERADA" } }
 ///
 /// En los tiempos decide la mediana de `ROUNDS` rondas: una sola depende demasiado de lo que haga el
 /// equipo.
-pub fn bench(document: [u8]) -> (str, bool) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+pub fn bench(document: [u8]) -> (str, bool) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let w = window_size()
     let first = Editor.new(document, .None, w)
     first.render()

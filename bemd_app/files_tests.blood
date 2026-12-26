@@ -478,19 +478,19 @@ priv fn content(s: Session) -> str {
     out.to_str() ?? "<utf-8 inválido>"
 }
 
-priv fn push(mut s: Session, kind: u32, key: u32, mods: u32, text: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+priv fn push(mut s: Session, kind: u32, key: u32, mods: u32, text: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.sys.Env, std.os.Libc } {
     Platform.inject(kind, key, mods, text)
     drain(mut s)
 }
 
-priv fn drain(mut s: Session) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+priv fn drain(mut s: Session) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let ev = Event {}
     // Con espera 0, SDL puede dar por vacía la cola una vez de más tras haber esperado eventos.
     while Platform.next_event(mut ev, 1) == 1 { s.handle(ev) }
 }
 
 /// Escribe como otro programa y espera a que el aviso de inotify pase por la sesión.
-priv fn outside(mut s: Session, path: str, text: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn outside(mut s: Session, path: str, text: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
     drain(mut s)
     write_in_place(path, text)?
     if await_event(EV_FILE_CHANGED, 3000) is .Some(ev) { s.handle(ev) }

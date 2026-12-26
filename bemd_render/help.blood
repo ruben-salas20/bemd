@@ -24,30 +24,34 @@ priv struct Shortcut {
     action: str
 }
 
-const FILE_SHORTCUTS: [Shortcut; 6] = [
+const FILE_SHORTCUTS: [Shortcut; 7] = [
     Shortcut { keys: "Ctrl+P", action: "Abrir archivo" }
     Shortcut { keys: "Ctrl+Shift+P", action: "Abrir carpeta" }
     Shortcut { keys: "Ctrl+N", action: "Nuevo" }
     Shortcut { keys: "Ctrl+S", action: "Guardar" }
     Shortcut { keys: "Ctrl+Shift+S", action: "Guardar como" }
+    Shortcut { keys: "F2", action: "Renombrar" }
     Shortcut { keys: "Ctrl+Q", action: "Cerrar" }
 ]
 
-const VIEW_SHORTCUTS: [Shortcut; 8] = [
+const VIEW_SHORTCUTS: [Shortcut; 10] = [
     Shortcut { keys: "Ctrl+E", action: "Lectura" }
     Shortcut { keys: "Ctrl+Shift+E", action: "Doble" }
     Shortcut { keys: "F11", action: "Modo zen" }
+    Shortcut { keys: "Ctrl+T", action: "Archivos, comandos y títulos" }
     Shortcut { keys: "Ctrl+F", action: "Buscar" }
+    Shortcut { keys: "Ctrl+Shift+F", action: "Buscar en la carpeta" }
     Shortcut { keys: "Ctrl+O", action: "Ir a título" }
     Shortcut { keys: "Ctrl+Shift+O", action: "Índice / Archivos" }
     Shortcut { keys: "Ctrl+clic", action: "Abrir enlace (clic en Lectura)" }
     Shortcut { keys: "F1 / Ctrl+/", action: "Esta ayuda" }
 ]
 
-const EDIT_SHORTCUTS: [Shortcut; 12] = [
+const EDIT_SHORTCUTS: [Shortcut; 13] = [
     Shortcut { keys: "Ctrl+B", action: "Negrita" }
     Shortcut { keys: "Ctrl+I", action: "Cursiva" }
     Shortcut { keys: "Ctrl+K", action: "Enlace" }
+    Shortcut { keys: "Ctrl+H", action: "Buscar y reemplazar" }
     Shortcut { keys: "Ctrl+Z", action: "Deshacer" }
     Shortcut { keys: "Ctrl+Shift+Z", action: "Rehacer" }
     Shortcut { keys: "Tab", action: "Siguiente celda o más sangría" }

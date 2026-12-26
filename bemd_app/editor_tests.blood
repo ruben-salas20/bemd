@@ -1327,7 +1327,7 @@ test "F1, Ctrl+/ y la pista de la barra abren la ayuda, que se queda con el tecl
 // ---- Panel de archivos ----
 
 /// Pulsa un texto de la cabecera o de la lista de archivos.
-priv fn click_side(mut s: Session, text: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+priv fn click_side(mut s: Session, text: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc, std.test.Asserts } {
     s.editor.render()
     let (x, y) = label_center(s.editor.view.files.paint, text)
     assert x > 0.0
@@ -1451,7 +1451,7 @@ test "sin argumento se retoman el último archivo y la última carpeta, si sigue
         std.sys.Fs.write(binary, [0xffu8, 0xfe])?
 
         // El archivo y su carpeta: solo se despliega el camino hasta él.
-        let s = Session.resume(AppState { last_file: .Some(deep.clone()), last_folder: .Some(notes.clone()), font_size: .None }, .None)
+        let s = Session.resume(AppState { last_file: .Some(deep.clone()), last_folder: .Some(notes.clone()), font_size: .None, recent_files: [deep.clone()] }, .None)
         assert content(s) == "hondo" && s.editor.view.files_folder == "notas" && !s.state_changed
         assert !s.editor.view.files.is_collapsed("hondo") && s.editor.view.files.is_collapsed("otra")
 
@@ -2012,7 +2012,7 @@ test "volver a mano al texto guardado deja de pedir que se guarde" {
 // ---- Barra superior ----
 
 /// Pulsa un botón de la barra superior. `clicks` es 2 en el segundo clic de un doble clic.
-priv fn click_bar(mut s: Session, action: bemd_render.ChromeAction, clicks: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+priv fn click_bar(mut s: Session, action: bemd_render.ChromeAction, clicks: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc, std.test.Asserts } {
     s.editor.render()
     let r = s.editor.view.chrome.button(action)
     assert r.w > 0.0
@@ -2354,6 +2354,477 @@ test "abrir un enlace que el sistema no acepta avisa en la barra" {
         // Se va con la próxima tecla, como los demás avisos.
         tap(mut e, KEY_RIGHT, 0)
         assert !e.hinting && e.view.chrome.notice == ""
+        Platform.close()
+    }
+}
+
+// ---- Enlaces a otros archivos y a títulos ----
+
+/// `Ctrl+clic` en la letra que empieza en `needle`.
+priv fn follow(mut s: Session, needle: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc, std.test.Asserts } {
+    s.editor.render()
+    let p = letter_of(mut s.editor, content(s).find(needle) ?? 0)
+    assert p.0 > 0.0
+    s.handle(Event { kind: EV_MOUSE_DOWN, x: p.0, y: p.1, clicks: 1, mods: MOD_CTRL })
+    s.handle(Event { kind: EV_MOUSE_UP, x: p.0, y: p.1, clicks: 1, mods: MOD_CTRL })
+    s.editor.render()
+}
+
+priv fn type_text(mut s: Session, text: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    for c in text.chars() {
+        let one = ""
+        std.text.push_char(mut one, c)
+        push(mut s, EV_TEXT, 0, 0, one)
+    }
+    s.editor.render()
+}
+
+test "un enlace relativo abre su archivo en bemd, y #ancla salta a su título" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("relativos", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("notas/sub dir")?)?
+        let file = dir.join("notas/a.md")?
+        let guide = dir.join("guía.md")?
+        let text = "# Índice\n\n[mapa](#instalacion) [perdida](#nada) [otro](../gu%C3%ADa.md#uso) [liso](sub%20dir/b.md) [falta](no.md) [carpeta](sub%20dir) [programa](correr.sh) [propio](./a.md#instalacion)\n\n${std.text.repeat("Relleno.\n\n", 60)}## Instalación\n\n${std.text.repeat("Fin.\n\n", 60)}"
+        put(file, text)?
+        put(guide, "# Guía\n\n${std.text.repeat("Más.\n\n", 60)}## Uso\n\nasí\n")?
+        put(dir.join("notas/sub dir/b.md")?, "be")?
+        std.sys.Fs.write(dir.join("notas/correr.sh")?, [0x7fu8, 0xff, 0x00])?
+        set_mode(dir.join("notas/correr.sh")?, 0o755)?
+        let s = Session.new(text, .Some(file.clone()), .None)
+        forget_opened()
+
+        follow(mut s, "apa]")
+        let heading = (text.find("## Instalación") ?? 0) + 3
+        assert s.editor.selection == bemd_core.Selection.at(heading) && s.editor.view.caret_rect().y < 200.0
+        push(mut s, EV_KEY, KEY_HOME, MOD_CTRL, "")
+        // Lo que no se puede abrir se dice, sin mover el cursor ni llamar al sistema.
+        for (needle, notice) in [("erdida]", "No hay ningún título «nada»"), ("alta]", "No encuentro "), ("arpeta]", " no es un archivo.")] {
+            let was = s.editor.selection
+            follow(mut s, needle)
+            assert s.editor.view.chrome.notice.contains(notice) && s.editor.selection == was
+        }
+        follow(mut s, "rograma]")
+        assert s.editor.view.chrome.notice.contains("no es texto UTF-8")
+        assert s.editor.path == .Some(file.clone()) && content(s) == text
+
+        // Al propio archivo solo se salta.
+        follow(mut s, "ropio]")
+        assert s.editor.selection.head == heading && s.editor.path == .Some(file.clone())
+        push(mut s, EV_KEY, KEY_HOME, MOD_CTRL, "")
+
+        // Con cambios sin guardar pregunta, y tras guardar llega igualmente al título.
+        push(mut s, EV_TEXT, 0, 0, "x")
+        follow(mut s, "tro]")
+        assert s.editor.path == .Some(file.clone()) && s.pending.is_some()
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert s.editor.path == .Some(guide.clone()) && holds(file, "x$text")?
+        assert s.editor.selection.head == (content(s).find("## Uso") ?? 0) + 3
+        assert last_opened() == "nada"
+
+        // En Lectura basta un clic, y la ruta admite espacios.
+        push(mut s, EV_DROP_FILE, 0, 0, file)
+        s.editor.set_mode(.Read)
+        s.editor.render()
+        let p = letter_of(mut s.editor, content(s).find("iso]") ?? 0)
+        s.handle(Event { kind: EV_MOUSE_DOWN, x: p.0, y: p.1, clicks: 1 })
+        assert s.editor.path == .Some(file.clone())
+        s.handle(Event { kind: EV_MOUSE_UP, x: p.0, y: p.1, clicks: 1 })
+        assert content(s) == "be" && last_opened() == "nada"
+
+        // Sin archivo no hay carpeta de la que partir.
+        let loose = Session.new("[otro](b.md)\n\nfin", .None, .None)
+        follow(mut loose, "tro]")
+        assert loose.editor.path.is_none() && loose.editor.view.chrome.notice.starts_with("Guarda este documento")
+        Platform.close()
+    }
+}
+
+// ---- Reemplazar ----
+
+/// Un botón de la barra de búsqueda.
+priv fn click_replace(mut e: Editor, text: str, clicks: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    e.render()
+    let (x, y) = label_center(e.view.search_bar.paint, text)
+    assert x > 0.0
+    click(mut e, x, y, clicks)
+}
+
+test "Ctrl+H reemplaza de una en una o todas a la vez, con el teclado y con los botones" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("reemplazar", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let before = "sal y Sal\n\nca|sa con sal\n\nñ sal"
+        let e = load_marked(before)
+        e.render()
+        tap(mut e, 'h', MOD_CTRL)
+        assert e.view.replace_open() && !e.view.replace_focus() && e.view.typing() == .Search
+        write(mut e, "sal")
+        assert show_marked(e).contains("con ^sal|")
+        tap(mut e, KEY_TAB, 0)
+        assert e.view.replace_focus()
+        write(mut e, "aguañ")
+        tap(mut e, KEY_BACKSPACE, 0)
+        assert e.view.query() == "agua" && e.view.search.query() == "sal"
+
+        // Cada Enter sustituye una y pasa a la siguiente; tras la última, vuelve a la primera.
+        tap(mut e, KEY_ENTER, 0)
+        assert show_marked(e) == "sal y Sal\n\ncasa con agua\n\nñ ^sal|"
+        click_replace(mut e, "Reemplazar", 1)
+        assert show_marked(e) == "^sal| y Sal\n\ncasa con agua\n\nñ agua"
+        // Pulsar deprisa cuenta cada vez.
+        click_replace(mut e, "Reemplazar", 2)
+        assert show_marked(e) == "agua y ^Sal|\n\ncasa con agua\n\nñ agua"
+        for _ in 0..3u64 { tap(mut e, 'z', MOD_CTRL) }
+        // Con el teclado en el reemplazo, Ctrl+Z no es suyo.
+        assert text_of(e).starts_with("agua y Sal")
+        tap(mut e, KEY_ESCAPE, 0)
+        for _ in 0..3u64 { tap(mut e, 'z', MOD_CTRL) }
+        assert text_of(e) == before.replace("|", "") && !e.unsaved()
+
+        // Todas a la vez: el cursor sigue junto a su texto, y un solo Ctrl+Z las devuelve.
+        for by_mouse in [false, true] {
+            let all = load_marked(before)
+            all.render()
+            tap(mut all, 'h', MOD_CTRL)
+            write(mut all, "sal")
+            tap(mut all, KEY_TAB, 0)
+            write(mut all, "agua")
+            if by_mouse { click_replace(mut all, "Todo", 1) } else { tap(mut all, KEY_ENTER, MOD_CTRL) }
+            assert show_marked(all) == "agua y agua\n\ncasa con agua|\n\nñ agua" && all.view.chrome.notice == "4 reemplazos"
+            // Ya no queda ninguna.
+            if by_mouse { click_replace(mut all, "Todo", 1) } else { tap(mut all, KEY_ENTER, MOD_CTRL) }
+            assert all.view.chrome.notice == "Nada que reemplazar"
+            tap(mut all, KEY_ESCAPE, 0)
+            assert !all.view.is_searching()
+            tap(mut all, 'z', MOD_CTRL)
+            assert text_of(all) == before.replace("|", "") && !all.unsaved()
+            tap(mut all, 'z', MOD_CTRL | MOD_SHIFT)
+            assert text_of(all).starts_with("agua y agua")
+        }
+
+        // Lo seleccionado en un renglón ya sale escrito, y un reemplazo vacío borra.
+        let picked = load_marked("uno ^dos |tres dos \n")
+        picked.render()
+        tap(mut picked, 'h', MOD_CTRL)
+        assert picked.view.query() == "dos "
+        tap(mut picked, KEY_TAB, 0)
+        tap(mut picked, KEY_ENTER, MOD_CTRL)
+        assert text_of(picked) == "uno tres \n"
+        // Ctrl+F vuelve a la búsqueda. En Lectura no se reemplaza nada.
+        tap(mut picked, 'f', MOD_CTRL)
+        assert !picked.view.replace_focus() && picked.view.query() == "dos "
+        picked.set_mode(.Read)
+        click_replace(mut picked, "Todo", 1)
+        assert picked.hinting && text_of(picked) == "uno tres \n"
+        tap(mut picked, KEY_ESCAPE, 0)
+        tap(mut picked, 'h', MOD_CTRL)
+        assert picked.hinting && !picked.view.is_searching()
+        Platform.close()
+    }
+}
+
+// ---- Paleta de Ctrl+T ----
+
+test "Ctrl+T abre archivos, ejecuta comandos y salta a títulos" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("todo", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("sub")?)?
+        let file = dir.join("a.md")?
+        let deep = dir.join("sub/hondo.md")?
+        put(file, "# Uno\n\nA\n\n## Dos\n\nB")?
+        put(deep, "hondo")?
+        let s = Session.new(read_document(file)?, .Some(file.clone()), .None)
+        assert s.state.recent_files == [file.clone()]
+
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        assert s.editor.view.typing() == .Unified && s.editor.view.unified.len() == 2
+        type_text(mut s, "hon")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert content(s) == "hondo" && s.editor.view.typing() == .Document && s.state.recent_files == [deep.clone(), file.clone()]
+
+        // Pregunta antes de perder cambios. La carpeta sigue siendo la misma.
+        push(mut s, EV_TEXT, 0, 0, "x")
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        push(mut s, EV_KEY, KEY_DOWN, 0, "")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert content(s) == "xhondo" && s.pending.is_some()
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert s.editor.path == .Some(file.clone()) && s.editor.view.file_items.len() == 3
+
+        // Títulos, con el teclado y con el ratón.
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        type_text(mut s, "#dos")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert s.editor.selection == bemd_core.Selection.at((content(s).find("## Dos") ?? 0) + 3)
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        type_text(mut s, "#")
+        let (x, y) = label_center(s.editor.view.unified.paint, "Uno")
+        s.handle(Event { kind: EV_MOUSE_DOWN, x, y, clicks: 1 })
+        s.handle(Event { kind: EV_MOUSE_UP, x, y, clicks: 1 })
+        // La segunda mitad de un doble clic no llega al texto de debajo.
+        s.handle(Event { kind: EV_MOUSE_DOWN, x, y, clicks: 2 })
+        assert s.editor.selection == bemd_core.Selection.at(2) && s.editor.view.typing() == .Document
+
+        // Comandos.
+        for (query, id) in [(">lectura", bemd_render.CommandId.ModeRead), (">viva", .ModeLive), (">aumentar", .ZoomIn), (">zen", .ToggleZen), (">zen", .ToggleZen), (">efectos", .ToggleBloodFx), (">atajos", .ToggleHelp)] {
+            push(mut s, EV_KEY, 't', MOD_CTRL, "")
+            type_text(mut s, query)
+            assert s.editor.view.unified.entry(0) is .Some(.Command { id: first, .. }) && first == id
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        }
+        let v = s.editor.view
+        assert v.mode() == .Live && v.font_size() == 19.0 && s.state.font_size == .Some(19.0) && !v.zen && !v.blood_fx && v.help.open
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        type_text(mut s, ">reemplazar")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert s.editor.view.replace_open() && s.editor.view.typing() == .Search
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+
+        // Esc y un clic fuera la cierran sin tocar nada.
+        let before = s.editor.selection
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        type_text(mut s, "zz")
+        push(mut s, EV_KEY, KEY_BACKSPACE, 0, "")
+        assert s.editor.view.query() == "z"
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert s.editor.view.typing() == .Unified
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        s.editor.render()
+        s.handle(Event { kind: EV_MOUSE_DOWN, x: 600.0, y: 650.0, clicks: 1 })
+        assert s.editor.view.typing() == .Document && s.editor.selection == before && !s.editor.unsaved()
+        Platform.close()
+    }
+}
+
+// ---- Buscar en la carpeta ----
+
+/// Pulsa una fila de los resultados.
+priv fn click_found(mut s: Session, text: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc, std.test.Asserts } {
+    s.editor.render()
+    let (x, y) = label_center(s.editor.view.folder_search.paint, text)
+    assert x > 0.0
+    s.handle(Event { kind: EV_MOUSE_DOWN, x, y, clicks: 1 })
+    s.handle(Event { kind: EV_MOUSE_UP, x, y, clicks: 1 })
+    s.editor.render()
+}
+
+test "Ctrl+Shift+F busca en la carpeta, y pulsar un resultado va a su línea" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("en carpeta", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let other = dir.join("b.md")?
+        put(file, "uno\n\nun ñandú\n")?
+        put(other, "${std.text.repeat("relleno\n\n", 80)}otro Ñandú aquí\n")?
+        let s = Session.new(read_document(file)?, .Some(file.clone()), .None)
+        push(mut s, EV_KEY, 'f', MOD_CTRL | MOD_SHIFT, "")
+        assert s.editor.view.side_tab() == .Search && s.editor.view.has_side() && s.editor.view.typing() == .Folder
+        type_text(mut s, "nanduz")
+        assert s.editor.view.folder_found.total_hits == 0
+        push(mut s, EV_KEY, KEY_BACKSPACE, 0, "")
+        // Dos archivos y una línea de cada uno.
+        assert s.editor.view.folder_found.rows.len() == 4 && s.editor.view.folder_found.total_hits == 2 && content(s) == "uno\n\nun ñandú\n"
+
+        // En el archivo abierto, solo se mueve el cursor.
+        click_found(mut s, "un ñandú")
+        assert s.editor.selection == bemd_core.Selection.at(8) && s.editor.view.typing() == .Document
+        // En otro, pregunta antes si hay cambios, y los resultados siguen a la vista.
+        push(mut s, EV_TEXT, 0, 0, "x")
+        click_found(mut s, "otro Ñandú aquí")
+        assert s.pending.is_some() && s.editor.path == .Some(file.clone())
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        s.editor.render()
+        let at = content(s).find("Ñandú") ?? 0
+        let r = s.editor.view.caret_rect()
+        assert s.editor.path == .Some(other.clone()) && s.editor.selection == bemd_core.Selection.at(at) && r.y > 0.0 && r.y < 700.0
+        assert s.editor.view.side_tab() == .Search && s.editor.view.folder_query() == "nandu" && s.editor.view.folder_found.rows.len() == 4
+        // La cabecera de un archivo lleva a su primera coincidencia.
+        click_found(mut s, "a.md")
+        assert s.editor.path == .Some(file.clone()) && s.editor.selection == bemd_core.Selection.at(8)
+
+        // Un resultado que ya no coincide con el texto de aquí no se sale del documento.
+        push(mut s, EV_KEY, 'a', MOD_CTRL, "")
+        push(mut s, EV_KEY, KEY_BACKSPACE, 0, "")
+        click_found(mut s, "un ñandú")
+        assert content(s) == "" && s.editor.selection == bemd_core.Selection.at(0)
+
+        // Oculto el panel, el teclado vuelve al documento.
+        push(mut s, EV_KEY, 'f', MOD_CTRL | MOD_SHIFT, "")
+        push(mut s, EV_KEY, 'o', MOD_CTRL | MOD_SHIFT, "")
+        assert s.editor.view.typing() == .Document
+        type_text(mut s, "y")
+        assert content(s) == "y" && s.editor.view.folder_query() == "nandu"
+
+        // La rueda desplaza los resultados.
+        put(file, std.text.repeat("ñandú\n", 40))?
+        for i in 0..5u64 { put(dir.join("z$i.md")?, std.text.repeat("ñandú\n", 40))? }
+        s.handle(Event { kind: EV_DIR_CHANGED })
+        push(mut s, EV_KEY, 'f', MOD_CTRL | MOD_SHIFT, "")
+        s.editor.render()
+        let first = label_center(s.editor.view.folder_search.paint, "a.md").0
+        s.handle(Event { kind: EV_MOUSE_MOVE, x: 80.0, y: 400.0 })
+        s.handle(Event { kind: EV_WHEEL, y: 0.0 - 2.0 })
+        s.editor.render()
+        assert first > 0.0 && label_center(s.editor.view.folder_search.paint, "a.md").0 < 0.0 && !s.editor.view.scrolling
+        Platform.close()
+    }
+}
+
+// ---- Crear, renombrar y tirar ----
+
+test "crear, renombrar y tirar a la papelera desde el panel de archivos" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("gestión", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // La papelera de la prueba, nunca la de la persona.
+        let trash = std.r#test.TempDir.with_prefix("bemd-papelera")?
+        defer std.r#test.TempDir.close_quiet(move trash)
+        let map = std.sys.EnvMap.from([("XDG_DATA_HOME", trash.path().clone()), ("HOME", "/no/existe")])?
+        provide { std.sys.Env.Fixed(move map) } {
+            for sub in ["guías", "otra"] { std.sys.Fs.make_dir_all(dir.join(sub)?)? }
+            let file = dir.join("a.md")?
+            put(file, "uno")?
+            put(dir.join("guías/g.md")?, "guía")?
+            put(dir.join("otra/o.md")?, "otra")?
+            let s = Session.new("uno", .Some(file.clone()), .None)
+            push(mut s, EV_KEY, 'o', MOD_CTRL | MOD_SHIFT, "")
+            click_side(mut s, "Archivos")
+            click_side(mut s, "otra")
+            click_side(mut s, "otra")
+            click_side(mut s, "a.md")
+
+            // Un nombre imposible o repetido deja la pregunta abierta para corregirlo.
+            click_side(mut s, "+ Arch")
+            assert s.editor.view.typing() == .FilePrompt && s.editor.view.files.prompt_label == "Nuevo archivo"
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert s.editor.view.chrome.notice == "Escribe un nombre."
+            type_text(mut s, "a")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert s.editor.view.chrome.notice.starts_with("Ya existe «a»") && s.editor.view.typing() == .FilePrompt && content(s) == "uno"
+            type_text(mut s, "b")
+            assert s.editor.view.chrome.notice == ""
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            let made = dir.join("ab.md")?
+            assert s.editor.path == .Some(made.clone()) && content(s) == "" && holds(made, "")? && s.editor.view.typing() == .Document
+            // Lo plegado sigue plegado.
+            assert s.editor.view.files.is_collapsed("guías") && s.editor.view.files.is_collapsed("otra")
+
+            // Esc no crea nada.
+            click_side(mut s, "+ Carp")
+            type_text(mut s, "no")
+            push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+            assert s.editor.view.typing() == .Document && kind_of(dir.join("no")?).is_none() && content(s) == ""
+            // Una carpeta nueva es donde se crea lo siguiente.
+            click_side(mut s, "+ Carp")
+            type_text(mut s, "nueva")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert kind_of(dir.join("nueva")?) == .Some(.Dir) && s.editor.view.chrome.notice.starts_with("Carpeta «nueva» creada")
+            click_side(mut s, "+ Arch")
+            assert s.editor.view.files.prompt_label == "Nuevo archivo en nueva"
+            type_text(mut s, "dentro")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            let inner = dir.join("nueva/dentro.md")?
+            assert s.editor.path == .Some(inner.clone()) && !s.editor.view.files.is_collapsed("nueva")
+            s.editor.render()
+            assert label_center(s.editor.view.files.paint, "dentro.md").0 > 0.0
+
+            // F2 renombra el archivo abierto, con sus cambios sin guardar, que después se guardan en el nuevo.
+            push(mut s, EV_TEXT, 0, 0, "texto")
+            push(mut s, EV_KEY, KEY_F2, 0, "")
+            assert s.editor.view.query() == "dentro.md"
+            for _ in 0..9u64 { push(mut s, EV_KEY, KEY_BACKSPACE, 0, "") }
+            type_text(mut s, "hondo.md")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            let moved = dir.join("nueva/hondo.md")?
+            assert s.editor.path == .Some(moved.clone()) && content(s) == "texto" && s.editor.unsaved() && kind_of(inner).is_none()
+            assert s.state.recent_files[0] == moved && !s.state.recent_files.contains(inner)
+            push(mut s, EV_KEY, 's', MOD_CTRL, "")
+            assert holds(moved, "texto")? && kind_of(inner).is_none() && s.tracker.state == .Synced
+            // Y se vigila con su nombre nuevo.
+            drain(mut s)
+            outside(mut s, moved, "ajeno")?
+            assert content(s) == "ajeno"
+
+            // Renombrar la carpeta que lo contiene se lo lleva detrás.
+            click_side(mut s, "nueva")
+            push(mut s, EV_KEY, KEY_F2, 0, "")
+            type_text(mut s, "2")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert s.editor.path == .Some(dir.join("nueva2/hondo.md")?) && s.editor.view.folder == dir.join("nueva2")?
+
+            // A la papelera: Esc no hace nada, y tirar otro archivo no cambia el documento.
+            click_side(mut s, "otra")
+            click_side(mut s, "Papelera")
+            assert s.editor.view.files.prompt is .Confirm && s.editor.view.files.prompt_text == "otra"
+            type_text(mut s, "x")
+            push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+            assert kind_of(dir.join("otra")?) == .Some(.Dir) && content(s) == "ajeno"
+            click_side(mut s, "Papelera")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert kind_of(dir.join("otra")?).is_none() && holds(trash.join("Trash/files/otra/o.md")?, "otra")? && content(s) == "ajeno"
+            assert s.editor.view.chrome.notice == "«otra» está en la papelera."
+
+            // El abierto con cambios: el texto se queda, sin archivo.
+            push(mut s, EV_TEXT, 0, 0, "mío ")
+            let text = content(s)
+            click_side(mut s, "Papelera")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert s.editor.path.is_none() && content(s) == text && s.editor.at_risk() && holds(trash.join("Trash/files/hondo.md")?, "ajeno")?
+            push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+            push(mut s, EV_KEY, 'd', MOD_ALT, "")
+            // Y sin cambios, queda uno en blanco.
+            click_side(mut s, "a.md")
+            click_side(mut s, "Papelera")
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert s.editor.path.is_none() && content(s) == "" && !s.editor.at_risk() && kind_of(file).is_none()
+            assert s.state.last_file.is_none() && !s.state.recent_files.contains(file)
+        }
+        Platform.close()
+    }
+}
+
+test "lo que otro programa cambia en la carpeta sale solo, sin tocar lo desplegado" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("vigilada", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for sub in ["abierta", "cerrada"] {
+            std.sys.Fs.make_dir_all(dir.join(sub)?)?
+            put(dir.join("$sub/x.md")?, sub)?
+        }
+        let file = dir.join("a.md")?
+        put(file, "uno")?
+        let s = Session.new("uno", .Some(file.clone()), .None)
+        push(mut s, EV_KEY, 'o', MOD_CTRL | MOD_SHIFT, "")
+        click_side(mut s, "Archivos")
+        click_side(mut s, "abierta")
+
+        std.sys.Fs.make_dir_all(dir.join("más")?)?
+        put(dir.join("más/m.md")?, "m")?
+        put(dir.join("b.md")?, "b")?
+        assert await_event(EV_DIR_CHANGED, 3000).is_some()
+        s.handle(Event { kind: EV_DIR_CHANGED })
+        drain(mut s)
+        s.editor.render()
+        let files = s.editor.view.files
+        assert s.editor.view.file_items.len() == 8 && label_center(files.paint, "b.md").0 > 0.0
+        assert !files.is_collapsed("abierta") && files.is_collapsed("cerrada") && files.is_collapsed("más")
+        let active: Vec<str> = []
+        for f in s.editor.view.file_items { if f.active { active.push(f.label.clone()) } }
+        assert active == ["a.md"] && content(s) == "uno"
+
+        // En una ventana estrecha no hay dónde preguntar, y se dice.
+        push(mut s, EV_KEY, KEY_F11, 0, "")
+        push(mut s, EV_KEY, KEY_F2, 0, "")
+        assert s.editor.view.typing() == .Document && s.editor.view.chrome.notice.contains("modo zen")
         Platform.close()
     }
 }

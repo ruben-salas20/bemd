@@ -295,6 +295,8 @@ pub struct View {
     /// Cambia con cada resultado nuevo: las hojas señaladas con otro valor no valen. Nunca es 0.
     priv found_now: u64
     priv palette: Palette
+    /// La paleta de `Ctrl+T`.
+    priv unified: UnifiedPalette
     /// El índice está pedido, aunque la ventana no le deje sitio.
     pub index: bool
     priv sidebar: Sidebar
@@ -302,6 +304,10 @@ pub struct View {
     priv files: FilesSidebar
     priv files_folder: str
     priv file_items: Vec<FileItem>
+    /// La pestaña «Buscar», con lo escrito y lo que encontró la app.
+    priv folder_search: SearchSidebar
+    priv folder_query: str
+    priv folder_found: FolderFound
     /// La ayuda de atajos.
     pub help: HelpModal
     priv headings: Vec<bemd_core.Heading>
@@ -371,9 +377,9 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         notes: [], highlighter: bemd_core.Highlighter.new(), tones: [], tone_text: std.bytes.Bytes.new()
         folder: "", pictures: [], targets: [], image_fragments: Fragments.new()
         focused: .Document, search: bemd_core.SearchState.new(), search_bar: SearchBar.new(), unsearched: false, found_now: 1
-        palette: Palette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
-        files: FilesSidebar.new(), files_folder: "", file_items: [], help: HelpModal.new()
-        panels: Panels { search: [], palette: [], index: [], files: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
+        palette: Palette.new(), unified: UnifiedPalette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
+        files: FilesSidebar.new(), files_folder: "", file_items: [], folder_search: SearchSidebar.new(), folder_query: "", folder_found: FolderFound.new(), help: HelpModal.new()
+        panels: Panels { search: [], palette: [], unified: [], index: [], files: [], found: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
     }
 }
 
@@ -507,6 +513,10 @@ pub fn View.copy_prefs(mut v: View, from: View) {
     v.files.scroll = from.files.scroll
     v.files.followed = from.files.followed
     v.files.collapsed = from.files.collapsed.clone()
+    v.folder_query = from.folder_query.clone()
+    v.folder_found = from.folder_found.clone()
+    v.folder_search.query = from.folder_search.query.clone()
+    v.folder_search.scroll = from.folder_search.scroll
     v.set_text_size(from.zoom, from.body)
     v.set_zen(from.zen)
     v.set_index(from.index)
@@ -1906,7 +1916,7 @@ priv fn View.emit_table_bar(mut v: View) -> bool needs { Shaper, Painter } {
 
 /// El botón de la tabla del cursor que hay bajo un punto. `.None` si lo tapa una barra o un panel.
 pub fn View.table_action_at(v: View, x: f32, y: f32) -> TableAction {
-    if !contains(frame_of(v).body, x, y) || v.palette.open || v.search_bar.open && contains(v.search_bar.area, x, y) { return .None }
+    if !contains(frame_of(v).body, x, y) || has_palette(v) || v.search_bar.open && contains(v.search_bar.area, x, y) { return .None }
     let .Some(g) = active_table(v) else { return .None }
     let (left, top) = v.table_corner(g)
     v.groups[g].grid[0].layout.hit_action(x - left, y - top)
@@ -2046,9 +2056,9 @@ priv fn View.locate_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> 
 /// En ese lado de la ventana se lee y no se edita: el modo Lectura, o el panel derecho del Doble.
 pub fn View.reads_at(v: View, x: f32) -> bool { v.view_mode == .Read || has_twin(v) && x >= v.twin.x }
 
-/// La dirección del enlace cuyo texto hay bajo un punto. En el aire de al lado no hay ninguno, aunque un clic
+/// A dónde lleva el enlace cuyo texto hay bajo un punto. En el aire de al lado no hay ninguno, aunque un clic
 /// ahí ponga el cursor junto al enlace.
-pub fn View.link_at(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<str> needs { Shaper } {
+pub fn View.link_target_at(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<bemd_core.LinkTarget> needs { Shaper } {
     if !contains(frame_of(v).body, x, y) { return .None }
     if !has_twin(v) || x < v.twin.x { return v.link_here(d, x, y) }
     flip(mut v)
@@ -2057,7 +2067,7 @@ pub fn View.link_at(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Optio
     found
 }
 
-priv fn View.link_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<str> needs { Shaper } {
+priv fn View.link_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<bemd_core.LinkTarget> needs { Shaper } {
     sync_leaves(mut v, d)
     let (group, leaf) = leaf_above(v, y)
     let _ = ready_grid(mut v, d, group)
@@ -2068,8 +2078,8 @@ priv fn View.link_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Op
     let (before, after) = v.hit_leaf(d, group, leaf, block, px, py)
     // Lo que hay bajo el puntero acaba en `before` o empieza en uno de los dos.
     for at in [before.saturating_sub(1), before, after] {
-        let .Some(l) = bemd_core.link_at(d, at) else { continue }
-        if v.is_over(group, leaf, block, l.from, l.to, px, py) { return .Some(l.url) }
+        let .Some(l) = bemd_core.target_link_at(d, at) else { continue }
+        if v.is_over(group, leaf, block, l.from, l.to, px, py) { return .Some(l.target) }
     }
     .None
 }

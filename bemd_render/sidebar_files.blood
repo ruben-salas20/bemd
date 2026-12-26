@@ -50,6 +50,8 @@ pub struct FileItem {
     pub is_dir: bool
     /// El archivo abierto.
     pub active: bool
+    /// La carpeta sobre la que actúan los botones, si no es el archivo abierto.
+    pub picked: bool = false
 }
 
 /// Qué hay bajo un punto del panel.
@@ -329,6 +331,7 @@ priv fn FilesSidebar.list(mut s: FilesSidebar, clip: Rect, items: [FileItem], k:
         if y >= clip.y + clip.h { break }
         let f = items[s.rows[i]]
         if f.active { fill_in(mut s.paint, SELECCION, Rect { y, h: s.row, ..clip }, clip) }
+        if f.picked { fill_in(mut s.paint, ARTERIAL, Rect { y, w: std.f32.round(2.0 * k), h: s.row, ..clip }, clip) }
         let x = clip.x + inset + std.f32.round(f.depth.to_f32() * SIDEBAR_STEP * k)
         if f.is_dir {
             // Etiqueta aparte: tiene otro color, y el nombre se queda tal cual.
