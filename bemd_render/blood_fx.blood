@@ -25,7 +25,8 @@ struct FlyingDrop {
     vx: f32
     vy: f32
     size: f32
-    color: u32
+    /// Del tono vivo; si no, del fresco. El color se elige al pintar: el tema puede cambiar en pleno vuelo.
+    bright: bool
     born_ns: u64
     life_ns: u64
 }
@@ -89,11 +90,11 @@ pub fn BloodFx.is_active(fx: BloodFx) -> bool { fx.drops.len() > 0 || fx.pulse.i
 
 /// Dibuja lo que está vivo. `top_bar_h` es el alto de la barra superior en píxeles físicos; 0 en
 /// modo zen, y entonces el pulso va pegado al borde de la ventana.
-pub fn BloodFx.emit(fx: BloodFx, width: f32, top_bar_h: f32, scale: f32, mut draws: Vec<Draw>) {
-    for d in fx.drops { emit_flying(d, fx.now_ns, scale, mut draws) }
+pub fn BloodFx.emit(fx: BloodFx, width: f32, top_bar_h: f32, scale: f32, pal: Palette, mut draws: Vec<Draw>) {
+    for d in fx.drops { emit_flying(d, fx.now_ns, scale, pal, mut draws) }
     if fx.pulse is .Some(start) {
         let t = elapsed(start, fx.now_ns).to_f32() / PULSE_NS.to_f32()
-        if t < 1.0 { emit_pulse(t, width, top_bar_h, scale, mut draws) }
+        if t < 1.0 { emit_pulse(t, width, top_bar_h, scale, pal, mut draws) }
     }
 }
 
@@ -108,15 +109,15 @@ priv fn BloodFx.random(mut fx: BloodFx, low: f32, high: f32) -> f32 {
 /// Con el cupo lleno no sale otra: se teclea más deprisa de lo que caen.
 priv fn BloodFx.release(mut fx: BloodFx, x: f32, y: f32, vx: f32, vy: f32, size: f32, min_ms: u64, max_ms: u64) {
     if fx.drops.len() >= MAX_DROPS { return }
-    let color = if fx.random(0.0, 1.0) < 0.5 { SANGRE_BRILLO } else { SANGRE_FRESCA }
+    let bright = fx.random(0.0, 1.0) < 0.5
     let life = fx.random(min_ms.to_f32(), max_ms.to_f32()).to_u64()
-    fx.drops.push(FlyingDrop { x, y, vx, vy, size, color, born_ns: fx.now_ns, life_ns: life * MS })
+    fx.drops.push(FlyingDrop { x, y, vx, vy, size, bright, born_ns: fx.now_ns, life_ns: life * MS })
 }
 
 priv fn elapsed(from_ns: u64, now_ns: u64) -> u64 { if now_ns > from_ns { now_ns - from_ns } else { 0 } }
 
 /// Cuerpo redondeado y, encima, una estela más fina que se alarga con la velocidad de caída.
-priv fn emit_flying(d: FlyingDrop, now_ns: u64, scale: f32, mut draws: Vec<Draw>) {
+priv fn emit_flying(d: FlyingDrop, now_ns: u64, scale: f32, pal: Palette, mut draws: Vec<Draw>) {
     let age = elapsed(d.born_ns, now_ns)
     if age >= d.life_ns { return }
     let t = age.to_f32() / 1_000_000_000.0
@@ -134,17 +135,18 @@ priv fn emit_flying(d: FlyingDrop, now_ns: u64, scale: f32, mut draws: Vec<Draw>
     let w = pixels(d.size * scale)
     let h = pixels(d.size * (1.0 + 0.7 * stretch) * scale)
     let x0 = std.f32.round(x - w / 2.0)
+    let color = if d.bright { pal.sangre_brillo } else { pal.sangre_fresca }
     // Las piezas no se solapan: con transparencia se notaría la junta.
     let tip = if w >= 3.0 && h >= 3.0 { 1.0 } else { 0.0 }
     let trail_w = pixels(w * 0.4)
     let trail_h = pixels(d.size * (0.6 + 2.2 * stretch) * scale)
-    push_quad(x0 + std.f32.floor((w - trail_w) / 2.0), bottom - h - trail_h, trail_w, trail_h, faded(SANGRE_VENA, alpha * 0.75), mut draws)
-    push_quad(x0, bottom - h, w, h - tip, faded(d.color, alpha), mut draws)
-    if tip > 0.0 { push_quad(x0 + 1.0, bottom - tip, w - 2.0, tip, faded(d.color, alpha), mut draws) }
+    push_quad(x0 + std.f32.floor((w - trail_w) / 2.0), bottom - h - trail_h, trail_w, trail_h, faded(pal.sangre_vena, alpha * 0.75), mut draws)
+    push_quad(x0, bottom - h, w, h - tip, faded(color, alpha), mut draws)
+    if tip > 0.0 { push_quad(x0 + 1.0, bottom - tip, w - 2.0, tip, faded(color, alpha), mut draws) }
 }
 
 /// `t` va de 0 a 1. La cabeza sale por la derecha y arrastra la estela entera.
-priv fn emit_pulse(t: f32, width: f32, y: f32, scale: f32, mut draws: Vec<Draw>) {
+priv fn emit_pulse(t: f32, width: f32, y: f32, scale: f32, pal: Palette, mut draws: Vec<Draw>) {
     let tail = width * 0.45
     let head = (width + tail) * t
     let fade = std.f32.min((1.0 - t) * 3.0, 1.0)
@@ -156,35 +158,35 @@ priv fn emit_pulse(t: f32, width: f32, y: f32, scale: f32, mut draws: Vec<Draw>)
         let x1 = std.f32.clamp(std.f32.round(head - i.to_f32() * step), 0.0, width)
         let x0 = std.f32.clamp(std.f32.round(head - (i + 1).to_f32() * step), 0.0, width)
         let alpha = fade * (1.0 - far) * (1.0 - far)
-        push_quad(x0, y, x1 - x0, line, faded(blend(SANGRE_BRILLO, SANGRE_FRESCA, far), alpha), mut draws)
-        push_quad(x0, y + line, x1 - x0, halo, faded(SANGRE_RESPLANDOR, alpha), mut draws)
+        push_quad(x0, y, x1 - x0, line, faded(blend(pal.sangre_brillo, pal.sangre_fresca, far), alpha), mut draws)
+        push_quad(x0, y + line, x1 - x0, halo, faded(pal.sangre_resplandor, alpha), mut draws)
     }
 }
 
 /// Borde inferior de la barra superior, que acaba en `y`: línea de 1 px, resplandor de 3 px y unos
 /// hilos de sangre en las esquinas, lejos de la columna de texto. En una barra estrecha no hay hilos.
-pub fn emit_blood_bar_edge(x: f32, y: f32, w: f32, scale: f32, mut draws: Vec<Draw>) {
+pub fn emit_blood_bar_edge(x: f32, y: f32, w: f32, scale: f32, pal: Palette, mut draws: Vec<Draw>) {
     let px = pixels(scale)
-    push_quad(x, y, w, px, SANGRE_FRESCA, mut draws)
-    for i in 0..3u64 { push_quad(x, y + (i + 1).to_f32() * px, w, px, faded(SANGRE_RESPLANDOR, 1.0 - i.to_f32() / 3.0), mut draws) }
+    push_quad(x, y, w, px, pal.sangre_fresca, mut draws)
+    for i in 0..3u64 { push_quad(x, y + (i + 1).to_f32() * px, w, px, faded(pal.sangre_resplandor, 1.0 - i.to_f32() / 3.0), mut draws) }
     if w < 160.0 * scale { return }
     for (from_left, at, length) in [(true, 14.0f32, 5.0f32), (true, 25.0, 2.0), (false, 30.0, 3.0), (false, 17.0, 7.0)] {
         let center = std.f32.round(if from_left { x + at * scale } else { x + w - at * scale })
-        emit_drip(center, y + px, std.f32.round(length * scale), px, mut draws)
+        emit_drip(center, y + px, std.f32.round(length * scale), px, pal, mut draws)
     }
 }
 
 /// Un hilo que cuelga de `y`: arranque ancho, cuello fino y gota en la punta.
-priv fn emit_drip(center: f32, y: f32, length: f32, px: f32, mut draws: Vec<Draw>) {
-    push_quad(center - 2.0 * px, y, 5.0 * px, px, SANGRE_FRESCA, mut draws)
-    push_quad(center, y + px, px, length, SANGRE_VENA, mut draws)
-    push_quad(center - px, y + px + length, 3.0 * px, 2.0 * px, SANGRE_FRESCA, mut draws)
-    push_quad(center, y + 3.0 * px + length, px, px, SANGRE_FRESCA, mut draws)
+priv fn emit_drip(center: f32, y: f32, length: f32, px: f32, pal: Palette, mut draws: Vec<Draw>) {
+    push_quad(center - 2.0 * px, y, 5.0 * px, px, pal.sangre_fresca, mut draws)
+    push_quad(center, y + px, px, length, pal.sangre_vena, mut draws)
+    push_quad(center - px, y + px + length, 3.0 * px, 2.0 * px, pal.sangre_fresca, mut draws)
+    push_quad(center, y + 3.0 * px + length, px, px, pal.sangre_fresca, mut draws)
 }
 
 /// Gota centrada en `(cx, cy)`, de `size` píxeles físicos de alto: punta arriba, base redonda y un
 /// brillo dentro si cabe.
-pub fn emit_blood_droplet(cx: f32, cy: f32, size: f32, color: u32, mut draws: Vec<Draw>) {
+pub fn emit_blood_droplet(cx: f32, cy: f32, size: f32, color: u32, pal: Palette, mut draws: Vec<Draw>) {
     if !(size >= 1.0) { return }
     let n = std.f32.round(size)
     let top = std.f32.round(cy - n / 2.0)
@@ -203,11 +205,11 @@ pub fn emit_blood_droplet(cx: f32, cy: f32, size: f32, color: u32, mut draws: Ve
     }
     if n < 8.0 { return }
     let shine = pixels(n * 0.1)
-    push_quad(axis - std.f32.round(radius * 0.35), top + std.f32.round(middle - radius * 0.3), shine, std.f32.round(shine * 1.6), blend(color, HUESO_VIVO, 0.6), mut draws)
+    push_quad(axis - std.f32.round(radius * 0.35), top + std.f32.round(middle - radius * 0.3), shine, std.f32.round(shine * 1.6), blend(color, pal.brillo_gota, 0.6), mut draws)
 }
 
 /// Icono de la cabecera de un callout, en la caja de lado `size` que empieza en `(x, y)`.
-pub fn emit_callout_icon(tone: bemd_core.CalloutTone, x: f32, y: f32, size: f32, color: u32, mut draws: Vec<Draw>) {
+pub fn emit_callout_icon(tone: bemd_core.CalloutTone, x: f32, y: f32, size: f32, color: u32, pal: Palette, mut draws: Vec<Draw>) {
     if !(size >= 1.0) { return }
     let n = std.f32.round(size)
     let left = std.f32.round(x)
@@ -262,7 +264,7 @@ pub fn emit_callout_icon(tone: bemd_core.CalloutTone, x: f32, y: f32, size: f32,
                 }
             }
         }
-        .Caution => { emit_blood_droplet(axis, top + n / 2.0, n, color, mut draws) }
+        .Caution => { emit_blood_droplet(axis, top + n / 2.0, n, color, pal, mut draws) }
     }
 }
 
@@ -273,17 +275,6 @@ pub fn callout_title(tone: bemd_core.CalloutTone) -> str {
         .Important => "IMPORTANTE"
         .Warning => "AVISO"
         .Caution => "PRECAUCIÓN"
-    }
-}
-
-/// Fondo de la tarjeta. La barra y la etiqueta llevan `callout_color`.
-pub fn callout_bg(tone: bemd_core.CalloutTone) -> u32 {
-    match tone {
-        .Note => CALLOUT_BG_NOTE
-        .Tip => CALLOUT_BG_TIP
-        .Important => CALLOUT_BG_IMPORTANT
-        .Warning => CALLOUT_BG_WARNING
-        .Caution => CALLOUT_BG_CAUTION
     }
 }
 

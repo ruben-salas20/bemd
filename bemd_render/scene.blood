@@ -190,6 +190,8 @@ pub struct View {
     /// Tamaño de letra elegido en la configuración, en proporción a `BODY_SIZE`. Va aparte de `zoom`, para que
     /// volver al 100 % lo respete.
     priv body: f32
+    /// Los colores de ahora: `DARK` o `LIGHT`. Ver `set_light`.
+    priv pal: Palette
     /// Sin barras y con la línea activa a media altura.
     pub zen: bool
     /// Gotas y pulso en marcha. Quien los empieza mira antes `blood_fx`.
@@ -300,7 +302,7 @@ pub struct View {
     priv unsearched: bool
     /// Cambia con cada resultado nuevo: las hojas señaladas con otro valor no valen. Nunca es 0.
     priv found_now: u64
-    priv palette: Palette
+    priv palette: HeadingPalette
     /// La paleta de `Ctrl+T`.
     priv unified: UnifiedPalette
     /// El índice está pedido, aunque la ventana no le deje sitio.
@@ -390,15 +392,15 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
     for l in chrome.labels { if !is_figures(l.slot) { bars.push(new_label(l.para)) } }
     let figures = Digits { para: chrome.label(.Stats).para, strip: .None, edges: [] }
     View {
-        width, height, scale, ui_scale: scale, zoom: 1.0, body: 1.0, zen: false, fx: BloodFx.new(), blood_fx: true
+        width, height, scale, ui_scale: scale, zoom: 1.0, body: 1.0, pal: DARK, zen: false, fx: BloodFx.new(), blood_fx: true
         cost: StageCost {}, scroll: 0.0, placed: 0.0, content: 0.0, downward: true, scrolling: false
         pin: .None, follow: true, roamed: false, groups: [], stale: true, blocks: Heights.new(), restack: true
         selection: bemd_core.Selection.at(0), lit_from: 0, lit_to: 0, held: false, focus: .None, edited: false
         pane_x: 0.0, pane_width: width, column: column(width, scale), raw: false, view_mode: .Live, twin: Pane.raw(), over_twin: false, anchor: .None
         atlas: Atlas.new(strip_width(scale, scale)), active: .None, goal_x: .None
-        gutter: new_label(Para { font: MONO, size: 15.0, line: 40.0, color: MARCADOR }), titles: []
+        gutter: new_label(Para { font: MONO, size: 15.0, line: 40.0, color: DARK.marcador }), titles: []
         chrome, bars, figures, words: [], pieces: [], stats: DocStats.new(), recount: true
-        digits: Digits { para: Para { color: CARMESI, ..block_style(.List).para }, strip: .None, edges: [] }
+        digits: Digits { para: Para { color: DARK.carmesi, ..block_style(.List, DARK).para }, strip: .None, edges: [] }
         plan: PrefetchPlan.new(), near: [], near_ids: []
         text: std.bytes.Bytes.new(), scanner: bemd_core.InlineScanner.new(), spans: [], runs: [], sums: LineSums.new(), rects: [], draws: []
         block_text: std.bytes.Bytes.new(), parts: [], levels: [], active_map: TextMap {}, leaf_map: TextMap {}
@@ -406,7 +408,7 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         notes: [], highlighter: bemd_core.Highlighter.new(), tones: [], tone_text: std.bytes.Bytes.new()
         folder: "", pictures: [], targets: [], image_fragments: Fragments.new()
         focused: .Document, search: bemd_core.SearchState.new(), search_bar: SearchBar.new(), unsearched: false, found_now: 1
-        palette: Palette.new(), unified: UnifiedPalette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
+        palette: HeadingPalette.new(), unified: UnifiedPalette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
         files: FilesSidebar.new(), file_menu: FileMenu.new(), files_folder: "", file_items: [], folder_search: SearchSidebar.new(), folder_query: "", folder_found: FolderFound.new(), help: HelpModal.new()
         diff: DiffPanel.new(), hunks: [], fold: FoldState.new(), spots: [], spots_stale: true, refold: false, unveiled: .None, tucked: .None, copying: false
         captions: [], covers: [], veils: [], cards: []
@@ -539,9 +541,10 @@ pub fn View.set_mode(mut v: View, mode: ViewMode) {
     let _ = refit(mut v, false)
 }
 
-/// Adopta el tamaño del texto, el modo zen, los efectos, el panel lateral y el modo de vista de `from`.
+/// Adopta el tema, el tamaño del texto, el modo zen, los efectos, el panel lateral y el modo de vista de `from`.
 pub fn View.copy_prefs(mut v: View, from: View) {
     v.blood_fx = from.blood_fx
+    v.set_light(from.is_light())
     v.files.tab = from.files.tab
     v.files.scroll = from.files.scroll
     v.files.followed = from.files.followed
@@ -588,8 +591,9 @@ priv fn View.sync_rows(v: View, i: u64) -> SyncRows {
 priv fn View.style(v: View, group: u64) -> BlockStyle { style_of(v, group) }
 
 priv fn style_of(v: View, group: u64) -> BlockStyle {
-    if v.raw { return raw_style() }
-    covered_style(v.groups[group].cover, if v.groups[group].note { footnote_style() } else { block_style(v.groups[group].kind) })
+    let pal = v.pal
+    if v.raw { return raw_style(pal) }
+    covered_style(v.groups[group].cover, if v.groups[group].note { footnote_style(pal) } else { block_style(v.groups[group].kind, pal) })
 }
 
 /// Tamaño del texto; 1 es el normal. Mantiene en su sitio la línea del cursor, o el centro de la
@@ -625,6 +629,47 @@ priv fn View.set_text_size(mut v: View, zoom: f32, body: f32) {
     stretch(mut v.groups, ratio)
     stretch(mut v.twin.groups, ratio)
     v.reflow()
+}
+
+pub fn View.is_light(v: View) -> bool { v.pal == LIGHT }
+
+/// Cambia entre papel y noche sin mover lo que se está leyendo. Todo lo pintado lleva su color dentro,
+/// así que se vuelve a componer en el próximo fotograma.
+pub fn View.set_light(mut v: View, light: bool) {
+    if v.is_light() == light { return }
+    keep_place(mut v)
+    let pal = if light { LIGHT } else { DARK }
+    v.pal = pal
+    v.chrome.set_palette(pal)
+    v.figures.para = v.chrome.label(.Stats).para
+    v.figures.strip = .None
+    v.digits.para.color = pal.carmesi
+    v.digits.strip = .None
+    v.gutter.para.color = pal.marcador
+    v.gutter.dirty = true
+    // Estos se vuelven a crear con su color la próxima vez que hagan falta.
+    v.titles.clear()
+    v.captions.clear()
+    v.words.clear()
+    v.table_bar.pal = pal
+    v.search_bar.paint.pal = pal
+    v.palette.paint.pal = pal
+    v.unified.paint.pal = pal
+    v.sidebar.paint.pal = pal
+    v.files.paint.pal = pal
+    v.file_menu.paint.pal = pal
+    v.folder_search.paint.pal = pal
+    v.diff.paint.pal = pal
+    v.help.paint.pal = pal
+    tint_grids(mut v.groups, pal)
+    tint_grids(mut v.twin.groups, pal)
+    v.reflow()
+}
+
+priv fn tint_grids(mut groups: Vec<Group>, pal: Palette) {
+    for g in mut groups {
+        for grid in mut g.grid { grid.layout.set_palette(pal) }
+    }
 }
 
 priv fn stretch(mut groups: Vec<Group>, ratio: f32) {
@@ -983,6 +1028,7 @@ priv fn column_left(v: View) -> f32 { v.pane_x + std.f32.round((v.pane_width - v
 /// Compone y pinta lo que haga falta y emite el fotograma. `caret` es un offset del archivo;
 /// `preedit`, la composición en curso.
 pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]) needs { Shaper, Painter } {
+    let pal = v.pal
     let begin = std.perf.now_ns()
     v.atlas.begin_frame()
     sync_leaves(mut v, d)
@@ -1044,8 +1090,8 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
         v.draw_window(d)
     }
     v.centered = false
-    if v.blood_fx { v.fx.emit(v.width, frame_of(v).top.h, v.ui_scale, mut v.draws) }
-    Painter.draw(v.draws, VACIO)
+    if v.blood_fx { v.fx.emit(v.width, frame_of(v).top.h, v.ui_scale, pal, mut v.draws) }
+    Painter.draw(v.draws, pal.vacio)
     let nested = v.cost.style_ns + v.cost.shape_ns + v.cost.paint_ns + v.cost.upload_ns
         - spent.style_ns - spent.shape_ns - spent.paint_ns - spent.upload_ns
     v.cost.draw_ns += std.perf.now_ns() - t0 - nested
@@ -1180,12 +1226,13 @@ priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
 /// Deja compuesta en `slot` una hoja y la actualiza, sin pintar. `preedit` se inserta en
 /// `offset`. El mapa queda en `active_map` o en `leaf_map`.
 priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index: u64, start: u64, offset: u64, preedit: [u8]) needs { Shaper } {
+    let pal = v.pal
     let t0 = std.perf.now_ns()
     let active = slot == SLOT_ACTIVE
     let part = v.groups[group].leaves[index].part
     let style = v.style(group)
     let para = style.para.scaled(v.scale, v.column - v.indent(group, index))
-    if !v.raw && part.task is .Some(t) { para = t.para(para) }
+    if !v.raw && part.task is .Some(t) { para = t.para(para, pal) }
     let map = TextMap { hidden: if v.raw { 0 } else { part.prefix }, cuts: std.mem.take(mut v.leaf_map.cuts) }
     if active {
         std.mem.swap(mut map.cuts, mut v.active_map.cuts)
@@ -1214,10 +1261,10 @@ priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index
         }
     }
     v.groups[group].leaves[index].header = v.fragments.callout_header_hidden()
-    rich_runs(para, v.spans, mut v.runs)
+    rich_runs(para, v.spans, pal, mut v.runs)
     if map.extra_len > 0 {
-        let r = plain_run(para, map.extra_at, map.extra_at + map.extra_len, HUESO_VIVO)
-        v.runs.push(Run { flags: r.flags | UNDERLINE, line_color: ARTERIAL, ..r })
+        let r = plain_run(para, map.extra_at, map.extra_at + map.extra_len, pal.hueso_vivo, pal)
+        v.runs.push(Run { flags: r.flags | UNDERLINE, line_color: pal.arterial, ..r })
     }
     let picture = picture_sum(v.text, v.runs, para)
     let t1 = std.perf.now_ns()
@@ -1256,6 +1303,7 @@ priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index
 
 /// Deja en `text` una hoja tal como está en el archivo, y en `runs` el color de sus marcadores.
 priv fn View.raw_text(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64, para: Para, mut map: TextMap) {
+    let pal = v.pal
     let kind = v.groups[group].kind
     let part = v.groups[group].leaves[index].part
     v.text.clear()
@@ -1263,8 +1311,8 @@ priv fn View.raw_text(mut v: View, d: bemd_core.Document, group: u64, index: u64
     normalize(mut v.text.slice_mut(0, v.text.len()), true)
     v.runs.clear()
     v.spans.clear()
-    if block_style(kind).inline { if is_single(kind) { v.scanner.scan_leaf(v.text, mut v.spans) } else { v.scanner.scan(v.text, mut v.spans) } }
-    raw_runs(kind, part, para, v.text, v.spans, mut v.runs)
+    if block_style(kind, pal).inline { if is_single(kind) { v.scanner.scan_leaf(v.text, mut v.spans) } else { v.scanner.scan(v.text, mut v.spans) } }
+    raw_runs(kind, part, para, v.text, v.spans, pal, mut v.runs)
     v.spans.clear()
     v.fragments.read("", v.spans)
     map.cuts.clear()
@@ -1274,10 +1322,11 @@ priv fn View.raw_text(mut v: View, d: bemd_core.Document, group: u64, index: u64
 /// Deja en `text` lo que se ve de una hoja compuesta, y en `runs` y `spans` sus estilos. `bare` oculta el
 /// texto entero: en su lugar van las imágenes.
 priv fn View.visible_text(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64, para: Para, bare: bool, mut map: TextMap) {
+    let pal = v.pal
     let note = v.groups[group].note
     let kind = if note { bemd_core.BlockKind.Paragraph } else { v.groups[group].kind }
     let part = v.groups[group].leaves[index].part
-    let style = if note { footnote_style() } else { block_style(kind) }
+    let style = if note { footnote_style(pal) } else { block_style(kind, pal) }
     let open = is_focus(v, group, index)
     let body = if open && v.focus is .Some(f) { f.body } else { part.body }
 
@@ -1337,9 +1386,9 @@ priv fn View.visible_text(mut v: View, d: bemd_core.Document, group: u64, index:
     if has_tones(kind) {
         color_code(mut v, d, group, index, start - part.from, para)
     } else if kind is .Table {
-        raw_runs(kind, part, para, v.text, v.spans, mut v.runs)
+        raw_runs(kind, part, para, v.text, v.spans, pal, mut v.runs)
     } else {
-        line_runs(kind, para, v.text, part.first, mut v.runs)
+        line_runs(kind, para, v.text, part.first, pal, mut v.runs)
     }
     merge_cuts(v.line_cuts, v.hide, mut map.cuts)
     fold_runs(v.hide, mut v.runs)
@@ -1550,9 +1599,10 @@ priv fn View.emit_window(mut v: View, d: bemd_core.Document) -> bool needs { Sha
 
 /// Dibuja el panel derecho a la altura del izquierdo, que ya está dibujado.
 priv fn View.emit_twin(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
+    let pal = v.pal
     let frame = frame_of(v)
     let line = split_layout(v).divider
-    v.fill(line.x, line.y, line.w, line.h, COAGULO)
+    v.fill(line.x, line.y, line.w, line.h, pal.coagulo)
     v.content = content_height(v)
     let (top, end) = frame.scroll_range(v.content)
     let pivot = sync_pivot(v.scroll, top, end, v.height)
@@ -1794,6 +1844,7 @@ priv fn View.mark_leaf(mut v: View, d: bemd_core.Document, group: u64, index: u6
 /// El adorno de un bloque entero, que puede abarcar muchas hojas. `panel` es el sitio reservado
 /// en `draws` para la caja.
 priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u64) {
+    let pal = v.pal
     let k = v.scale
     let left = v.left()
     let col = v.column
@@ -1806,23 +1857,23 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
     match decor {
         .None => {}
         .TitleRule => {
-            v.fill(left, bottom + 10.0 * k, 56.0 * k, 3.0 * k, CARMESI)
-            emit_blood_droplet(left + 65.0 * k, bottom + 11.5 * k, 11.0 * k, CARMESI, mut v.draws)
+            v.fill(left, bottom + 10.0 * k, 56.0 * k, 3.0 * k, pal.carmesi)
+            emit_blood_droplet(left + 65.0 * k, bottom + 11.5 * k, 11.0 * k, pal.carmesi, pal, mut v.draws)
         }
         .Panel => {
-            v.draws[panel] = v.rect(left - side, top - 16.0 * k, col + 2.0 * side, h + 32.0 * k, SUPERFICIE)
-            v.draws[panel + 1] = v.rect(left - side, top - 16.0 * k, 2.0 * k, h + 32.0 * k, COAGULO)
+            v.draws[panel] = v.rect(left - side, top - 16.0 * k, col + 2.0 * side, h + 32.0 * k, pal.superficie)
+            v.draws[panel + 1] = v.rect(left - side, top - 16.0 * k, 2.0 * k, h + 32.0 * k, pal.coagulo_acento)
         }
         .Card { tone } => {
             let pad = CALLOUT_PAD * k
-            v.draws[panel] = v.rect(left, top - pad, col + side, h + 2.0 * pad, callout_bg(tone))
-            v.draws[panel + 1] = v.rect(left, top - pad, 3.0 * k, h + 2.0 * pad, callout_color(tone))
+            v.draws[panel] = v.rect(left, top - pad, col + side, h + 2.0 * pad, pal.callout_bg(tone))
+            v.draws[panel + 1] = v.rect(left, top - pad, 3.0 * k, h + 2.0 * pad, pal.callout_color(tone))
         }
         .Bar { color } => { v.fill(left, top + k, 2.0 * k, h - 2.0 * k, color) }
         .Divider => {
             let open = v.focus is .Some(f) && f.group == i
             let w = std.num.min(120.0 * k, col)
-            if !open { v.fill(left + (col - w) / 2.0, top + h / 2.0, w, k, COAGULO) }
+            if !open { v.fill(left + (col - w) / 2.0, top + h / 2.0, w, k, pal.coagulo) }
         }
     }
 }
@@ -1830,8 +1881,9 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
 /// El icono, el nombre y la flecha de un callout, en su primera línea. `x` es donde empieza su texto. Falso si faltó
 /// sitio en el atlas.
 priv fn View.emit_callout_header(mut v: View, group: u64, tone: bemd_core.CalloutTone, x: f32, y: f32) -> bool needs { Shaper, Painter } {
+    let pal = v.pal
     let k = v.scale
-    let color = callout_color(tone)
+    let color = pal.callout_color(tone)
     let name = callout_title(tone)
     let at: u64 = 0
     while at < v.titles.len() && v.titles[at].text != name { at += 1 }
@@ -1840,9 +1892,9 @@ priv fn View.emit_callout_header(mut v: View, group: u64, tone: bemd_core.Callou
         set_label(mut v.titles[at], name)
     }
     if !paint_label(mut v.titles[at], mut v.atlas, mut v.cost, k) { return false }
-    let line = std.f32.round(block_style(.Callout { tone }).para.line * k)
+    let line = std.f32.round(block_style(.Callout { tone }, pal).para.line * k)
     let side = std.f32.round(16.0 * k)
-    emit_callout_icon(tone, x - 26.0 * k, y + (line - side) / 2.0, side, color, mut v.draws)
+    emit_callout_icon(tone, x - 26.0 * k, y + (line - side) / 2.0, side, color, pal, mut v.draws)
     if v.titles[at].strip is .Some(s) {
         let pad = std.f32.round(PAD * k)
         v.push_strip(s, x - pad, y + std.f32.round((line - s.h.to_f32()) / 2.0))
@@ -1853,26 +1905,27 @@ priv fn View.emit_callout_header(mut v: View, group: u64, tone: bemd_core.Callou
 
 /// Falso si faltó sitio en el atlas para las cifras de una lista numerada o la cabecera de un callout.
 priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32) -> bool needs { Shaper, Painter } {
+    let pal = v.pal
     let k = v.scale
     let x = v.left() + v.indent(i, index)
     let task: Option<TaskCheckbox> = if v.raw { .None } else { v.groups[i].leaves[index].part.task }
-    if task is .Some(t) { t.place(x, y, k).emit(mut v.draws) }
+    if task is .Some(t) { t.place(x, y, k).emit(pal, mut v.draws) }
     if is_grid(v, i) { v.groups[i].grid[0].layout.emit_row(index, x, y, mut v.draws) }
     match if v.raw || task.is_some() { Mark.None } else { v.groups[i].leaves[index].part.mark } {
         .None => {}
         // Centrada en la altura de las minúsculas de la primera línea.
-        .Bullet => { v.fill(x - 18.0 * k, y + 14.5 * k, 5.0 * k, 5.0 * k, CARMESI) }
+        .Bullet => { v.fill(x - 18.0 * k, y + 14.5 * k, 5.0 * k, 5.0 * k, pal.carmesi) }
         .Number { value } => { if !v.emit_number(value, x - std.f32.round(8.0 * k), y) { return false } }
     }
     for n in 0..v.groups[i].leaves[index].fills.len() {
         let r = v.groups[i].leaves[index].fills[n]
-        v.fill(x + r.x - 3.0 * k, y + r.y + 4.0 * k, r.w + 6.0 * k, r.h - 7.0 * k, SUPERFICIE_ALTA)
+        v.fill(x + r.x - 3.0 * k, y + r.y + 4.0 * k, r.w + 6.0 * k, r.h - 7.0 * k, pal.superficie_alta)
     }
     for n in 0..v.groups[i].leaves[index].marks.len() {
         let r = v.groups[i].leaves[index].marks[n]
-        v.fill(x + r.x, y + r.y, r.w, r.h, SELECCION)
+        v.fill(x + r.x, y + r.y, r.w, r.h, pal.seleccion)
     }
-    emit_matches(v.groups[i].leaves[index].found, x, y, v.height, k, mut v.draws)
+    emit_matches(v.groups[i].leaves[index].found, x, y, v.height, k, pal, mut v.draws)
     if v.groups[i].leaves[index].header && v.groups[i].kind is .Callout { tone } && !v.emit_callout_header(i, tone, x, y) { return false }
     let pad = std.f32.round(PAD * k)
     let step = strip_step(v.groups[i].leaves[index]).to_f32()
@@ -1884,7 +1937,7 @@ priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32) -> bool needs { 
     emit_pictures(mut v, i, index, x, y)
     // Con el teclado en un panel, el cursor que se ve es el suyo.
     if v.view_mode != .Read && v.focused == .Document && v.tucked.is_none() && v.active is .Some(a) && a.group == i && a.leaf == index {
-        v.fill(x + a.caret.x - k, y + a.caret.y, 2.0 * k, a.caret.h, ARTERIAL)
+        v.fill(x + a.caret.x - k, y + a.caret.y, 2.0 * k, a.caret.h, pal.arterial)
     }
     true
 }
@@ -1953,6 +2006,7 @@ priv fn View.push_strip(mut v: View, s: Strip, x: f32, y: f32) {
 }
 
 priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
+    let pal = v.pal
     let left = v.left()
     let hanging = v.view_mode == .Live && v.tucked.is_none()
     // El margen no crece con el texto: con letra grande, el marcador se queda en su tamaño normal.
@@ -1974,7 +2028,7 @@ priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
             // Se dibuja con rectángulos, sin depender de que una fuente traiga el signo.
             let band = v.chrome.labels[i].band
             if v.chrome.labels[i].text.len() > 0 {
-                emit_blood_droplet(band.x + band.w / 2.0, band.y + band.h / 2.0, 11.0 * v.ui_scale, ARTERIAL, mut v.draws)
+                emit_blood_droplet(band.x + band.w / 2.0, band.y + band.h / 2.0, 11.0 * v.ui_scale, pal.arterial, pal, mut v.draws)
             }
             continue
         }
@@ -1987,7 +2041,7 @@ priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
         if v.bars[i].strip is .Some(s) { v.draws.push(v.chrome.labels[i].draw(s, v.ui_scale)) }
     }
     for i in v.bars.len()..v.chrome.labels.len() { if !v.emit_figures(i) { return false } }
-    if frame.scrollbar(v.scroll, v.content, v.scrolling) is .Some(bar) { v.draws.push(bar) }
+    if frame.scrollbar(v.scroll, v.content, v.scrolling, pal) is .Some(bar) { v.draws.push(bar) }
     emit_panels(mut v, frame)
 }
 
@@ -2109,7 +2163,7 @@ priv fn paint_label(mut l: Label, mut atlas: Atlas, mut cost: StageCost, scale: 
 pub fn View.palette_at(v: View, d: bemd_core.Document, x: f32, y: f32) -> Option<u64> {
     let p = v.palette
     if !p.open || v.outline_stale || !contains(p.area, x, y) { return .None }
-    // Las mismas medidas que `Palette.update`.
+    // Las mismas medidas que `HeadingPalette.update`.
     let row = std.f32.round(PALETTE_ROW * v.ui_scale)
     let b = hairline(v.ui_scale)
     let top = p.area.y + std.f32.round(PALETTE_INPUT * v.ui_scale) + b

@@ -95,43 +95,43 @@ test "el modo zen quita las barras y centra la línea activa" {
 
 test "la barra de scroll solo se ve al desplazarse y si el documento no cabe" {
     let l = layout(1536.0, 960.0, 1.0)
-    assert l.scrollbar(0.0, 5000.0, false).is_none()
-    assert l.scrollbar(0.0, 960.0, true).is_none()
-    assert l.scrollbar(0.0, 961.0, true).is_some()
+    assert l.scrollbar(0.0, 5000.0, false, DARK).is_none()
+    assert l.scrollbar(0.0, 960.0, true, DARK).is_none()
+    assert l.scrollbar(0.0, 961.0, true, DARK).is_some()
 }
 
 test "el pulgar mide 3 px, es proporcional y toca los dos extremos" {
     let l = layout(1536.0, 960.0, 1.0)
-    let top = l.scrollbar(0.0, 3840.0, true) ?? NO_BAR
+    let top = l.scrollbar(0.0, 3840.0, true, DARK) ?? NO_BAR
     // Un cuarto del documento a la vista: un cuarto de los 896 px entre las barras.
     assert top.w == 3.0 && top.x == 1533.0 && top.h == 224.0 && top.y == 36.0
     assert top.color == COAGULO && top.page < 0
-    let half = l.scrollbar(1440.0, 3840.0, true) ?? NO_BAR
+    let half = l.scrollbar(1440.0, 3840.0, true, DARK) ?? NO_BAR
     assert half.y == 36.0 + 336.0
-    let end = l.scrollbar(2880.0, 3840.0, true) ?? NO_BAR
+    let end = l.scrollbar(2880.0, 3840.0, true, DARK) ?? NO_BAR
     assert end.y + end.h == 932.0
     // Un desplazamiento fuera de rango no saca el pulgar de su sitio.
-    let past = l.scrollbar(99_999.0, 3840.0, true) ?? NO_BAR
+    let past = l.scrollbar(99_999.0, 3840.0, true, DARK) ?? NO_BAR
     assert past.y == end.y
-    let before = l.scrollbar(-50.0, 3840.0, true) ?? NO_BAR
+    let before = l.scrollbar(-50.0, 3840.0, true, DARK) ?? NO_BAR
     assert before.y == 36.0
 }
 
 test "el pulgar tiene un alto mínimo en documentos enormes" {
     let l = layout(1920.0, 1200.0, 1.25)
-    let d = l.scrollbar(1_000_000.0 - 1200.0, 1_000_000.0, true) ?? NO_BAR
+    let d = l.scrollbar(1_000_000.0 - 1200.0, 1_000_000.0, true, DARK) ?? NO_BAR
     assert d.h == 30.0 && d.w == 4.0 && d.y + d.h == 1165.0
     // Ventana casi sin sitio entre las barras.
-    let tiny = layout(400.0, 74.0, 1.0).scrollbar(0.0, 900.0, true) ?? NO_BAR
+    let tiny = layout(400.0, 74.0, 1.0).scrollbar(0.0, 900.0, true, DARK) ?? NO_BAR
     assert tiny.h == 10.0
-    assert layout(400.0, 60.0, 1.0).scrollbar(0.0, 900.0, true).is_none()
+    assert layout(400.0, 60.0, 1.0).scrollbar(0.0, 900.0, true, DARK).is_none()
 }
 
 test "en modo zen el pulgar también llega a los extremos" {
     let l = zen(1000.0, 800.0, 1.0)
     let (first, last) = l.scroll_range(4000.0)
-    let top = l.scrollbar(first, 4000.0, true) ?? NO_BAR
-    let end = l.scrollbar(last, 4000.0, true) ?? NO_BAR
+    let top = l.scrollbar(first, 4000.0, true, DARK) ?? NO_BAR
+    let end = l.scrollbar(last, 4000.0, true, DARK) ?? NO_BAR
     assert top.y == 0.0 && end.y + end.h == 800.0
 }
 

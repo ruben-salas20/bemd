@@ -112,6 +112,7 @@ pub fn DiffPanel.hit(p: DiffPanel, x: f32, y: f32) -> DiffAction {
 
 /// `hunks` es lo que da `bemd_core.compute_diff`. Solo salen las líneas que se ven.
 pub fn DiffPanel.update(mut p: DiffPanel, frame: ChromeLayout, hunks: [bemd_core.DiffHunk]) {
+    let pal = p.paint.pal
     p.paint.draws.clear()
     p.paint.used = 0
     p.buttons.clear()
@@ -143,10 +144,10 @@ pub fn DiffPanel.update(mut p: DiffPanel, frame: ChromeLayout, hunks: [bemd_core
     p.area = Rect { x: std.f32.round((frame.width - w) / 2.0), y: std.f32.round((frame.height - h) / 2.0), w, h }
     let area = p.area
     let window = Rect { x: 0.0, y: 0.0, w: frame.width, h: frame.height }
-    fill_in(mut p.paint, VELO, window, window)
-    fill_in(mut p.paint, COAGULO, area, window)
+    fill_in(mut p.paint, pal.velo, window, window)
+    fill_in(mut p.paint, pal.coagulo, area, window)
     let inside = Rect { x: area.x + b, y: area.y + b, w: std.num.max(w - 2.0 * b, 0.0), h: std.num.max(h - 2.0 * b, 0.0) }
-    fill_in(mut p.paint, SUPERFICIE, inside, window)
+    fill_in(mut p.paint, pal.superficie, inside, window)
     p.header(Rect { h: head, ..area }, inside, hunks, k)
 
     let body = Rect { y: area.y + head, h: std.num.max(h - head - b, 0.0), ..inside }
@@ -161,7 +162,7 @@ pub fn DiffPanel.update(mut p: DiffPanel, frame: ChromeLayout, hunks: [bemd_core
     if hunks.is_empty() {
         let inset = std.f32.round(INSET * k)
         let row = Rect { x: body.x + inset, w: std.num.max(body.w - 2.0 * inset, 0.0), h: content, ..body }
-        add_label(mut p.paint, "No quedan cambios por revisar", ui_para(13.0, CENIZA), .Start, row, body)
+        add_label(mut p.paint, "No quedan cambios por revisar", ui_para(13.0, pal.ceniza), .Start, row, body)
         return
     }
     let y = body.y - p.scroll
@@ -179,6 +180,7 @@ priv fn hunk_height(h: bemd_core.DiffHunk, k: f32) -> f32 {
 
 /// El resumen y, a la derecha, los botones que valen para todo.
 priv fn DiffPanel.header(mut p: DiffPanel, row: Rect, inside: Rect, hunks: [bemd_core.DiffHunk], k: f32) {
+    let pal = p.paint.pal
     let b = hairline(k)
     let inset = std.f32.round(INSET * k)
     let gap = std.f32.round(DIFF_BUTTON_GAP * k)
@@ -201,11 +203,11 @@ priv fn DiffPanel.header(mut p: DiffPanel, row: Rect, inside: Rect, hunks: [bemd
     let s = bemd_core.summarize_diff(hunks)
     let noun = if s.hunks == 1 { "bloque" } else { "bloques" }
     let title = "Cambios externos · ${s.hunks} $noun (+${s.added} / −${s.removed})"
-    add_label(mut p.paint, title, Para { flags: BOLD, ..ui_para(13.5, HUESO_VIVO) }, .Start, Rect { y: row.y, h: row.h, ..rest }, inside)
-    p.accept_all = p.button("Aceptar todo", CORRECTO, accept, inside, k)
-    p.reject_all = p.button("Rechazar todo", ENLACE, reject, inside, k)
-    p.esc = p.button("Esc", CENIZA, esc, inside, k)
-    fill_in(mut p.paint, LINEA, Rect { x: inside.x, y: row.y + row.h - b, w: inside.w, h: b }, inside)
+    add_label(mut p.paint, title, Para { flags: BOLD, ..ui_para(13.5, pal.hueso_vivo) }, .Start, Rect { y: row.y, h: row.h, ..rest }, inside)
+    p.accept_all = p.button("Aceptar todo", pal.correcto, accept, inside, k)
+    p.reject_all = p.button("Rechazar todo", pal.enlace, reject, inside, k)
+    p.esc = p.button("Esc", pal.ceniza, esc, inside, k)
+    fill_in(mut p.paint, pal.linea, Rect { x: inside.x, y: row.y + row.h - b, w: inside.w, h: b }, inside)
 }
 
 /// Aparta `wide` a la derecha de `r`. Devuelve lo que queda, sin el hueco, y lo apartado. Si no cabe, lo
@@ -217,11 +219,12 @@ priv fn split_right(r: Rect, wide: f32, gap: f32) -> (Rect, Rect) {
 
 /// Dibuja un botón y devuelve la parte que se ve, que es donde se puede pulsar.
 priv fn DiffPanel.button(mut p: DiffPanel, text: str, color: u32, r: Rect, clip: Rect, k: f32) -> Rect {
+    let pal = p.paint.pal
     let seen = shared(r, clip)
     if seen.w <= 0.0 || seen.h <= 0.0 { return Rect {} }
     let b = hairline(k)
-    fill_in(mut p.paint, COAGULO, r, clip)
-    fill_in(mut p.paint, SUPERFICIE_ALTA, Rect { x: r.x + b, y: r.y + b, w: r.w - 2.0 * b, h: r.h - 2.0 * b }, clip)
+    fill_in(mut p.paint, pal.coagulo, r, clip)
+    fill_in(mut p.paint, pal.superficie_alta, Rect { x: r.x + b, y: r.y + b, w: r.w - 2.0 * b, h: r.h - 2.0 * b }, clip)
     add_label(mut p.paint, text, ui_para(12.0, color), .Center, r, seen)
     seen
 }
@@ -239,20 +242,21 @@ priv fn shared(r: Rect, clip: Rect) -> Rect {
 
 /// Un bloque en `box`, sin lo que se salga de `body`.
 priv fn DiffPanel.hunk(mut p: DiffPanel, index: u64, h: bemd_core.DiffHunk, box: Rect, body: Rect, k: f32) {
+    let pal = p.paint.pal
     let inset = std.f32.round(INSET * k)
     let active = index == p.selected
     let head = Rect { x: box.x + inset, w: std.num.max(box.w - 2.0 * inset, 0.0), h: std.f32.round(HUNK_HEAD * k), ..box }
-    if index > 0 { fill_in(mut p.paint, LINEA, Rect { h: hairline(k), ..box }, body) }
+    if index > 0 { fill_in(mut p.paint, pal.linea, Rect { h: hairline(k), ..box }, body) }
     if meets(head, body) {
         let gap = std.f32.round(DIFF_BUTTON_GAP * k)
         let height = std.f32.round(HUNK_BUTTON * k)
         let line = Rect { y: head.y + std.f32.round((head.h - height) / 2.0), h: height, ..head }
         let (before, reject) = split_right(line, std.f32.round(REJECT_WIDTH * k), gap)
         let (rest, accept) = split_right(before, std.f32.round(ACCEPT_WIDTH * k), gap)
-        let para = ui_para(12.5, if active { HUESO_VIVO } else { HUESO_MEDIO })
+        let para = ui_para(12.5, if active { pal.hueso_vivo } else { pal.hueso_medio })
         add_label(mut p.paint, "Línea ${h.old_line}", para, .Start, Rect { w: rest.w, ..head }, body)
-        let accept_seen = p.button("Aceptar", CORRECTO, accept, body, k)
-        let reject_seen = p.button("Rechazar", ENLACE, reject, body, k)
+        let accept_seen = p.button("Aceptar", pal.correcto, accept, body, k)
+        let reject_seen = p.button("Rechazar", pal.enlace, reject, body, k)
         p.buttons.push(HunkButtons { index, accept: accept_seen, reject: reject_seen })
     }
 
@@ -266,19 +270,20 @@ priv fn DiffPanel.hunk(mut p: DiffPanel, index: u64, h: bemd_core.DiffHunk, box:
         i += 1
     }
     // Encima del fondo de las líneas.
-    if active { fill_in(mut p.paint, ARTERIAL, Rect { w: std.f32.round(HUNK_BAR * k), h: box.h - std.f32.round(HUNK_GAP * k), ..box }, body) }
+    if active { fill_in(mut p.paint, pal.arterial, Rect { w: std.f32.round(HUNK_BAR * k), h: box.h - std.f32.round(HUNK_GAP * k), ..box }, body) }
 }
 
 priv fn DiffPanel.line(mut p: DiffPanel, line: bemd_core.DiffLine, band: Rect, body: Rect, k: f32) {
+    let pal = p.paint.pal
     let (mark, color) = match line.kind {
-        .Context => ("  ", CENIZA)
-        .Removed => ("− ", ENLACE)
-        .Added => ("+ ", CORRECTO)
+        .Context => ("  ", pal.ceniza)
+        .Removed => ("− ", pal.diff_quitado_texto)
+        .Added => ("+ ", pal.diff_anadido_texto)
     }
     match line.kind {
         .Context => {}
-        .Removed => { fill_in(mut p.paint, SELECCION, Rect { y: band.y, h: band.h, ..body }, body) }
-        .Added => { fill_in(mut p.paint, SUPERFICIE_ALTA, Rect { y: band.y, h: band.h, ..body }, body) }
+        .Removed => { fill_in(mut p.paint, pal.diff_quitado_fondo, Rect { y: band.y, h: band.h, ..body }, body) }
+        .Added => { fill_in(mut p.paint, pal.diff_anadido_fondo, Rect { y: band.y, h: band.h, ..body }, body) }
     }
     add_label(mut p.paint, mark, Para { font: MONO, ..ui_para(DIFF_FONT, color) }, .Start, band, body)
     let columns = (band.w / (DIFF_FONT * MONO_ADVANCE * k)).to_u64()

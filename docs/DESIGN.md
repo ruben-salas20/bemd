@@ -54,8 +54,11 @@ No es un gestor de notas: no hay bóvedas ni enlaces `[[wiki]]`. Los enlaces son
 
 ### 2.1 Paleta
 
-El contraste está medido sobre `#0a0a0a`. El mínimo para texto normal es 4.5:1.
-Los colores viven en `bemd_render/theme.blood` y en ningún otro sitio.
+Hay dos paletas con los mismos nombres: `DARK` (Blood) y `LIGHT` («Pergamino y Sangre»).
+Los colores viven en `bemd_render/theme.blood` y en ningún otro sitio. Todo lo que pinta los pide a la `Palette` del `View`.
+El mínimo para texto normal es 4.5:1. `theme_tests.blood` lo comprueba en la clara.
+
+**Oscura.** El contraste está medido sobre `#0a0a0a`.
 
 | Nombre | Color | Uso | Contraste |
 |---|---|---|---|
@@ -106,6 +109,55 @@ El error lleva siempre texto, para no confundirlo con el acento.
 | Resto | `#d8d5cf` |
 | Añadido / quitado | `#8fb573` / `#ff5a6c` |
 
+**Clara.** El contraste es el peor de los fondos en los que aparece esa letra: `vacio`, `panel`, `superficie` y `seleccion`.
+
+| Nombre | Color | Contraste mínimo |
+|---|---|---|
+| `vacio` / `panel` | `#f5f2eb` / `#ede9df` | – |
+| `superficie` / `superficie_alta` | `#e7e2d7` / `#ddd7ca` | – |
+| `linea` | `#cfc8ba` | – |
+| `hueso_vivo` / `hueso` / `hueso_medio` | `#12100f` / `#1e1b19` / `#423d38` | 13.1 / 11.8 / 7.4 |
+| `ceniza`, `ceniza_baja` | `#635d56` | 4.5 |
+| `carmesi`, `arterial_texto` | `#b8142c` | 4.5 |
+| `arterial` | `#d41935` | Nunca es letra: cursor, foco y gota |
+| `enlace`, palabra clave | `#a8132a` | 5.2 |
+| `marcador` | `#9c3549` | 4.8 |
+| `coagulo` / `coagulo_acento` | `#b8707d` / `#9e2235` | Bordes finos / bordes que destacan |
+| `seleccion` / `hallazgo` | `#f0cfd4` / `#e8b8c0` | – |
+| Código en línea | `#7d1627` sobre `superficie_alta` | 7.2 |
+| Correcto | `#2d6a32` | 4.5 |
+| Aviso, tipo y clave YAML | `#775817` | 4.5 |
+| Cadena / número | `#9c3d1e` / `#7d2f5e` | 4.7 / 5.9 |
+| Función / resto del código / comentario | `#12100f` / `#2b2724` / `#635d56` | 13.1 / 10.2 / 4.5 |
+| Añadido / quitado en la revisión | `#225926` sobre `#dfede0` / `#a8132a` sobre `#f4dde1` | 6.8 / 5.8 |
+| Sangre: brillo / fresca / vena | `#d41935` / `#c41630` / `#8f0f24` | – |
+
+| Callout claro | Barra y etiqueta | Fondo | Contraste |
+|---|---|---|---|
+| `NOTE` | `#2b5580` | `#e6ecf2` | 6.5 |
+| `TIP` | `#2b6633` | `#e5efe6` | 5.8 |
+| `IMPORTANT` | `#7a2e4f` | `#f1e6ec` | 7.4 |
+| `WARNING` | `#775817` | `#f2ecdf` | 5.5 |
+| `CAUTION` | `#b8142c` | `#f4e4e7` | 5.3 |
+
+- **Dos nombres para un tono:** `arterial_texto` y `coagulo_acento` valen en la oscura lo mismo que `arterial` y `coagulo`. Solo se separan en la clara.
+- **Sin color por defecto:** `Para` obliga a decir el suyo. Así, un tono olvidado no compila.
+
+#### Qué tema se usa
+
+`theme` en `config.toml` vale `auto`, `dark` o `light`. Con `auto`, decide `bp_system_theme`, en este orden:
+
+1. **Omarchy.** Lee el tema en uso de `~/.local/state/omarchy/current/theme`, o de `~/.config/omarchy/current/theme` en versiones antiguas. Sigue el orden de `omarchy-theme-color`:
+   - `mode` o `theme_type` en `colors.toml`;
+   - el archivo `light.mode`;
+   - el `background` de `colors.toml`: es claro si `0.299 R + 0.587 G + 0.114 B` pasa de 128.
+2. **SDL3,** si no hay Omarchy: `SDL_GetSystemTheme`, que pregunta al escritorio.
+
+- **En vivo:** el mismo hilo de inotify que vigila el archivo mira también la carpeta `current`. Avisa con `EV_THEME_CHANGED` solo si pasa de claro a oscuro o al revés. En reposo no gasta nada.
+- **Durante el cambio:** Omarchy borra el tema antes de poner el nuevo. Ese hueco no cuenta: vale el tema de antes.
+- **Al cambiar:** `View.set_light` cambia la paleta, vacía el atlas de la GPU y recompone lo visible sin mover el texto.
+- **Los comandos de `Ctrl+T`** (`Tema: Automático`, `Tema: Oscuro (Blood)` y `Tema: Claro (Pergamino)`) valen hasta cerrar `bemd`.
+
 ### 2.2 Tipografía
 
 Las medidas son píxeles lógicos: se multiplican por la escala de la pantalla (1.25 en el portátil).
@@ -124,9 +176,9 @@ Tampoco cambian los márgenes de la página.
 | Cita | Noto Serif Italic | 18 / 30 | 4 / 22 | Línea carmesí de 2 px, sangría de 26 |
 | Callout | Noto Serif | 18 / 30 | 4 / 22 | Tarjeta con fondo, barra de 3 px y 14 px de aire arriba y abajo. Icono y etiqueta en Adwaita Sans Bold |
 | Código en línea | JetBrainsMono | 15.3 | – | `#f0b8b0` sobre `superficie_alta` |
-| Bloque de código | JetBrainsMono | 14.5 / 22 | 18 / 26 | Relleno 16/20, borde izquierdo `coagulo` |
+| Bloque de código | JetBrainsMono | 14.5 / 22 | 18 / 26 | Relleno 16/20, borde izquierdo `coagulo_acento` |
 | Frontmatter | JetBrainsMono | 14.5 / 22 | 0 / 36 | Como el código, con las claves en `#d1bc8c` |
-| Tabla, cabecera | Adwaita Sans Bold | 12.5 / 26 | 8 / 8 | Línea inferior `coagulo` |
+| Tabla, cabecera | Adwaita Sans Bold | 12.5 / 26 | 8 / 8 | Línea inferior `coagulo_acento` |
 | Tabla, celdas | Noto Serif | 16 / 26 | 4 / 4 | Sin líneas verticales |
 | Lista | Noto Serif | 18 / 30 | 0 / 4 | Viñeta: cuadrado carmesí de 5 px, sangría de 32 |
 | Casilla | dibujada | 14×14 | – | Hecha: carmesí llena, texto en `ceniza` |
@@ -318,9 +370,10 @@ Las piezas de la v2 se reparten así:
 | Gestionar archivos | – | `sidebar_files.blood` | `file_ops.blood`, `folder.blood` |
 | Paleta `Ctrl+T` | `outline.blood` | `unified_palette.blood` | `state.blood` (recientes) |
 | Enlaces y reemplazar | `links.blood`, `search.blood` | `overlay.blood` | `editor.blood`, `main.blood` |
+| Tema claro y oscuro | – | `theme.blood`, `View.set_light` en `scene.blood` | `main.blood`, `config.blood`, `c/bemd_platform.c` |
 
 - **Imágenes:** Cairo lee PNG; libjpeg, JPEG; libwebp, WebP; y librsvg, SVG.
-- **Vigilancia:** un hilo en C usa inotify (el aviso de Linux cuando cambian archivos) para el archivo y la carpeta.
+- **Vigilancia:** un hilo en C usa inotify (el aviso de Linux cuando cambian archivos) para el archivo, la carpeta y el tema de Omarchy.
 
 - **`bemd_core` y `bemd_render` no tocan el sistema** (`caps: []`). Se prueban sin ventana.
 - **`bemd_render` no llama a C.** Pide medir y pintar a dos servicios, `Shaper` y `Painter`. La app los cumple con Pango y Cairo; los tests, con versiones falsas.
@@ -403,7 +456,8 @@ La fase 0 encontró dos casos en los que tres bloques no bastan. Ambos están re
 | Teclear en el búfer no pide memoria | Sin pausas en caliente | Hecha en el búfer |
 | Marcadores propios frente a `md` | El analizador propio interpreta igual | Hecha |
 | Búfer propio frente a `ui.doc` | Editar y deshacer son correctos | Hecha |
-| Imágenes de referencia por elemento | El aspecto no cambia sin querer | Hecha |
+| Imágenes de referencia por elemento | El aspecto no cambia sin querer | Hecha, en oscuro |
+| Cambiar de tema en vivo = abrir ya con ese tema, píxel a píxel | No queda ningún color del tema de antes | Hecha |
 
 ## 5. Contrato entre paquetes
 
@@ -480,6 +534,7 @@ pub service Painter {
 
 View.new(width: f32, height: f32, scale: f32) / resize(width, height, scale) / forget_gpu()
 View.set_title(str, unsaved: bool) / set_notice(str)
+View.set_light(bool) / is_light() -> bool
 View.apply(Change)                                  // tras cada Document.splice
 View.render(Document, caret: u64, preedit: [u8])
 View.locate(Document, x: f32, y: f32) -> u64        // punto → offset
@@ -561,7 +616,7 @@ blood check && blood lint && blood test
 blood build bemd_app.main -o ./bemd
 ./bemd archivo.md                       # editar
 ./bemd --bench                          # latencia por tecla; falla si no pasa la puerta
-./bemd --render-smoke /tmp/bemd.png     # captura sin mostrar ventana
+./bemd --render-smoke /tmp/bemd.png     # captura sin mostrar ventana; admite --theme light|dark
 ```
 
 Compilar necesita espacio temporal. Si `/tmp` está lleno, define `TMPDIR` en otro disco.
@@ -606,6 +661,8 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | En la cabecera de una tabla, un `` ` `` sin cerrar con otro en una celda posterior deja de verse como tabla hasta cerrarlo. `pkg/md` no separa columnas entre dos `` ` `` | Sin plan: depende de `pkg/md` |
 | Teclear en una tabla mide todas sus celdas: unos 1.3 ms por tecla con 20 filas y 10 ms con 500. `--bench` no lo mide | Sin plan |
 | Editar dentro de un `<details>`, o crear y quitar bloques, vuelve a buscar los `<details>` en todos los bloques HTML. Teclear en un párrafo de fuera no | Sin plan |
+| En claro, sobre una coincidencia de búsqueda (`hallazgo`) pasan de 4.5:1 el cuerpo, los títulos y el código sin color. Un enlace se queda en 4.3, un marcador en 3.9 y `ceniza` en 3.7. En oscuro ocurre igual | Sin plan: depende del color elegido para `hallazgo` |
+| Un tema de Omarchy modificado a mano, sin cambiar de tema, no se nota hasta el próximo cambio | Sin plan |
 | Cada tecla pide memoria una o dos veces en Blood: el historial guarda lo tecleado. Editar, componer y pintar ya no piden | Sin plan |
 
 ### 7.4 Decisión por confirmar

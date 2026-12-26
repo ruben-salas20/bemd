@@ -67,6 +67,7 @@ priv fn FileMenu.count(m: FileMenu) -> u64 { if m.target is .Root { ROOT_COMMAND
 
 /// El menú sale con la esquina en el puntero. Si no cabe, se arrima al borde de la ventana.
 pub fn FileMenu.update(mut m: FileMenu, l: ChromeLayout) {
+    let pal = m.paint.pal
     m.paint.draws.clear()
     m.paint.used = 0
     m.area = Rect {}
@@ -80,7 +81,7 @@ pub fn FileMenu.update(mut m: FileMenu, l: ChromeLayout) {
     let x = std.num.max(std.num.min(std.f32.round(m.at.0), l.width - margin - w), 0.0)
     let y = std.num.max(std.num.min(std.f32.round(m.at.1), l.height - margin - h), 0.0)
     m.area = Rect { x, y, w, h }
-    boxed(mut m.paint, COAGULO, SUPERFICIE, m.area, m.area, k)
+    boxed(mut m.paint, pal.coagulo, pal.superficie, m.area, m.area, k)
 
     let inset = std.f32.round(MENU_INSET * k)
     let keys = std.f32.round(MENU_KEYS * k)
@@ -90,13 +91,13 @@ pub fn FileMenu.update(mut m: FileMenu, l: ChromeLayout) {
         if MENU[i] is .Trash {
             let b = hairline(k)
             let gap = std.f32.round(MENU_BREAK * k)
-            fill_in(mut m.paint, LINEA, Rect { x: row.x, y: row.y - gap + std.f32.round((gap - b) / 2.0), w: row.w, h: b }, m.area)
+            fill_in(mut m.paint, pal.linea, Rect { x: row.x, y: row.y - gap + std.f32.round((gap - b) / 2.0), w: row.w, h: b }, m.area)
         }
-        if on { fill_in(mut m.paint, SELECCION, row, m.area) }
-        let color = if MENU[i] is .Trash { if on { ARTERIAL } else { MARCADOR } } else if on { HUESO_VIVO } else { HUESO }
+        if on { fill_in(mut m.paint, pal.seleccion, row, m.area) }
+        let color = if MENU[i] is .Trash { if on { pal.arterial_texto } else { pal.marcador } } else if on { pal.hueso_vivo } else { pal.hueso }
         let band = Rect { x: x + inset, w: w - 2.0 * inset - keys, ..row }
         add_label(mut m.paint, command_text(MENU[i]), ui_para(12.5, color), .Start, band, m.area)
-        if MENU[i] is .Rename { add_label(mut m.paint, "F2", ui_para(11.5, CENIZA), .End, Rect { x: band.x + band.w, w: keys, ..row }, m.area) }
+        if MENU[i] is .Rename { add_label(mut m.paint, "F2", ui_para(11.5, pal.ceniza), .End, Rect { x: band.x + band.w, w: keys, ..row }, m.area) }
     }
 }
 

@@ -520,6 +520,7 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
 /// Dibuja los paneles abiertos encima de todo: el lateral, búsqueda, paletas, revisión y ayuda. Falso si
 /// faltó sitio en el atlas.
 priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Painter } {
+    let pal = v.pal
     let k = v.ui_scale
     let typing = v.typing()
     if !(v.files.tab is .Files) || frame.side.w <= 0.0 { v.file_menu.close() }
@@ -536,7 +537,7 @@ priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Pa
     v.sidebar.update(ChromeLayout { side: list, ..frame }, v.headings, active)
     if !emit_paint(v.sidebar.paint, mut v.panels.index, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
     // Encima del panel lateral, que llega hasta la barra, y debajo de lo que se abre sobre la página.
-    if frame.top.h > 0.0 { emit_blood_bar_edge(frame.top.x, frame.top.h, frame.top.w, k, mut v.draws) }
+    if frame.top.h > 0.0 { emit_blood_bar_edge(frame.top.x, frame.top.h, frame.top.w, k, pal, mut v.draws) }
     v.search_bar.update(frame, v.search)
     if !emit_paint(v.search_bar.paint, mut v.panels.search, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Search) { return false }
     v.palette.update(frame, v.headings)
@@ -565,7 +566,7 @@ priv fn emit_paint(p: OverlayPaint, mut labels: Vec<Label>, mut atlas: Atlas, mu
         set_label(mut labels[i], texts[i].text)
         if !paint_label(mut labels[i], mut atlas, mut cost, scale) { return false }
         if labels[i].strip is .Some(s) && texts[i].draw(s, scale) is .Some(d) { draws.push(d) }
-        if typing && i == 0 { draws.push(texts[i].caret(labels[i].strip, scale)) }
+        if typing && i == 0 { draws.push(texts[i].caret(labels[i].strip, scale, p.pal)) }
     }
     true
 }

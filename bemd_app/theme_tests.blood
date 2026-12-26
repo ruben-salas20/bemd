@@ -1,0 +1,173 @@
+namespace bemd_app
+
+const LIGHT_COLORS: str = "accent = \"#b8142c\"\nbackground = \"#f4f1ea\"\n"
+const DARK_COLORS: str = "accent = \"#dc1f3a\"\nbackground = \"#0a0a0a\"\n"
+
+/// Deja en `home` ese tema de Omarchy, guardado en `place`.
+priv fn plant_theme(home: str, place: str, colors: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let theme = std.path.join(home, "$place/omarchy/current/theme")
+    std.sys.Fs.make_dir_all(theme)?
+    std.sys.write_text(std.path.join(theme, "colors.toml"), colors)?
+}
+
+/// Como `omarchy-theme-set`: prepara el tema aparte, borra el que hay y pone el nuevo en su sitio.
+priv fn switch_theme(home: str, colors: str, pause: bool) needs { std.sys.Fs, Platform, std.test.Asserts } fails { std.sys.IoError } {
+    let current = std.path.join(home, ".local/state/omarchy/current")
+    let next = std.path.join(current, "next-theme")
+    let theme = std.path.join(current, "theme")
+    std.sys.Fs.make_dir_all(next)?
+    std.sys.write_text(std.path.join(next, "colors.toml"), colors)?
+    std.sys.Fs.remove_tree(theme)?
+    // Más de lo que espera el hilo antes de mirar: no puede confundir el hueco con un cambio.
+    if pause { assert theme_silent() }
+    std.sys.Fs.rename(next, theme)?
+    std.sys.write_text(std.path.join(current, "theme.name"), "nuevo\n")?
+}
+
+priv fn theme_silent() -> bool needs { Platform } { !next_of(EV_THEME_CHANGED, 180) }
+
+priv fn theme_told() -> bool needs { Platform } { next_of(EV_THEME_CHANGED, 3000) && theme_silent() }
+
+test "el tema de Omarchy se lee de donde lo guarda cada versión y en su mismo orden" {
+    provide { Platform, std.sys.Host } {
+        assert Platform.open("tema", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        // Sin Omarchy, y con el controlador de vídeo de los tests, nadie dice nada: oscuro.
+        assert Platform.system_theme() == 0
+        for (colors, want) in [
+            (LIGHT_COLORS, 1i32), (DARK_COLORS, 0), ("background = '#ffffff' # papel", 1), ("background = \"blanco\"", 0), ("", 0)
+            // 128 justo no es claro.
+            ("background = \"#808080\"", 0), ("background = \"#818181\"", 1)
+            // Lo que declara el tema manda sobre su fondo.
+            ("mode = \"dark\"\nbackground = \"#ffffff\"", 0), ("mode = \"light\"\nbackground = \"#000000\"", 1)
+            ("theme_type = \"light\"\nbackground = \"#000000\"", 1), ("mode = \"dark\"\ntheme_type = \"light\"", 0)
+            // Otras claves que se le parecen no cuentan.
+            ("selection_background = \"#ffffff\"\nbackground_alt = \"#ffffff\"\nbackground = \"#000000\"", 0)
+        ] {
+            for place in [".local/state", ".config"] {
+                let home = std.r#test.TempDir.with_prefix("bemd")?
+                defer std.r#test.TempDir.close_quiet(move home)
+                plant_theme(home.path(), place, colors)?
+                assert Platform.watch_theme(home.path()) == 0 && Platform.system_theme() == want
+            }
+        }
+        let old = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move old)
+        plant_theme(old.path(), ".config", DARK_COLORS)?
+        std.sys.write_text(old.join(".config/omarchy/current/theme/light.mode")?, "")?
+        assert Platform.watch_theme(old.path()) == 0 && Platform.system_theme() == 1
+
+        let none = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move none)
+        assert Platform.watch_theme(none.path()) == 0 && Platform.system_theme() == 0
+        assert Platform.watch_theme("") == 0
+        Platform.close()
+        assert Platform.watch_theme(old.path()) != 0
+    }
+}
+
+test "cambiar el tema de Omarchy avisa una vez, y solo si pasa de claro a oscuro o al revés" {
+    provide { Platform, std.sys.Host } {
+        assert Platform.open("tema", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let home = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        plant_theme(home.path(), ".local/state", LIGHT_COLORS)?
+        assert Platform.watch_theme(home.path()) == 0
+        assert theme_silent()
+        switch_theme(home.path(), DARK_COLORS, false)?
+        assert theme_told() && Platform.system_theme() == 0
+        switch_theme(home.path(), "background = \"#101010\"\n", false)?
+        assert theme_silent()
+        // El hueco entre un tema y otro no es un cambio.
+        switch_theme(home.path(), LIGHT_COLORS, true)?
+        assert theme_told() && Platform.system_theme() == 1
+
+        // Comparte hilo con el archivo y la carpeta: soltarlos no lo para.
+        assert Platform.watch_dir(home.path()) == 0 && Platform.watch_file(home.join("a.md")?) == 0
+        Platform.unwatch_dir()
+        Platform.unwatch_file()
+        switch_theme(home.path(), DARK_COLORS, false)?
+        assert theme_told()
+
+        Platform.inject(EV_THEME_CHANGED, 0, 0, "")
+        Platform.inject(EV_THEME_CHANGED, 0, 0, "")
+        assert theme_told()
+        assert Platform.watch_theme("") == 0
+        switch_theme(home.path(), LIGHT_COLORS, false)?
+        assert theme_silent()
+        Platform.close()
+    }
+}
+
+priv fn pixels(mut s: Session, path: str) -> Vec<u8> needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs } fails { std.sys.IoError } {
+    s.editor.render()
+    snapshot(path)?
+}
+
+test "con el tema automático, la ventana cambia en vivo y queda como si se hubiera abierto así" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("tema", 1200, 900, 1.0, HIDDEN | OFFSCREEN) == 0
+        let home = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        plant_theme(home.path(), ".local/state", DARK_COLORS)?
+        assert Platform.watch_theme(home.path()) == 0
+        let text = "# Uno\n\n`a` y [b](c.md).\n\n> [!WARNING]\n> Ojo.\n\n```rust\nfn a() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+        let auto = "sidebar = true\nblood_fx = false"
+        let png = home.join("a.png")?
+        let fixed: Vec<Vec<u8>> = []
+        for theme in ["dark", "light"] {
+            let s = Session.new(text, .None, .None)
+            s.configure(Config.parse("$auto\ntheme = \"$theme\""))
+            assert s.editor.view.is_light() == (theme == "light")
+            fixed.push(pixels(mut s, png)?)
+            // Con un tema elegido, el del sistema no cuenta.
+            push(mut s, EV_THEME_CHANGED, 0, 0, "")
+            assert s.editor.view.is_light() == (theme == "light")
+        }
+        assert !std.slice.eq(fixed[0].view_of(), fixed[1].view_of())
+
+        let s = Session.new(text, .None, .None)
+        s.configure(Config.parse(auto))
+        assert std.slice.eq(pixels(mut s, png)?.view_of(), fixed[0].view_of())
+        for (colors, want) in [(LIGHT_COLORS, 1u64), (DARK_COLORS, 0)] {
+            switch_theme(home.path(), colors, false)?
+            assert theme_told()
+            s.handle(Event { kind: EV_THEME_CHANGED })
+            assert std.slice.eq(pixels(mut s, png)?.view_of(), fixed[want].view_of())
+        }
+        // En reposo, el bucle duerme sin límite.
+        assert s.timeout_ms(std.perf.now_ns()) == -1
+        Platform.close()
+    }
+}
+
+test "los comandos de tema de Ctrl+T cambian el modo, y sigue al abrir otro documento" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("tema", 1200, 800, 1.0, HIDDEN | OFFSCREEN) == 0
+        let home = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        plant_theme(home.path(), ".local/state", LIGHT_COLORS)?
+        assert Platform.watch_theme(home.path()) == 0
+        let s = Session.new("uno", .None, .None)
+        s.configure(Config.default())
+        assert s.theme == .Auto && s.editor.view.is_light()
+        for (query, mode, light) in [(">tema oscuro", ThemeMode.Dark, false), (">pergamino", .Light, true), (">tema: osc", .Dark, false), (">tema auto", .Auto, true), (">tema osc", .Dark, false)] {
+            push(mut s, EV_KEY, 't', MOD_CTRL, "")
+            type_text(mut s, query)
+            push(mut s, EV_KEY, KEY_ENTER, 0, "")
+            assert s.theme == mode && s.editor.view.is_light() == light && !s.state_changed
+        }
+        push(mut s, EV_KEY, 'n', MOD_CTRL, "")
+        assert content(s) == "" && s.theme == .Dark && !s.editor.view.is_light()
+        Platform.close()
+    }
+}
+
+test "--render-smoke admite --theme en cualquier sitio" {
+    assert parse_args(["--render-smoke", "x.png", "a.md"]) is .Smoke { light, .. } && !light
+    assert parse_args(["--render-smoke", "--theme", "light", "x.png"]) is .Smoke { image, light, path } && light && image == "x.png" && path.is_none()
+    assert parse_args(["--render-smoke", "x.png", "a.md", "--theme", "dark"]) is .Smoke { light, path, .. } && !light && path == .Some("a.md")
+    assert parse_args(["--render-smoke", "x.png", "--theme"]) is .Wrong(_)
+    assert parse_args(["--render-smoke", "x.png", "--theme", "rosa"]) is .Wrong(_)
+    assert parse_args(["--render-smoke", "--theme", "light"]) is .Wrong(_)
+    assert parse_args(["--render-smoke", "x.png", "a.md", "b.md"]) is .Wrong(_)
+}

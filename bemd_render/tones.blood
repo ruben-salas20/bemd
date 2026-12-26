@@ -6,10 +6,11 @@ priv fn has_tones(kind: bemd_core.BlockKind) -> bool { kind is .Code | .Frontmat
 
 /// Colorea `v.text`, que es la hoja `index` entera. `block` es donde empieza su bloque.
 priv fn color_code(mut v: View, d: bemd_core.Document, group: u64, index: u64, block: u64, para: Para) {
+    let pal = v.pal
     learn_tones(mut v, d, group, index, block)
     let state = v.groups[group].tones[index]
     v.highlighter.scan(mut state, v.text, mut v.tones)
-    syntax_runs(para, v.tones, mut v.runs)
+    syntax_runs(para, v.tones, pal, mut v.runs)
 }
 
 /// Averigua con qué estado empieza la hoja `upto`, leyendo las anteriores que falten.

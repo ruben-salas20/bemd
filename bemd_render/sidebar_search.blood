@@ -70,6 +70,7 @@ pub fn SearchSidebar.new() -> SearchSidebar {
 /// `body` es el sitio del panel bajo sus pestañas, en píxeles físicos. `total_hits` y `truncated` son los de
 /// la búsqueda que dio `rows`. Solo salen las filas que se ven.
 pub fn SearchSidebar.update(mut s: SearchSidebar, body: Rect, scale: f32, query: str, focused: bool, rows: [SearchResultRow], total_hits: u64, truncated: bool) {
+    let pal = s.paint.pal
     s.paint.draws.clear()
     s.paint.used = 0
     s.area = Rect {}
@@ -87,19 +88,19 @@ pub fn SearchSidebar.update(mut s: SearchSidebar, body: Rect, scale: f32, query:
 
     let b = hairline(scale)
     let inside = Rect { w: body.w - b, ..body }
-    fill_in(mut s.paint, PANEL, body, body)
-    fill_in(mut s.paint, LINEA, Rect { x: body.x + body.w - b, w: b, ..body }, body)
+    fill_in(mut s.paint, pal.panel, body, body)
+    fill_in(mut s.paint, pal.linea, Rect { x: body.x + body.w - b, w: b, ..body }, body)
 
     let margin = std.f32.round(QUERY_MARGIN * scale)
     let frame = Rect { x: inside.x + margin, y: inside.y + margin, w: std.num.max(inside.w - 2.0 * margin, 0.0), h: std.f32.round(QUERY_HEIGHT * scale) }
     s.query_box = visible(frame, inside)
-    fill_in(mut s.paint, if focused { ARTERIAL } else { COAGULO }, frame, inside)
-    fill_in(mut s.paint, SUPERFICIE, Rect { x: frame.x + b, y: frame.y + b, w: frame.w - 2.0 * b, h: frame.h - 2.0 * b }, inside)
+    fill_in(mut s.paint, if focused { pal.arterial } else { pal.coagulo }, frame, inside)
+    fill_in(mut s.paint, pal.superficie, Rect { x: frame.x + b, y: frame.y + b, w: frame.w - 2.0 * b, h: frame.h - 2.0 * b }, inside)
     let text = Rect { x: frame.x + margin, w: std.num.max(frame.w - 2.0 * margin, 0.0), ..frame }
-    add_label(mut s.paint, query, ui_para(13.0, HUESO), .Tail, text, inside)
+    add_label(mut s.paint, query, ui_para(13.0, pal.hueso), .Tail, text, inside)
 
     let status = Rect { x: frame.x, y: frame.y + frame.h + std.f32.round(STATUS_GAP * scale), w: frame.w, h: std.f32.round(STATUS_HEIGHT * scale) }
-    add_label(mut s.paint, status_text(query, total_hits, truncated), ui_para(11.5, CENIZA), .Start, status, inside)
+    add_label(mut s.paint, status_text(query, total_hits, truncated), ui_para(11.5, pal.ceniza), .Start, status, inside)
 
     s.list = below(inside, status.y + status.h, std.f32.round(FILE_ROW * scale))
     if s.list.h <= 0.0 { return }
@@ -145,6 +146,7 @@ priv fn visible(r: Rect, clip: Rect) -> Rect {
 }
 
 priv fn SearchSidebar.result_rows(mut s: SearchSidebar, rows: [SearchResultRow], k: f32) {
+    let pal = s.paint.pal
     let clip = s.list
     let inset = std.f32.round(QUERY_MARGIN * k)
     let number = std.f32.round(LINE_NUMBER * k)
@@ -156,16 +158,16 @@ priv fn SearchSidebar.result_rows(mut s: SearchSidebar, rows: [SearchResultRow],
         let y = clip.y + s.tops[i] - s.scroll
         if y >= clip.y + clip.h { break }
         let gap = if rows[i].is_file && i > 0 { std.f32.round(FILE_GAP * k) } else { 0.0 }
-        if gap > 0.0 { fill_in(mut s.paint, LINEA, Rect { x: clip.x + inset, y: y + std.f32.round((gap - b) / 2.0), w: clip.w - 2.0 * inset, h: b }, clip) }
+        if gap > 0.0 { fill_in(mut s.paint, pal.linea, Rect { x: clip.x + inset, y: y + std.f32.round((gap - b) / 2.0), w: clip.w - 2.0 * inset, h: b }, clip) }
         let full = Rect { x: clip.x + inset, y: y + gap, w: std.num.max(clip.w - 2.0 * inset, 0.0), h: s.tops[i + 1] - s.tops[i] - gap }
         if rows[i].is_file {
             // Pierde el principio: el nombre del archivo está al final de la ruta.
-            add_label(mut s.paint, rows[i].label, ui_para(12.5, HUESO), .Tail, Rect { w: std.num.max(full.w - count, 0.0), ..full }, clip)
-            add_label(mut s.paint, rows[i].detail, ui_para(11.5, CENIZA), .End, Rect { x: full.x + full.w - count, w: count, ..full }, clip)
+            add_label(mut s.paint, rows[i].label, ui_para(12.5, pal.hueso), .Tail, Rect { w: std.num.max(full.w - count, 0.0), ..full }, clip)
+            add_label(mut s.paint, rows[i].detail, ui_para(11.5, pal.ceniza), .End, Rect { x: full.x + full.w - count, w: count, ..full }, clip)
         } else {
-            add_label(mut s.paint, "${rows[i].line}", ui_para(11.5, CARMESI), .End, Rect { w: number, ..full }, clip)
+            add_label(mut s.paint, "${rows[i].line}", ui_para(11.5, pal.carmesi), .End, Rect { w: number, ..full }, clip)
             let text = Rect { x: full.x + number + space, w: std.num.max(full.w - number - space, 0.0), ..full }
-            add_label(mut s.paint, rows[i].label, ui_para(12.0, HUESO_MEDIO), .Start, text, up_to(text, clip))
+            add_label(mut s.paint, rows[i].label, ui_para(12.0, pal.hueso_medio), .Start, text, up_to(text, clip))
         }
         i += 1
     }

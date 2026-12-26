@@ -379,7 +379,7 @@ priv fn shown_after(v: View, group: u64, leaf: u64) -> Option<(u64, u64)> {
 }
 
 /// El alto de la cabecera de un `<details>`.
-priv fn fold_header(v: View) -> f32 { FOLD_HEADER_LINES * block_style(.Html).para.scaled(v.scale, 0.0).line }
+priv fn fold_header(v: View) -> f32 { FOLD_HEADER_LINES * block_style(.Html, v.pal).para.scaled(v.scale, 0.0).line }
 
 /// `y`, relativa a la hoja, cae en una cabecera que ocupa el sitio de su texto.
 priv fn on_header(v: View, group: u64, leaf: u64, y: f32) -> bool {
@@ -445,6 +445,7 @@ priv fn toggle_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> bool 
 /// Dibuja las tarjetas de los `<details>` que tocan los bloques `[from, to]`, debajo de lo que hay en `draws` desde
 /// `base`. Falso si faltó sitio en el atlas.
 priv fn emit_details(mut v: View, base: u64, from: u64, to: u64) -> bool needs { Shaper, Painter } {
+    let pal = v.pal
     if v.spots.is_empty() { return true }
     let k = v.scale
     v.cards.clear()
@@ -466,12 +467,12 @@ priv fn emit_details(mut v: View, base: u64, from: u64, to: u64) -> bool needs {
         let y = std.num.max(r.y, 0.0 - r.h - 100.0 * k)
         let end = std.num.min(bottom, v.height + 100.0 * k)
         if end < 0.0 || y > v.height { continue }
-        emit_details_card(r.x, y, r.w, r.h, end - y, !v.spots[i].shut, k, mut v.cards)
+        emit_details_card(r.x, y, r.w, r.h, end - y, !v.spots[i].shut, k, pal, mut v.cards)
         if y + r.h < 0.0 { continue }
         let at: u64 = 0
         while at < v.captions.len() && v.captions[at].text != v.spots[i].summary { at += 1 }
         if at == v.captions.len() {
-            v.captions.push(new_label(Para { font: SANS, size: 15.0, line: 22.0, color: HUESO_VIVO }))
+            v.captions.push(new_label(Para { font: SANS, size: 15.0, line: 22.0, color: pal.hueso_vivo }))
             set_label(mut v.captions[at], v.spots[i].summary)
         }
         if !paint_label(mut v.captions[at], mut v.atlas, mut v.cost, k) { return false }

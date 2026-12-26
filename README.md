@@ -9,7 +9,7 @@
 [![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-dc1f3a?style=flat-square&labelColor=0a0a0a)](https://github.com/anomalyco/blood)
 [![SDL3 + Pango + Cairo](https://img.shields.io/badge/SDL3_+_Pango_+_Cairo-nativo-7a1020?style=flat-square&labelColor=0a0a0a)](#arquitectura)
 [![Latencia: 0.20 ms por tecla](https://img.shields.io/badge/latencia-0.20_ms-ff4258?style=flat-square&labelColor=0a0a0a)](#rendimiento-real)
-[![569 tests](https://img.shields.io/badge/tests-569-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
+[![596 tests](https://img.shields.io/badge/tests-596-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-d1bc8c?style=flat-square&labelColor=0a0a0a)](LICENSE)
 
 [Instalación](#instalación) · [Atajos](#atajos-de-teclado) · [Configuración](#configuración) · [Arquitectura](#arquitectura) · [Contribuir](CONTRIBUTING.md)
@@ -42,6 +42,7 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 ## Qué lo hace diferente
 
 - **Estética Blood.** Hueso y carmesí sobre negro, con Noto Serif en una columna de libro. El rojo siempre significa algo: foco, acción o estructura.
+- **Modo claro «Pergamino y Sangre».** Tinta oscura sobre papel hueso. `bemd` sigue el tema de tu sistema y cambia en vivo, sin reiniciar. En Omarchy lee el tema que tengas puesto; en otros escritorios, su preferencia de claro u oscuro.
 - **Sangre que reacciona.** Caen gotas al teclear y un pulso recorre la barra al guardar. Duran menos de un segundo y se apagan con `blood_fx = false`.
 - **Tablas siempre dibujadas.** Se editan celda a celda, como en Obsidian, sin ver las barras del Markdown. Cuatro botones añaden y quitan filas y columnas.
 - **Avisos como tarjetas.** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` y `[!CAUTION]`, cada uno con su color y su icono.
@@ -63,6 +64,7 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 |---|---|
 | Ir a un archivo de la carpeta o a uno reciente | `Ctrl+T` y parte del nombre |
 | Ejecutar un comando o saltar a un título | En la misma caja, empieza con `>` o con `#` |
+| Cambiar de tema | `Ctrl+T` y `>tema`: Automático, Oscuro (Blood) o Claro (Pergamino) |
 | Buscar en todos los `.md` | `Ctrl+Shift+F` |
 | Buscar y reemplazar en el archivo | `Ctrl+H` |
 | Ver el panel lateral | `Ctrl+Shift+O`. Tiene tres pestañas: **Títulos**, **Archivos** y **Buscar** |
@@ -224,6 +226,7 @@ mode = "live"
 sidebar = false
 zen = false
 blood_fx = true
+theme = "auto"
 ```
 
 | Clave | Qué cambia | Valores |
@@ -237,9 +240,11 @@ blood_fx = true
 | `sidebar` | Empezar con el panel lateral abierto | `true` o `false` |
 | `zen` | Empezar en modo Zen | `true` o `false` |
 | `blood_fx` | Gotas y pulso de sangre | `true` o `false` |
+| `theme` | Colores | `"auto"` (los del sistema), `"dark"` (Blood) o `"light"` (Pergamino) |
 
 - Un número fuera de rango pasa al límite más cercano.
 - `bemd` ignora sin avisar las claves que no conoce.
+- Para probar otro tema, escribe `>tema` en `Ctrl+T`. Dura hasta que cierres `bemd`; para dejarlo fijo, usa `theme`.
 - Si cambias la letra con `Ctrl++` o `Ctrl+-`, ese tamaño manda hasta que pulses `Ctrl+0`.
 
 `bemd` recuerda tu sesión en `~/.local/state/bemd/state.toml`. Nunca guarda ahí texto de tus documentos.

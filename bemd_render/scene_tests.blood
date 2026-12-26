@@ -99,18 +99,18 @@ test "un clic lleva al byte que toca, contando el prefijo oculto" {
 }
 
 test "la huella señala solo las líneas que cambian" {
-    let para = Para { font: SERIF, size: 10.0, line: 20.0 }
+    let para = Para { font: SERIF, size: 10.0, line: 20.0, color: HUESO }
     let s = LineSums.new()
     s.starts = [0, 4, 8]
-    s.update("uno dos tres", [plain_run(para, 4, 7, CARMESI)], false)
+    s.update("uno dos tres", [plain_run(para, 4, 7, CARMESI, DARK)], false)
     assert s.first == 0 && s.end == 0
-    s.update("uno dos tres", [plain_run(para, 4, 7, CARMESI)], true)
+    s.update("uno dos tres", [plain_run(para, 4, 7, CARMESI, DARK)], true)
     assert s.end == 0
-    s.update("uno des tres", [plain_run(para, 4, 7, CARMESI)], true)
+    s.update("uno des tres", [plain_run(para, 4, 7, CARMESI, DARK)], true)
     assert s.first == 1 && s.end == 2
-    s.update("uno des tres", [plain_run(para, 4, 7, HUESO)], true)
+    s.update("uno des tres", [plain_run(para, 4, 7, HUESO, DARK)], true)
     assert s.first == 1 && s.end == 2
-    s.update("una des tras", [plain_run(para, 4, 7, HUESO)], true)
+    s.update("una des tras", [plain_run(para, 4, 7, HUESO, DARK)], true)
     assert s.first == 0 && s.end == 3
 }
 
@@ -197,7 +197,7 @@ priv fn check_stack(v: View) needs { std.test.Asserts } {
     let y = std.f32.round(TOP * v.ui_scale) - v.placed
     let last: (u64, u64) = (0, 0)
     for i in 0..v.groups.len() {
-        let style = block_style(v.groups[i].kind)
+        let style = block_style(v.groups[i].kind, DARK)
         if i > 0 { y += std.f32.round(style.before * v.scale) }
         for n in 0..v.groups[i].leaves.len() {
             if n > 0 { y += std.f32.round(style.gap * v.scale) }
@@ -359,11 +359,11 @@ test "los adornos miden lo que dice la sección 2" {
 }
 
 test "el frontmatter distingue claves de frases con dos puntos" {
-    let para = block_style(.Frontmatter).para
+    let para = block_style(.Frontmatter, DARK).para
     assert para.color == HUESO_MEDIO
     let runs: Vec<Run> = []
     let text = "---\nname: a\nd: >\n  usar: así\nm:\n  - tipo: b\n  una frase: no\n---"
-    line_runs(.Frontmatter, para, text, true, mut runs)
+    line_runs(.Frontmatter, para, text, true, DARK, mut runs)
     let keys: Vec<str> = []
     for r in runs { if r.color == CLAVE_YAML { keys.push(text[r.from.to_u64()..r.to.to_u64()].clone()) } }
     assert keys == ["name", "d", "m", "tipo"]
@@ -584,7 +584,7 @@ priv fn click_everywhere(mut v: View, d: bemd_core.Document, desk: Mutex<Desk>) 
             let slot = if active { SLOT_ACTIVE } else { SLOT_LEAF }
             if !active { compose(mut v, SLOT_LEAF, d, g, n, block + v.groups[g].leaves[n].part.from, 0, "") }
             let text: Vec<u8> = desk.with { k => k.sheets[slot.to_u64()].text.clone() }
-            let depth = block_style(v.groups[g].kind).indent * v.groups[g].leaves[n].part.depth.to_f32()
+            let depth = block_style(v.groups[g].kind, DARK).indent * v.groups[g].leaves[n].part.depth.to_f32()
             let x = std.f32.round((v.width - column(v.width, v.ui_scale)) / 2.0) + std.f32.round(depth * v.scale)
             let y = leaf_y(v, g, n)
             for i in 0..text.len() {
@@ -1192,7 +1192,7 @@ test "cambiar la letra refluye el texto y no mueve la columna" {
                     assert lines > before
                     before = lines
                     // Las líneas llenan la columna con cualquier tamaño: solo sobra menos de una letra.
-                    let letter = (if v.raw { raw_style() } else { block_style(.Paragraph) }).para.size * v.scale / 2.0
+                    let letter = (if v.raw { raw_style(DARK) } else { block_style(.Paragraph, DARK) }).para.size * v.scale / 2.0
                     assert leaf.width.to_f32() <= column + 1.0 && leaf.width.to_f32() > column - letter
                 }
             }
@@ -1231,7 +1231,7 @@ test "con cualquier letra, nada se sale de la columna ni del atlas" {
                         assert v.groups[g].grid[0].layout.width() + 2.0 * pad <= v.atlas.width.to_f32()
                     }
                 }
-                for color in [SUPERFICIE, callout_bg(.Note), COAGULO] {
+                for color in [SUPERFICIE, DARK.callout_bg(.Note), COAGULO] {
                     for b in page_boxes(v, color) { assert b.x >= text_left(v) - side - 1.0 && b.x + b.w <= text_left(v) + v.column + side + 1.0 }
                 }
             }

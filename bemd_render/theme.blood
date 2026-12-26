@@ -1,6 +1,9 @@
 namespace bemd_render
 
-// Paleta Blood, 0xRRGGBBAA. Contrastes y usos en docs/DESIGN.md, sección 2.1.
+// Paletas de Blood, 0xRRGGBBAA. Contrastes y usos en docs/DESIGN.md, sección 2.1.
+//
+// Las constantes sueltas son los tonos del modo oscuro: definen `DARK` y nada más. Lo que pinta pide
+// siempre sus colores a una `Palette`; si leyera una constante, en modo claro saldría oscuro.
 
 pub const VACIO: u32 = 0x0a0a0aff
 pub const PANEL: u32 = 0x0e0d0cff
@@ -45,7 +48,7 @@ pub const SANGRE_VENA: u32 = 0x9e1328ff
 pub const SANGRE_SECA: u32 = 0x4a0913ff
 pub const SANGRE_RESPLANDOR: u32 = 0xdc1f3a26
 
-// Código y frontmatter. Los tonos por lenguaje los usará `pkg/syntax` en la fase 3.
+// Código y frontmatter.
 pub const CODIGO: u32 = 0xd8d5cfff
 pub const CODIGO_EN_LINEA: u32 = 0xf0b8b0ff
 pub const CLAVE_YAML: u32 = 0xd1bc8cff
@@ -58,12 +61,211 @@ pub const TONO_COMENTARIO: u32 = CENIZA
 pub const TONO_ANADIDO: u32 = CORRECTO
 pub const TONO_QUITADO: u32 = ENLACE
 
-pub fn callout_color(tone: bemd_core.CalloutTone) -> u32 {
+/// Todos los tonos con los que pinta bemd, por su uso.
+@derive(Copy, Eq)
+pub struct Palette {
+    // Lienzos y superficies.
+    pub vacio: u32
+    pub panel: u32
+    pub superficie: u32
+    pub superficie_alta: u32
+    pub linea: u32
+    /// Translúcido: tapa el documento detrás de la ayuda y de la revisión.
+    pub velo: u32
+    // Tintas.
+    pub hueso_vivo: u32
+    pub hueso: u32
+    pub hueso_medio: u32
+    pub ceniza: u32
+    pub ceniza_baja: u32
+    // Acentos.
+    pub carmesi: u32
+    pub arterial: u32
+    /// `arterial` cuando es letra. En claro es más oscuro: el tono vivo no llega a 4,5:1 sobre `superficie`.
+    pub arterial_texto: u32
+    /// La marca de una casilla hecha, encima de `carmesi`.
+    pub sobre_carmesi: u32
+    pub enlace: u32
+    pub marcador: u32
+    /// Bordes finos y subrayados.
+    pub coagulo: u32
+    /// Bordes que destacan: código, desplegables, cabecera de tabla y celda activa.
+    pub coagulo_acento: u32
+    pub seleccion: u32
+    pub hallazgo: u32
+    // Estados.
+    pub correcto: u32
+    pub aviso: u32
+    // Callouts: barra y etiqueta, y fondo de la tarjeta.
+    pub nota: u32
+    pub consejo: u32
+    pub importante: u32
+    pub advertencia: u32
+    pub precaucion: u32
+    pub callout_bg_note: u32
+    pub callout_bg_tip: u32
+    pub callout_bg_important: u32
+    pub callout_bg_warning: u32
+    pub callout_bg_caution: u32
+    // Código, YAML y tonos por lenguaje.
+    pub codigo: u32
+    pub codigo_en_linea: u32
+    pub clave_yaml: u32
+    pub tono_palabra_clave: u32
+    pub tono_tipo: u32
+    pub tono_cadena: u32
+    pub tono_numero: u32
+    pub tono_funcion: u32
+    pub tono_comentario: u32
+    pub tono_anadido: u32
+    pub tono_quitado: u32
+    // Líneas de la revisión de cambios.
+    pub diff_anadido_fondo: u32
+    pub diff_anadido_texto: u32
+    pub diff_quitado_fondo: u32
+    pub diff_quitado_texto: u32
+    // Efectos de sangre.
+    pub sangre_brillo: u32
+    pub sangre_fresca: u32
+    pub sangre_vena: u32
+    pub sangre_resplandor: u32
+    /// Hacia dónde se aclara el reflejo de una gota.
+    pub brillo_gota: u32
+}
+
+/// Blood: tinta hueso sobre negro.
+pub const DARK: Palette = Palette {
+    vacio: VACIO
+    panel: PANEL
+    superficie: SUPERFICIE
+    superficie_alta: SUPERFICIE_ALTA
+    linea: LINEA
+    velo: VACIO - 0xff + 0xb8
+    hueso_vivo: HUESO_VIVO
+    hueso: HUESO
+    hueso_medio: HUESO_MEDIO
+    ceniza: CENIZA
+    ceniza_baja: CENIZA_BAJA
+    carmesi: CARMESI
+    arterial: ARTERIAL
+    arterial_texto: ARTERIAL
+    sobre_carmesi: HUESO_VIVO
+    enlace: ENLACE
+    marcador: MARCADOR
+    coagulo: COAGULO
+    coagulo_acento: COAGULO
+    seleccion: SELECCION
+    hallazgo: HALLAZGO
+    correcto: CORRECTO
+    aviso: AVISO
+    nota: NOTA
+    consejo: CONSEJO
+    importante: IMPORTANTE
+    advertencia: ADVERTENCIA
+    precaucion: PRECAUCION
+    callout_bg_note: CALLOUT_BG_NOTE
+    callout_bg_tip: CALLOUT_BG_TIP
+    callout_bg_important: CALLOUT_BG_IMPORTANT
+    callout_bg_warning: CALLOUT_BG_WARNING
+    callout_bg_caution: CALLOUT_BG_CAUTION
+    codigo: CODIGO
+    codigo_en_linea: CODIGO_EN_LINEA
+    clave_yaml: CLAVE_YAML
+    tono_palabra_clave: TONO_PALABRA_CLAVE
+    tono_tipo: TONO_TIPO
+    tono_cadena: TONO_CADENA
+    tono_numero: TONO_NUMERO
+    tono_funcion: TONO_FUNCION
+    tono_comentario: TONO_COMENTARIO
+    tono_anadido: TONO_ANADIDO
+    tono_quitado: TONO_QUITADO
+    diff_anadido_fondo: SUPERFICIE_ALTA
+    diff_anadido_texto: CORRECTO
+    diff_quitado_fondo: SELECCION
+    diff_quitado_texto: ENLACE
+    sangre_brillo: SANGRE_BRILLO
+    sangre_fresca: SANGRE_FRESCA
+    sangre_vena: SANGRE_VENA
+    sangre_resplandor: SANGRE_RESPLANDOR
+    brillo_gota: HUESO_VIVO
+}
+
+/// «Pergamino y Sangre»: tinta oscura sobre papel hueso. Toda la letra pasa de 4,5:1 sobre los fondos
+/// en los que aparece; lo comprueba `theme_tests.blood`.
+pub const LIGHT: Palette = Palette {
+    vacio: 0xf5f2ebff
+    panel: 0xede9dfff
+    superficie: 0xe7e2d7ff
+    superficie_alta: 0xddd7caff
+    linea: 0xcfc8baff
+    velo: 0x12100f59
+    hueso_vivo: 0x12100fff
+    hueso: 0x1e1b19ff
+    hueso_medio: 0x423d38ff
+    ceniza: 0x635d56ff
+    ceniza_baja: 0x635d56ff
+    carmesi: 0xb8142cff
+    arterial: 0xd41935ff
+    arterial_texto: 0xb8142cff
+    sobre_carmesi: 0xf5f2ebff
+    enlace: 0xa8132aff
+    marcador: 0x9c3549ff
+    coagulo: 0xb8707dff
+    coagulo_acento: 0x9e2235ff
+    seleccion: 0xf0cfd4ff
+    hallazgo: 0xe8b8c0ff
+    correcto: 0x2d6a32ff
+    aviso: 0x775817ff
+    nota: 0x2b5580ff
+    consejo: 0x2b6633ff
+    importante: 0x7a2e4fff
+    advertencia: 0x775817ff
+    precaucion: 0xb8142cff
+    callout_bg_note: 0xe6ecf2ff
+    callout_bg_tip: 0xe5efe6ff
+    callout_bg_important: 0xf1e6ecff
+    callout_bg_warning: 0xf2ecdfff
+    callout_bg_caution: 0xf4e4e7ff
+    codigo: 0x2b2724ff
+    codigo_en_linea: 0x7d1627ff
+    clave_yaml: 0x775817ff
+    tono_palabra_clave: 0xa8132aff
+    tono_tipo: 0x775817ff
+    tono_cadena: 0x9c3d1eff
+    tono_numero: 0x7d2f5eff
+    tono_funcion: 0x12100fff
+    tono_comentario: 0x635d56ff
+    tono_anadido: 0x2d6a32ff
+    tono_quitado: 0xb8142cff
+    diff_anadido_fondo: 0xdfede0ff
+    diff_anadido_texto: 0x225926ff
+    diff_quitado_fondo: 0xf4dde1ff
+    diff_quitado_texto: 0xa8132aff
+    sangre_brillo: 0xd41935ff
+    sangre_fresca: 0xc41630ff
+    sangre_vena: 0x8f0f24ff
+    sangre_resplandor: 0xc4163026
+    brillo_gota: 0xf5f2ebff
+}
+
+/// Barra y etiqueta de un callout.
+pub fn Palette.callout_color(p: Palette, tone: bemd_core.CalloutTone) -> u32 {
     match tone {
-        .Note => NOTA
-        .Tip => CONSEJO
-        .Important => IMPORTANTE
-        .Warning => ADVERTENCIA
-        .Caution => PRECAUCION
+        .Note => p.nota
+        .Tip => p.consejo
+        .Important => p.importante
+        .Warning => p.advertencia
+        .Caution => p.precaucion
+    }
+}
+
+/// Fondo de la tarjeta de un callout.
+pub fn Palette.callout_bg(p: Palette, tone: bemd_core.CalloutTone) -> u32 {
+    match tone {
+        .Note => p.callout_bg_note
+        .Tip => p.callout_bg_tip
+        .Important => p.callout_bg_important
+        .Warning => p.callout_bg_warning
+        .Caution => p.callout_bg_caution
     }
 }

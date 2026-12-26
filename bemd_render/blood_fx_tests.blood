@@ -7,7 +7,7 @@ const FX_TONES: [bemd_core.CalloutTone; 5] = [.Note, .Tip, .Important, .Warning,
 
 priv fn fx_drawn(fx: BloodFx) -> Vec<Draw> {
     let out: Vec<Draw> = []
-    fx.emit(1000.0, 45.0, 1.25, mut out)
+    fx.emit(1000.0, 45.0, 1.25, DARK, mut out)
     out
 }
 
@@ -159,9 +159,9 @@ priv fn fx_without_heap(mut fx: BloodFx, mut draws: Vec<Draw>, start: u64) {
     fx.on_burst(300.0, 200.0, 8, start + 100 * FX_MS)
     fx.on_save(start + 100 * FX_MS)
     let _ = fx.step(start + 150 * FX_MS)
-    fx.emit(1000.0, 45.0, 1.25, mut draws)
-    emit_blood_bar_edge(0.0, 45.0, 1000.0, 1.25, mut draws)
-    for tone in FX_TONES { emit_callout_icon(tone, 10.0, 10.0, 20.0, callout_color(tone), mut draws) }
+    fx.emit(1000.0, 45.0, 1.25, DARK, mut draws)
+    emit_blood_bar_edge(0.0, 45.0, 1000.0, 1.25, DARK, mut draws)
+    for tone in FX_TONES { emit_callout_icon(tone, 10.0, 10.0, 20.0, DARK.callout_color(tone), DARK, mut draws) }
     let _ = fx.step(start + 1000 * FX_MS)
 }
 
@@ -176,7 +176,7 @@ test "animar no pide memoria" {
 
 test "el borde de la barra: línea de 1 px, resplandor de 3 y cuatro hilos cortos en las esquinas" {
     let draws: Vec<Draw> = []
-    emit_blood_bar_edge(0.0, 36.0, 1000.0, 1.0, mut draws)
+    emit_blood_bar_edge(0.0, 36.0, 1000.0, 1.0, DARK, mut draws)
     assert fx_valid(draws) && fx_only(draws, [SANGRE_FRESCA, SANGRE_VENA])
     assert ov_is_box(draws[0], SANGRE_FRESCA, 0.0, 36.0, 1000.0, 1.0)
     assert draws[1].color == SANGRE_RESPLANDOR && draws[1].y == 37.0 && draws[3].y + draws[3].h == 40.0
@@ -186,14 +186,14 @@ test "el borde de la barra: línea de 1 px, resplandor de 3 y cuatro hilos corto
     for i in 4..draws.len() { assert draws[i].x + draws[i].w < 40.0 || draws[i].x > 960.0 }
 
     let narrow: Vec<Draw> = []
-    emit_blood_bar_edge(0.0, 36.0, 100.0, 1.0, mut narrow)
+    emit_blood_bar_edge(0.0, 36.0, 100.0, 1.0, DARK, mut narrow)
     assert narrow.len() == 4
 }
 
 test "la gota es simétrica, con la punta arriba, la base redonda y un brillo dentro" {
     for size in [1.0f32, 2.0, 5.0, 8.0, 10.0, 15.0, 24.0, 60.0] {
         let draws: Vec<Draw> = []
-        emit_blood_droplet(100.0, 50.0, size, SANGRE_BRILLO, mut draws)
+        emit_blood_droplet(100.0, 50.0, size, SANGRE_BRILLO, DARK, mut draws)
         assert fx_valid(draws)
         let (x0, y0, x1, y1) = fx_bounds(draws)
         assert y1 - y0 == size && x0 + x1 == 201.0
@@ -207,7 +207,7 @@ test "la gota es simétrica, con la punta arriba, la base redonda y un brillo de
         assert shine.color != SANGRE_BRILLO && shine.x > widest.x && shine.y + shine.h < y1
     }
     let none: Vec<Draw> = []
-    emit_blood_droplet(100.0, 50.0, 0.0, SANGRE_BRILLO, mut none)
+    emit_blood_droplet(100.0, 50.0, 0.0, SANGRE_BRILLO, DARK, mut none)
     assert none.len() == 0
 }
 
@@ -216,7 +216,7 @@ test "cada callout tiene su icono, dentro de la caja y centrado" {
         let seen: Vec<Vec<Draw>> = []
         for tone in FX_TONES {
             let draws: Vec<Draw> = []
-            emit_callout_icon(tone, 40.0, 60.0, size, 0x11223344, mut draws)
+            emit_callout_icon(tone, 40.0, 60.0, size, 0x11223344, DARK, mut draws)
             assert fx_valid(draws)
             let (x0, y0, x1, y1) = fx_bounds(draws)
             // De lado par, el eje cae medio píxel a la derecha y puede sobresalir uno.
@@ -233,13 +233,13 @@ test "cada callout tiene su título y su fondo, y el texto se lee encima" {
     let fills = [0x101419ffu32, 0x101712ff, 0x181016ff, 0x191610ff, 0x1c0e11ff]
     for i in 0..5u64 {
         assert callout_title(FX_TONES[i]) == titles[i]
-        assert callout_bg(FX_TONES[i]) == fills[i]
+        assert DARK.callout_bg(FX_TONES[i]) == fills[i]
     }
 }
 
 test "el relleno de la tarjeta cabe en los márgenes del callout" {
     for tone in FX_TONES {
-        let style = block_style(.Callout(tone))
+        let style = block_style(.Callout(tone), DARK)
         assert style.before > CALLOUT_PAD && style.after > CALLOUT_PAD
         assert style.indent == CALLOUT_INDENT && style.decor == .Card(tone)
     }

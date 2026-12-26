@@ -87,21 +87,21 @@ pub fn emit_fold_chevron(open: bool, x: f32, y: f32, size: f32, color: u32, mut 
 /// Tarjeta de un `<details>`: fondo, borde izquierdo y flecha. `header_h` es la línea del resumen y
 /// `total_h`, la tarjeta abierta entera; plegada solo se ve la cabecera. El texto lo pone quien
 /// compone, a `FOLD_TEXT_INDENT` del borde.
-pub fn emit_details_card(x: f32, y: f32, w: f32, header_h: f32, total_h: f32, open: bool, scale: f32, mut draws: Vec<Draw>) {
+pub fn emit_details_card(x: f32, y: f32, w: f32, header_h: f32, total_h: f32, open: bool, scale: f32, pal: Palette, mut draws: Vec<Draw>) {
     let left = std.f32.round(x)
     let top = std.f32.round(y)
     let width = std.f32.round(x + w) - left
     let head = std.f32.round(y + header_h) - top
     let height = if open { std.f32.max(std.f32.round(y + total_h) - top, head) } else { head }
-    push_quad(left, top, width, height, SUPERFICIE, mut draws)
+    push_quad(left, top, width, height, pal.superficie, mut draws)
     let bar = pixels(FOLD_BORDER * scale)
-    push_quad(left, top, bar, height, COAGULO, mut draws)
+    push_quad(left, top, bar, height, pal.coagulo_acento, mut draws)
     if height > head {
         let line = pixels(scale)
-        push_quad(left + bar, top + head - line, width - bar, line, LINEA, mut draws)
+        push_quad(left + bar, top + head - line, width - bar, line, pal.linea, mut draws)
     }
     let size = std.f32.round(FOLD_CHEVRON * scale)
-    emit_fold_chevron(open, left + bar + std.f32.round(FOLD_GAP * scale), top + std.f32.floor((head - size) / 2.0), size, CARMESI, mut draws)
+    emit_fold_chevron(open, left + bar + std.f32.round(FOLD_GAP * scale), top + std.f32.floor((head - size) / 2.0), size, pal.carmesi, mut draws)
 }
 
 /// Si `(px, py)` cae en la cabecera que empieza en `(x, y)`: toda ella pliega, no solo la flecha.

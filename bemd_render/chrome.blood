@@ -97,7 +97,7 @@ pub fn ChromeLayout.zen_scroll(l: ChromeLayout, line_y: f32, line_h: f32) -> f32
 }
 
 /// El pulgar de la barra de scroll. `.None` si nadie se desplaza o si todo cabe en pantalla.
-pub fn ChromeLayout.scrollbar(l: ChromeLayout, scroll: f32, content: f32, scroll_visible: bool) -> Option<Draw> {
+pub fn ChromeLayout.scrollbar(l: ChromeLayout, scroll: f32, content: f32, scroll_visible: bool, pal: Palette) -> Option<Draw> {
     if !scroll_visible || content <= l.height || l.body.h <= 0.0 { return .None }
     let (first, last) = l.scroll_range(content)
     let track = l.body.h
@@ -105,7 +105,7 @@ pub fn ChromeLayout.scrollbar(l: ChromeLayout, scroll: f32, content: f32, scroll
     let h = std.num.clamp(std.f32.round(track * l.height / content), least, track)
     let done = std.num.clamp((scroll - first) / (last - first), 0.0, 1.0)
     let w = std.num.max(std.f32.round(SCROLLBAR * l.scale), 1.0)
-    .Some(Draw { color: COAGULO, x: l.width - w, y: l.body.y + std.f32.round((track - h) * done), w, h })
+    .Some(Draw { color: pal.coagulo, x: l.width - w, y: l.body.y + std.f32.round((track - h) * done), w, h })
 }
 
 @derive(Copy, Eq, Show)
@@ -191,6 +191,7 @@ pub fn ChromeLabel.draw(l: ChromeLabel, s: Strip, scale: f32) -> Draw {
 pub struct Chrome {
     /// Fondos, en el orden en que se dibujan. Van encima del documento y debajo de los textos.
     pub draws: Vec<Draw>
+    pub pal: Palette = DARK
     /// Uno por `ChromeSlot`.
     pub labels: Vec<ChromeLabel>
     pub mode: ChromeMode
@@ -208,12 +209,25 @@ pub struct Chrome {
 
 pub fn Chrome.new() -> Chrome {
     let c = Chrome { draws: [], labels: [], mode: .Live, font_size: 18, path: "", unsaved: false, notice: "", conflict: false, buttons: [Rect {}; 7], size_buttons: [Rect {}; 3] }
-    let ui = Para { font: SANS, size: 12.0, line: 18.0, color: CENIZA }
     for slot in [ChromeSlot.Drop, ChromeSlot.Path, ChromeSlot.Mode, ChromeSlot.Notice, ChromeSlot.Help, ChromeSlot.Open, ChromeSlot.Folder, ChromeSlot.Save, ChromeSlot.Find, ChromeSlot.Keys, ChromeSlot.Smaller, ChromeSlot.FontSize, ChromeSlot.Larger, ChromeSlot.Position, ChromeSlot.Stats] {
-        let para = if slot is .Drop { Para { font: MONO, color: ARTERIAL, ..ui } } else if slot is .FontSize { Para { color: HUESO, ..ui } } else { ui }
+        let para = Para { font: if slot is .Drop { MONO } else { SANS }, size: 12.0, line: 18.0, color: slot_color(slot, DARK) }
         c.labels.push(ChromeLabel { slot, text: std.bytes.Bytes.new(), para, band: Rect {}, centered: slot is .Open | .Folder | .Find | .Keys | .Smaller | .FontSize | .Larger })
     }
     c
+}
+
+/// El color de partida de cada texto. `update` cambia los que dependen del estado.
+priv fn slot_color(slot: ChromeSlot, pal: Palette) -> u32 {
+    match slot {
+        .Drop => pal.arterial
+        .FontSize => pal.hueso
+        _ => pal.ceniza
+    }
+}
+
+pub fn Chrome.set_palette(mut c: Chrome, pal: Palette) {
+    c.pal = pal
+    for label in mut c.labels { label.para.color = slot_color(label.slot, pal) }
 }
 
 pub fn Chrome.set_file(mut c: Chrome, path: str, unsaved: bool) {
@@ -253,12 +267,13 @@ priv fn slot_index(slot: ChromeSlot) -> u64 {
 /// Rehace fondos y textos. El aviso ocupa el sitio de la ruta. En modo zen no hay barras, pero un
 /// aviso se ve igual, en una franja sobre el texto: callarlo ocultaría un fallo al guardar.
 pub fn Chrome.update(mut c: Chrome, l: ChromeLayout, stats: DocStats) {
+    let pal = c.pal
     let k = l.scale
     c.draws.clear()
     for label in mut c.labels { label.text.clear() }
     c.buttons = [Rect {}; 7]
     c.size_buttons = [Rect {}; 3]
-    if l.side.w > 0.0 { c.draws.push(filled(l.side, PANEL)) }
+    if l.side.w > 0.0 { c.draws.push(filled(l.side, pal.panel)) }
 
     let warned = c.notice.len() > 0
     let bar = Rect { h: std.f32.round(TOP_BAR * k), ..l.top }
@@ -268,10 +283,10 @@ pub fn Chrome.update(mut c: Chrome, l: ChromeLayout, stats: DocStats) {
     } else {
         Rect { x: l.page.x, y: bar.y, w: std.num.max(l.page.w - mode_w - std.f32.round(16.0 * k), 0.0), h: bar.h }
     }
-    if !l.zen || warned { c.draws.push(filled(bar, if warned { SUPERFICIE } else { VACIO })) }
+    if !l.zen || warned { c.draws.push(filled(bar, if warned { pal.superficie } else { pal.vacio })) }
     if warned {
         c.labels[3].band = wide
-        c.labels[3].para.color = if c.conflict { ARTERIAL } else { AVISO }
+        c.labels[3].para.color = if c.conflict { pal.arterial_texto } else { pal.aviso }
         c.labels[3].text.push_str(c.notice)
     }
     if l.zen { return }
@@ -290,9 +305,9 @@ pub fn Chrome.update(mut c: Chrome, l: ChromeLayout, stats: DocStats) {
         c.labels[2].text.push_str(mode_name(c.mode))
     }
     c.labels[2].centered = l.toolbar
-    c.labels[2].para.color = if l.toolbar { HUESO } else { CENIZA }
+    c.labels[2].para.color = if l.toolbar { pal.hueso } else { pal.ceniza }
 
-    c.draws.push(filled(l.bottom, VACIO))
+    c.draws.push(filled(l.bottom, pal.vacio))
     c.labels[13].text.push_str("Ln ")
     c.labels[13].text.push_u64(stats.line)
     c.labels[13].text.push_str(", Col ")
@@ -388,6 +403,7 @@ priv fn shown_width(i: u64, hidden: u64, k: f32) -> f32 {
 
 /// Textos y adornos de los botones que se ven.
 priv fn Chrome.fill_buttons(mut c: Chrome, l: ChromeLayout) {
+    let pal = c.pal
     let k = l.scale
     let line = std.num.max(std.f32.round(k), 1.0)
     let menu = c.button(.ToggleSidebar)
@@ -397,7 +413,7 @@ priv fn Chrome.fill_buttons(mut c: Chrome, l: ChromeLayout) {
         let step = std.f32.round(4.0 * k)
         let x = menu.x + std.f32.round((menu.w - w) / 2.0)
         let y = menu.y + std.f32.round((menu.h - 2.0 * step - line) / 2.0)
-        let color = if l.side.w > 0.0 { HUESO } else { CENIZA }
+        let color = if l.side.w > 0.0 { pal.hueso } else { pal.ceniza }
         for i in 0..3u32 { c.draws.push(Draw { color, x, y: y + i.to_f32() * step, w, h: line }) }
     }
     c.fill_button(.OpenFile, .Open, "Abrir")
@@ -411,7 +427,7 @@ priv fn Chrome.fill_buttons(mut c: Chrome, l: ChromeLayout) {
         let pad = std.f32.round(BUTTON_PAD * k)
         let drop = std.f32.round(DROP * k)
         c.labels[7].band = Rect { x: save.x + pad, w: save.w - 2.0 * pad - drop, ..save }
-        c.labels[7].para.color = if c.unsaved { ARTERIAL } else { CENIZA }
+        c.labels[7].para.color = if c.unsaved { pal.arterial_texto } else { pal.ceniza }
         c.labels[7].text.push_str("Guardar")
         if c.unsaved {
             c.labels[0].band = Rect { x: save.x + save.w - pad - std.f32.round(7.0 * k), w: std.f32.round(7.0 * k), ..save }
@@ -432,8 +448,9 @@ priv fn Chrome.fill_button(mut c: Chrome, action: ChromeAction, slot: ChromeSlot
 
 /// Raya vertical entre un grupo de botones y la ruta.
 priv fn Chrome.push_separator(mut c: Chrome, x: f32, bar: Rect, k: f32) {
+    let pal = c.pal
     let h = std.f32.round(14.0 * k)
-    c.draws.push(Draw { color: LINEA, x, y: bar.y + std.f32.round((bar.h - h) / 2.0), w: std.num.max(std.f32.round(k), 1.0), h })
+    c.draws.push(Draw { color: pal.linea, x, y: bar.y + std.f32.round((bar.h - h) / 2.0), w: std.num.max(std.f32.round(k), 1.0), h })
 }
 
 /// La zona que se puede pulsar de un botón. Mide 0 si no se ve.

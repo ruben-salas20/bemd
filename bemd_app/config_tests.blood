@@ -2,7 +2,7 @@ namespace bemd_app
 
 /// Todos los campos en una línea, para comparar la configuración entera de una vez.
 priv fn summary(c: Config) -> str {
-    "${c.font_body}|${c.font_size}|${c.zoom}|${c.autosave}|${c.autosave_ms}|${c.mode}|${c.sidebar}|${c.zen}|${c.blood_fx}"
+    "${c.font_body}|${c.font_size}|${c.zoom}|${c.autosave}|${c.autosave_ms}|${c.mode}|${c.sidebar}|${c.zen}|${c.blood_fx}|${c.theme}"
 }
 
 priv fn read(text: str) -> str { summary(Config.parse(text)) }
@@ -13,7 +13,7 @@ test "los valores por defecto son los de docs/DESIGN.md" {
     let c = Config.default()
     assert c.font_body == "Noto Serif" && c.font_size == 18.0 && c.zoom == 1.0
     assert !c.autosave && c.autosave_ms * 1_000_000 == AUTOSAVE_DELAY_NS
-    assert c.mode == "live" && !c.sidebar && !c.zen && c.blood_fx
+    assert c.mode == "live" && !c.sidebar && !c.zen && c.blood_fx && c.theme == "auto"
 }
 
 test "un archivo vacío o solo con comentarios deja los valores por defecto" {
@@ -33,10 +33,11 @@ test "lee todas las claves, sueltas o en sus secciones" {
         sidebar = true
         zen = true
         blood_fx = false
+        theme = "light"
         """
     let want = summary(Config {
         font_body: "iA Writer Quattro S", font_size: 20.5, zoom: 1.25, autosave: true, autosave_ms: 1500
-        mode: "split", sidebar: true, zen: true, blood_fx: false
+        mode: "split", sidebar: true, zen: true, blood_fx: false, theme: "light"
     })
     assert read(keys) == want
     assert read("[editor]\n$keys") == want
@@ -51,6 +52,13 @@ test "los efectos de sangre se apagan y se encienden" {
     assert Config.parse("").blood_fx && Config.parse("blood_fx = true").blood_fx
     assert !Config.parse("blood_fx = false").blood_fx && !Config.parse("[ui]\nblood_fx = false # quieto").blood_fx
     assert Config.parse("[otra]\nblood_fx = false").blood_fx
+}
+
+test "el tema es automático, oscuro o claro, y cualquier otra cosa se ignora" {
+    for theme in ["auto", "dark", "light"] {
+        assert Config.parse("theme = \"$theme\"").theme == theme && Config.parse("[ui]\ntheme = '$theme' # tema").theme == theme
+    }
+    for text in ["theme = \"claro\"", "theme = \"Light\"", "theme = light", "theme = true", "theme = \"\"", "[otra]\ntheme = \"light\""] { assert Config.parse(text).theme == "auto" }
 }
 
 test "los espacios y los comentarios no cambian el valor" {

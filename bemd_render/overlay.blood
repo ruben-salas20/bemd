@@ -82,7 +82,7 @@ priv fn OverlayLabel.place(l: OverlayLabel, s: Strip, scale: f32) -> Draw {
 }
 
 /// El cursor al final del texto. `strip` es la franja del texto, o `.None` si está vacío.
-pub fn OverlayLabel.caret(l: OverlayLabel, strip: Option<Strip>, scale: f32) -> Draw {
+pub fn OverlayLabel.caret(l: OverlayLabel, strip: Option<Strip>, scale: f32, pal: Palette) -> Draw {
     let end = if strip is .Some(s) {
         let d = l.place(s, scale)
         d.x + d.w - std.f32.round(PAD * scale)
@@ -90,12 +90,14 @@ pub fn OverlayLabel.caret(l: OverlayLabel, strip: Option<Strip>, scale: f32) -> 
         l.band.x
     }
     let h = std.f32.round(l.para.line * scale)
-    Draw { color: ARTERIAL, x: end, y: l.band.y + std.f32.round((l.band.h - h) / 2.0), w: std.f32.round(2.0 * scale), h }
+    Draw { color: pal.arterial, x: end, y: l.band.y + std.f32.round((l.band.h - h) / 2.0), w: std.f32.round(2.0 * scale), h }
 }
 
 /// Lo que dibuja una pieza: primero `draws` y encima `labels()`. Reutiliza la memoria de los textos.
 pub struct OverlayPaint {
     pub draws: Vec<Draw>
+    /// Con qué colores se rehace en el próximo `update`.
+    pub pal: Palette = DARK
     priv pool: Vec<OverlayLabel>
     priv used: u64
 }
@@ -115,9 +117,10 @@ priv fn OverlayPaint.fill(mut p: OverlayPaint, color: u32, x: f32, y: f32, w: f3
 
 /// Caja `superficie` con borde `coagulo` de 1 px.
 priv fn OverlayPaint.framed(mut p: OverlayPaint, r: Rect, scale: f32) {
+    let pal = p.pal
     let b = hairline(scale)
-    p.fill(COAGULO, r.x, r.y, r.w, r.h)
-    p.fill(SUPERFICIE, r.x + b, r.y + b, r.w - 2.0 * b, r.h - 2.0 * b)
+    p.fill(pal.coagulo, r.x, r.y, r.w, r.h)
+    p.fill(pal.superficie, r.x + b, r.y + b, r.w - 2.0 * b, r.h - 2.0 * b)
 }
 
 priv fn OverlayPaint.label(mut p: OverlayPaint, text: str, para: Para, align: LabelAlign, band: Rect, clip: Rect) {
@@ -202,6 +205,7 @@ pub fn SearchBar.hit(b: SearchBar, x: f32, y: f32) -> SearchBarHit {
 }
 
 pub fn SearchBar.update(mut b: SearchBar, l: ChromeLayout, search: bemd_core.SearchState) {
+    let pal = b.paint.pal
     b.paint.clear()
     b.area = Rect {}
     b.replace_row = Rect {}
@@ -228,23 +232,23 @@ pub fn SearchBar.update(mut b: SearchBar, l: ChromeLayout, search: bemd_core.Sea
 
     let typing = b.replace_open && b.replace_focus
     if typing {
-        b.paint.label(b.replace_query, ui_para(13.0, HUESO), .Tail, replace, b.area)
+        b.paint.label(b.replace_query, ui_para(13.0, pal.hueso), .Tail, replace, b.area)
     } else {
-        b.paint.label(search.query(), ui_para(13.0, HUESO), .Tail, find, b.area)
+        b.paint.label(search.query(), ui_para(13.0, pal.hueso), .Tail, find, b.area)
     }
     let total = search.matches.len()
     // Sin nada que buscar, un 0 en rojo sería una falsa alarma.
     let count = if search.query().is_empty() { "" } else if total == 0 { "0" } else { "${search.current + 1}/$total" }
-    let color = if total == 0 { ARTERIAL } else { CENIZA }
+    let color = if total == 0 { pal.arterial_texto } else { pal.ceniza }
     b.paint.label(count, ui_para(12.0, color), .End, Rect { x: b.area.x + w - inset - count_w, w: count_w, y: b.area.y, h: row }, b.area)
     if !b.replace_open { return }
 
     if typing {
-        b.paint.label(search.query(), ui_para(13.0, HUESO), .Tail, find, b.area)
+        b.paint.label(search.query(), ui_para(13.0, pal.hueso), .Tail, find, b.area)
     } else {
-        b.paint.label(b.replace_query, ui_para(13.0, HUESO), .Tail, replace, b.area)
+        b.paint.label(b.replace_query, ui_para(13.0, pal.hueso), .Tail, replace, b.area)
     }
-    if b.replace_query.is_empty() { b.paint.label("Reemplazar…", ui_para(13.0, CENIZA_BAJA), .Start, replace, b.area) }
+    if b.replace_query.is_empty() { b.paint.label("Reemplazar…", ui_para(13.0, pal.ceniza_baja), .Start, replace, b.area) }
     b.paint.underline(find, !typing, k)
     b.paint.underline(replace, typing, k)
     b.paint.button("Reemplazar", b.one, k)
@@ -269,17 +273,19 @@ priv fn SearchBar.place_buttons(mut b: SearchBar, k: f32, row: f32) {
 
 /// La raya bajo un campo: `arterial` en el que tiene el foco.
 priv fn OverlayPaint.underline(mut p: OverlayPaint, field: Rect, lit: bool, scale: f32) {
+    let pal = p.pal
     let h = hairline(scale)
     let gap = std.f32.round(5.0 * scale)
-    p.fill(if lit { ARTERIAL } else { LINEA }, field.x, field.y + field.h - gap - h, field.w, h)
+    p.fill(if lit { pal.arterial } else { pal.linea }, field.x, field.y + field.h - gap - h, field.w, h)
 }
 
 priv fn OverlayPaint.button(mut p: OverlayPaint, text: str, r: Rect, scale: f32) {
+    let pal = p.pal
     if r.w <= 0.0 { return }
     let b = hairline(scale)
-    p.fill(COAGULO, r.x, r.y, r.w, r.h)
-    p.fill(SUPERFICIE_ALTA, r.x + b, r.y + b, r.w - 2.0 * b, r.h - 2.0 * b)
-    p.label(text, ui_para(12.0, HUESO), .Center, r, r)
+    p.fill(pal.coagulo, r.x, r.y, r.w, r.h)
+    p.fill(pal.superficie_alta, r.x + b, r.y + b, r.w - 2.0 * b, r.h - 2.0 * b)
+    p.label(text, ui_para(12.0, pal.hueso), .Center, r, r)
 }
 
 @derive(Copy, Eq, Show)
@@ -295,7 +301,7 @@ pub enum PaletteAction {
 }
 
 /// El selector de títulos de `Ctrl+O`.
-pub struct Palette {
+pub struct HeadingPalette {
     pub open: bool
     /// Los títulos que pasan el filtro, del mejor al peor.
     pub hits: Vec<bemd_core.HeadingHit>
@@ -310,20 +316,20 @@ pub struct Palette {
     priv first: u64
 }
 
-pub fn Palette.new() -> Palette {
-    Palette { open: false, hits: [], selected: 0, paint: OverlayPaint.new(), area: Rect {}, query: "", first: 0 }
+pub fn HeadingPalette.new() -> HeadingPalette {
+    HeadingPalette { open: false, hits: [], selected: 0, paint: OverlayPaint.new(), area: Rect {}, query: "", first: 0 }
 }
 
-pub fn Palette.query(p: Palette) -> view str { p.query }
+pub fn HeadingPalette.query(p: HeadingPalette) -> view str { p.query }
 
 /// Abre la paleta sin filtro, con todos los títulos.
-pub fn Palette.show(mut p: Palette, headings: [bemd_core.Heading]) {
+pub fn HeadingPalette.show(mut p: HeadingPalette, headings: [bemd_core.Heading]) {
     p.open = true
     p.set_query(headings, "")
 }
 
 /// Filtra y activa el mejor resultado. También hay que llamarla si cambian los títulos.
-pub fn Palette.set_query(mut p: Palette, headings: [bemd_core.Heading], query: str) {
+pub fn HeadingPalette.set_query(mut p: HeadingPalette, headings: [bemd_core.Heading], query: str) {
     p.query = query.clone()
     p.hits = bemd_core.fuzzy_filter_headings(headings, query)
     p.selected = 0
@@ -331,7 +337,7 @@ pub fn Palette.set_query(mut p: Palette, headings: [bemd_core.Heading], query: s
 }
 
 /// `Up` y `Down` dan la vuelta en los extremos. `Enter` sin resultados no hace nada.
-pub fn Palette.key(mut p: Palette, key: PaletteKey) -> PaletteAction {
+pub fn HeadingPalette.key(mut p: HeadingPalette, key: PaletteKey) -> PaletteAction {
     let n = p.hits.len()
     match key {
         .Up => { if n > 0 { p.selected = if p.selected > 0 { p.selected - 1 } else { n - 1 } } }
@@ -351,7 +357,8 @@ pub fn Palette.key(mut p: Palette, key: PaletteKey) -> PaletteAction {
 }
 
 /// `headings` es la misma lista que recibió `set_query`.
-pub fn Palette.update(mut p: Palette, l: ChromeLayout, headings: [bemd_core.Heading]) {
+pub fn HeadingPalette.update(mut p: HeadingPalette, l: ChromeLayout, headings: [bemd_core.Heading]) {
+    let pal = p.paint.pal
     p.paint.clear()
     p.area = Rect {}
     if !p.open { return }
@@ -375,19 +382,19 @@ pub fn Palette.update(mut p: Palette, l: ChromeLayout, headings: [bemd_core.Head
     p.paint.framed(p.area, k)
     let inset = std.f32.round(INSET * k)
     let line = Rect { x: p.area.x + inset, y, w: std.num.max(w - 2.0 * inset, 0.0), h: input }
-    p.paint.label(p.query, ui_para(14.0, HUESO), .Tail, line, p.area)
+    p.paint.label(p.query, ui_para(14.0, pal.hueso), .Tail, line, p.area)
     if rows == 0 { return }
 
-    p.paint.fill(LINEA, p.area.x + b, y + input, w - 2.0 * b, b)
+    p.paint.fill(pal.linea, p.area.x + b, y + input, w - 2.0 * b, b)
     for i in 0..rows {
         let top = y + input + b + i.to_f32() * row
         let active = p.first + i == p.selected
         if active {
-            p.paint.fill(SELECCION, p.area.x + b, top, w - 2.0 * b, row)
-            p.paint.fill(ARTERIAL, p.area.x + b, top, std.f32.round(2.0 * k), row)
+            p.paint.fill(pal.seleccion, p.area.x + b, top, w - 2.0 * b, row)
+            p.paint.fill(pal.arterial, p.area.x + b, top, std.f32.round(2.0 * k), row)
         }
         let at = p.hits[p.first + i].index
-        p.paint.heading(headings[at], ui_para(13.0, if active { HUESO_VIVO } else { HUESO_MEDIO }), Rect { y: top, h: row, ..line }, p.area)
+        p.paint.heading(headings[at], ui_para(13.0, if active { pal.hueso_vivo } else { pal.hueso_medio }), Rect { y: top, h: row, ..line }, p.area)
     }
 }
 
@@ -412,6 +419,7 @@ pub fn Sidebar.new() -> Sidebar { Sidebar { paint: OverlayPaint.new(), area: Rec
 
 /// `active` es lo que da `bemd_core.active_heading`. Solo salen las filas que se ven.
 pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Heading], active: Option<u64>) {
+    let pal = s.paint.pal
     s.paint.clear()
     s.area = l.side
     s.count = headings.len()
@@ -434,8 +442,8 @@ pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Head
 
     let a = s.area
     let b = hairline(k)
-    s.paint.fill(PANEL, a.x, a.y, a.w, a.h)
-    s.paint.fill(LINEA, a.x + a.w - b, a.y, b, a.h)
+    s.paint.fill(pal.panel, a.x, a.y, a.w, a.h)
+    s.paint.fill(pal.linea, a.x + a.w - b, a.y, b, a.h)
     let inside = Rect { w: a.w - b, ..a }
     let inset = std.f32.round(SIDEBAR_INSET * k)
     let i = (s.scroll / s.row).to_u64()
@@ -446,20 +454,20 @@ pub fn Sidebar.update(mut s: Sidebar, l: ChromeLayout, headings: [bemd_core.Head
         if lit { active_card(mut s.paint, Rect { y, h: s.row, ..inside }, inside, k) }
         let x = a.x + inset + std.f32.round((headings[i].level.to_u64() - 1).to_f32() * SIDEBAR_STEP * k)
         let band = Rect { x, y, w: a.x + a.w - inset - x, h: s.row }
-        s.paint.heading(headings[i], outline_para(headings[i].level, lit), band, up_to(band, inside))
+        s.paint.heading(headings[i], outline_para(headings[i].level, lit, pal), band, up_to(band, inside))
         i += 1
     }
 }
 
 /// Cuanto más hondo el título, más pequeño y apagado.
-priv fn outline_para(level: u8, lit: bool) -> Para {
+priv fn outline_para(level: u8, lit: bool, pal: Palette) -> Para {
     let p = match level {
-        1 => Para { flags: BOLD, ..ui_para(13.0, HUESO_VIVO) }
-        2 => ui_para(12.5, HUESO)
-        3 => ui_para(12.0, HUESO_MEDIO)
-        _ => ui_para(12.0, CENIZA)
+        1 => Para { flags: BOLD, ..ui_para(13.0, pal.hueso_vivo) }
+        2 => ui_para(12.5, pal.hueso)
+        3 => ui_para(12.0, pal.hueso_medio)
+        _ => ui_para(12.0, pal.ceniza)
     }
-    if lit { Para { color: HUESO_VIVO, ..p } } else { p }
+    if lit { Para { color: pal.hueso_vivo, ..p } } else { p }
 }
 
 /// Desplaza el índice sin salirse de la lista.
@@ -500,13 +508,13 @@ pub fn mark_matches(search: bemd_core.SearchState, map: TextMap, slot: u32, star
 /// Dibuja las marcas de una hoja colocada en `(x, y)`. Va antes que el texto, para quedar detrás.
 /// La activa lleva el mismo fondo, que da contraste al texto, y un borde carmesí. `view_h` es el alto
 /// de la ventana: lo que queda fuera no se emite.
-pub fn emit_matches(marks: [MatchMark], x: f32, y: f32, view_h: f32, scale: f32, mut out: Vec<Draw>) {
+pub fn emit_matches(marks: [MatchMark], x: f32, y: f32, view_h: f32, scale: f32, pal: Palette, mut out: Vec<Draw>) {
     let b = std.num.max(std.f32.round(1.5 * scale), 1.0)
     for m in marks {
         let r = Rect { x: x + m.rect.x, y: y + m.rect.y, ..m.rect }
         if r.y >= view_h || r.y + r.h <= 0.0 { continue }
-        if m.active { out.push(Draw { color: CARMESI, x: r.x - b, y: r.y, w: r.w + 2.0 * b, h: r.h }) }
+        if m.active { out.push(Draw { color: pal.carmesi, x: r.x - b, y: r.y, w: r.w + 2.0 * b, h: r.h }) }
         let inset = if m.active { b } else { 0.0 }
-        out.push(Draw { color: HALLAZGO, x: r.x, y: r.y + inset, w: r.w, h: r.h - 2.0 * inset })
+        out.push(Draw { color: pal.hallazgo, x: r.x, y: r.y + inset, w: r.w, h: r.h - 2.0 * inset })
     }
 }

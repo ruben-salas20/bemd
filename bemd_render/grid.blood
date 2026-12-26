@@ -66,7 +66,7 @@ priv fn lines_below(v: View, group: u64, offset: u64) -> u64 {
     n
 }
 
-priv fn grid_line(v: View) -> f32 { std.f32.round(table_para(false).line * v.scale) }
+priv fn grid_line(v: View) -> f32 { std.f32.round(table_para(false, v.pal).line * v.scale) }
 
 /// Dónde se dibuja el cursor, desde la esquina de la fila `row`. En las líneas vacías que siguen a la
 /// tabla va debajo de ella.
@@ -129,6 +129,7 @@ priv fn load_grid(mut v: View, d: bemd_core.Document, group: u64) -> bool {
     if v.groups[group].grid.len() == 1 { return true }
     let start = d.blocks.start_of(group)
     let g = Grid { layout: TableLayout.new(), source: std.bytes.Bytes.new(), fitted: false }
+    g.layout.set_palette(v.pal)
     d.buffer.copy_into(start, start + d.blocks.get(group).len, mut g.source)
     let good = g.layout.parse(g.source) && g.layout.rows() == v.groups[group].leaves.len() && g.layout.cells.len() <= GRID_CELLS_MAX
     if good { v.groups[group].grid.push(g) } else { v.flatten(group) }

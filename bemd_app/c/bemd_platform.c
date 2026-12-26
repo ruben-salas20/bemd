@@ -26,7 +26,8 @@ _Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 &
                    offsetof(BpEvent, repeat) == 32,
                "espejo de ffi.blood");
 _Static_assert(BP_EV_DROP_FILE == 10 && BP_EV_GPU_RESET == 11 && BP_EV_DIALOG_OPEN == 12 && BP_EV_DIALOG_SAVE == 13 &&
-                   BP_EV_FILE_CHANGED == 14 && BP_EV_DIALOG_FOLDER == 15 && BP_EV_DIR_CHANGED == 16 && BP_EV_MOUSE_RIGHT == 17,
+                   BP_EV_FILE_CHANGED == 14 && BP_EV_DIALOG_FOLDER == 15 && BP_EV_DIR_CHANGED == 16 &&
+                   BP_EV_MOUSE_RIGHT == 17 && BP_EV_THEME_CHANGED == 18,
                "constantes EV_* de ffi.blood");
 _Static_assert(BP_KEY_PAGE_DOWN == 0x10c && BP_KEY_F11 == 0x10d && BP_KEY_F1 == 0x10e && BP_KEY_F2 == 0x10f,
                "constantes KEY_* de ffi.blood");
@@ -126,10 +127,11 @@ static struct {
 
 /* Fuera de `g`: también los usan el hilo que vigila y el de los diálogos. */
 static Uint32 app_event; /* tipo de SDL para los eventos propios; user.code es el BP_EV_* */
-static SDL_AtomicInt file_change_queued, dir_change_queued;
+static SDL_AtomicInt file_change_queued, dir_change_queued, theme_change_queued;
 
-/* Un solo hilo atiende al archivo y a la carpeta. Mientras corre, todo lo demás es suyo: quien quiera cambiarlo
- * lo para antes con stop_watching. Son dos inotify porque uno solo mezclaría las máscaras de una misma carpeta. */
+/* Un solo hilo atiende al archivo, a la carpeta y al tema. Mientras corre, todo lo demás es suyo: quien quiera
+ * cambiarlo lo para antes con stop_watching. Son varios inotify porque uno solo mezclaría las máscaras de una misma
+ * carpeta. */
 static struct {
     SDL_Thread *thread;
     int stop;
@@ -138,7 +140,11 @@ static struct {
     int dir;         /* -1 si no se vigila ninguna carpeta */
     char *dir_path;
     Uint64 dir_due; /* cuándo toca avisar, en SDL_GetTicks; 0 si no hay nada pendiente */
-} watcher = {.stop = -1, .file = -1, .dir = -1};
+    int theme;         /* -1 si no hay tema de Omarchy que vigilar */
+    char *theme_dir;   /* la carpeta `current` de Omarchy, que contiene `theme` */
+    Uint64 theme_due;  /* como dir_due */
+    SDL_AtomicInt theme_seen; /* el último que se supo leer: 1 claro, 0 oscuro, -1 ninguno */
+} watcher = {.stop = -1, .file = -1, .dir = -1, .theme = -1, .theme_seen = {-1}};
 
 static const char *const FAMILIES[] = {
     "Noto Serif Display", "Noto Serif", "Adwaita Sans", "JetBrainsMono Nerd Font"};
@@ -240,6 +246,7 @@ int32_t bp_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, fl
 static void stop_watching(void);
 static void release_file(void);
 static void release_dir(void);
+static void release_theme(void);
 
 /* Los eventos propios sin leer guardan texto con g_strdup. */
 static void drop_app_events(void) {
@@ -247,12 +254,14 @@ static void drop_app_events(void) {
     while (app_event && SDL_PeepEvents(&e, 1, SDL_GETEVENT, app_event, app_event) == 1) g_free(e.user.data1);
     SDL_SetAtomicInt(&file_change_queued, 0);
     SDL_SetAtomicInt(&dir_change_queued, 0);
+    SDL_SetAtomicInt(&theme_change_queued, 0);
 }
 
 void bp_close(void) {
     stop_watching();
     release_file();
     release_dir();
+    release_theme();
     bp_image_clear_cache(); /* antes que el renderer, dueño de las texturas */
     if (g.window) drop_app_events();
     for (int i = 0; i < BP_SLOTS; i++) {
@@ -362,11 +371,13 @@ static void push_changed(uint32_t kind, SDL_AtomicInt *queued) {
 
 static void push_file_changed(void) { push_changed(BP_EV_FILE_CHANGED, &file_change_queued); }
 static void push_dir_changed(void) { push_changed(BP_EV_DIR_CHANGED, &dir_change_queued); }
+static void push_theme_changed(void) { push_changed(BP_EV_THEME_CHANGED, &theme_change_queued); }
 
 static void translate_app_event(const SDL_UserEvent *e, BpEvent *out) {
     out->kind = (uint32_t)e->code;
     if (out->kind == BP_EV_FILE_CHANGED) SDL_SetAtomicInt(&file_change_queued, 0);
     if (out->kind == BP_EV_DIR_CHANGED) SDL_SetAtomicInt(&dir_change_queued, 0);
+    if (out->kind == BP_EV_THEME_CHANGED) SDL_SetAtomicInt(&theme_change_queued, 0);
     if (e->data2) {
         out->key = 1;
         fail("diálogo de archivos", e->data1);
@@ -439,6 +450,7 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
         out->y = e->wheel.mouse_y * d;
         return true;
     case SDL_EVENT_DROP_FILE: out->kind = BP_EV_DROP_FILE; set_text(out, e->drop.data); return true;
+    case SDL_EVENT_SYSTEM_THEME_CHANGED: out->kind = BP_EV_THEME_CHANGED; return true;
     case SDL_EVENT_RENDER_TARGETS_RESET:
     case SDL_EVENT_RENDER_DEVICE_RESET:
         drop_image_textures();
@@ -543,6 +555,9 @@ void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, 
     } else if (kind == BP_EV_DIR_CHANGED) {
         push_dir_changed();
         return;
+    } else if (kind == BP_EV_THEME_CHANGED) {
+        push_theme_changed();
+        return;
     } else {
         return;
     }
@@ -635,15 +650,16 @@ void bp_dialog_folder(const uint8_t *default_dir, size_t len) {
     g_free(dir);
 }
 
-/* ---- vigilancia del archivo y de la carpeta ---- */
+/* ---- vigilancia del archivo, de la carpeta y del tema ---- */
 
 /* Sin IN_MODIFY ni IN_CREATE: avisarían con el archivo a medio escribir. */
 enum {
     WATCH_FOLDER = IN_DELETE_SELF | IN_MOVE_SELF,
     WATCH_MASK = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | WATCH_FOLDER | IN_ONLYDIR,
     DIR_MASK = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | WATCH_FOLDER | IN_ONLYDIR,
+    THEME_MASK = IN_CREATE | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB | IN_DELETE | IN_ONLYDIR,
 };
-enum { DIR_SUBFOLDERS = 64, DIR_SETTLE_MS = 60 };
+enum { DIR_SUBFOLDERS = 64, DIR_SETTLE_MS = 60, THEME_SETTLE_MS = 60 };
 
 /* Llama a `see` con cada suceso pendiente. Verdadero si alguno cuenta. */
 static bool drain_inotify(int fd, bool (*see)(const struct inotify_event *)) {
@@ -736,16 +752,85 @@ static int settle_dir(void) {
     return -1;
 }
 
+/* `clave = "valor"` en una línea de colors.toml. */
+static bool toml_text(const char *line, const char *key, char *out, size_t cap) {
+    size_t n = strlen(key);
+    line += strspn(line, " \t");
+    if (strncmp(line, key, n)) return false;
+    line += n;
+    line += strspn(line, " \t");
+    if (*line++ != '=') return false;
+    line += strspn(line, " \t");
+    const char *end = *line == '"' || *line == '\'' ? strchr(line + 1, *line) : NULL;
+    if (!end || (size_t)(end - line) > cap) return false;
+    memcpy(out, line + 1, (size_t)(end - line - 1));
+    out[end - line - 1] = 0;
+    return true;
+}
+
+/* 1 si es un color claro. Lo que no sea #RRGGBB cuenta como oscuro. */
+static int is_light_color(const char *s) {
+    int v[6];
+    if (s[0] != '#') return 0;
+    for (int i = 0; i < 6; i++)
+        if ((v[i] = g_ascii_xdigit_value(s[i + 1])) < 0) return 0;
+    return 0.299 * (v[0] * 16 + v[1]) + 0.587 * (v[2] * 16 + v[3]) + 0.114 * (v[4] * 16 + v[5]) > 128;
+}
+
+/* 1 claro, 0 oscuro, -1 si no hay tema. En el mismo orden que omarchy-theme-color: lo que declara el tema, el
+ * archivo light.mode de los antiguos y, por último, lo claro que sea su fondo. */
+static int read_theme(const char *current) {
+    char *dir = g_build_filename(current, "theme", NULL);
+    char *colors = g_build_filename(dir, "colors.toml", NULL);
+    char *mark = g_build_filename(dir, "light.mode", NULL);
+    char mode[16] = "", type[16] = "", background[16] = "", line[512];
+    int light = -1;
+    if (g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+        FILE *f = g_file_test(colors, G_FILE_TEST_IS_REGULAR) ? fopen(colors, "re") : NULL;
+        while (f && fgets(line, sizeof line, f)) {
+            if (toml_text(line, "mode", mode, sizeof mode) || toml_text(line, "theme_type", type, sizeof type)) continue;
+            toml_text(line, "background", background, sizeof background);
+        }
+        if (f) fclose(f);
+        const char *said = *mode ? mode : type;
+        light = !strcmp(said, "light")                   ? 1
+                : !strcmp(said, "dark")                  ? 0
+                : g_file_test(mark, G_FILE_TEST_EXISTS) ? 1
+                                                         : is_light_color(background);
+    }
+    g_free(mark);
+    g_free(colors);
+    g_free(dir);
+    return light;
+}
+
+static bool touches_theme(const struct inotify_event *e) { return !(e->mask & IN_IGNORED); }
+
+/* Como settle_dir. Omarchy borra el tema antes de poner el nuevo: si justo ahora no hay, el cambio aún no ha
+ * terminado, y lo que falta dará otro suceso. */
+static int settle_theme(void) {
+    if (!watcher.theme_due) return -1;
+    Uint64 now = SDL_GetTicks();
+    if (now < watcher.theme_due) return (int)(watcher.theme_due - now);
+    watcher.theme_due = 0;
+    int light = read_theme(watcher.theme_dir);
+    if (light >= 0 && SDL_SetAtomicInt(&watcher.theme_seen, light) != light) push_theme_changed();
+    return -1;
+}
+
+static int sooner(int a, int b) { return a < 0 ? b : b < 0 ? a : SDL_min(a, b); }
+
 static int SDLCALL watch_loop(void *unused) {
     (void)unused;
     const short broken = POLLERR | POLLHUP | POLLNVAL;
-    bool file_ok = true, dir_ok = true;
+    bool file_ok = true, dir_ok = true, theme_ok = true;
     for (;;) {
-        int wait = settle_dir();
+        int wait = sooner(settle_dir(), settle_theme());
         /* poll no mira los descriptores negativos. */
         struct pollfd fds[] = {{.fd = watcher.stop, .events = POLLIN},
                                {.fd = file_ok ? watcher.file : -1, .events = POLLIN},
-                               {.fd = dir_ok ? watcher.dir : -1, .events = POLLIN}};
+                               {.fd = dir_ok ? watcher.dir : -1, .events = POLLIN},
+                               {.fd = theme_ok ? watcher.theme : -1, .events = POLLIN}};
         if (poll(fds, SDL_arraysize(fds), wait) < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -754,8 +839,11 @@ static int SDLCALL watch_loop(void *unused) {
         if (fds[1].revents && drain_inotify(watcher.file, touches_file)) push_file_changed();
         if (fds[2].revents && drain_inotify(watcher.dir, touches_dir) && !watcher.dir_due)
             watcher.dir_due = SDL_GetTicks() + DIR_SETTLE_MS;
+        if (fds[3].revents && drain_inotify(watcher.theme, touches_theme) && !watcher.theme_due)
+            watcher.theme_due = SDL_GetTicks() + THEME_SETTLE_MS;
         if (fds[1].revents & broken) file_ok = false;
         if (fds[2].revents & broken) dir_ok = false;
+        if (fds[3].revents & broken) theme_ok = false;
     }
 }
 
@@ -771,7 +859,7 @@ static void stop_watching(void) {
 
 /* Arranca el hilo si queda algo que vigilar. Lo que ocurrió con el hilo parado sigue en inotify. */
 static int32_t start_watching(void) {
-    if (watcher.file < 0 && watcher.dir < 0) return 0;
+    if (watcher.file < 0 && watcher.dir < 0 && watcher.theme < 0) return 0;
     watcher.stop = eventfd(0, EFD_CLOEXEC);
     if (watcher.stop < 0) return fail("eventfd", g_strerror(errno));
     watcher.thread = SDL_CreateThread(watch_loop, "bemd-inotify", NULL);
@@ -781,7 +869,7 @@ static int32_t start_watching(void) {
     return fail("SDL_CreateThread", SDL_GetError());
 }
 
-/* Las dos piden el hilo parado. */
+/* Todas piden el hilo parado. */
 static void release_file(void) {
     if (watcher.file >= 0) close(watcher.file);
     g_free(watcher.file_name);
@@ -795,6 +883,15 @@ static void release_dir(void) {
     watcher.dir = -1;
     watcher.dir_path = NULL;
     watcher.dir_due = 0;
+}
+
+static void release_theme(void) {
+    if (watcher.theme >= 0) close(watcher.theme);
+    g_free(watcher.theme_dir);
+    watcher.theme = -1;
+    watcher.theme_dir = NULL;
+    watcher.theme_due = 0;
+    SDL_SetAtomicInt(&watcher.theme_seen, -1);
 }
 
 void bp_unwatch_file(void) {
@@ -852,6 +949,54 @@ int32_t bp_watch_dir(const uint8_t *path, size_t len) {
     if (rc) release_dir();
     int32_t started = start_watching();
     return rc ? rc : started;
+}
+
+/* Omarchy guarda hoy el tema en uso en .local/state; antes lo hacía en .config. */
+static char *find_theme_dir(const char *home) {
+    static const char *const PLACES[] = {".local/state/omarchy/current", ".config/omarchy/current"};
+    for (size_t i = 0; i < SDL_arraysize(PLACES); i++) {
+        char *dir = g_build_filename(home, PLACES[i], NULL);
+        if (read_theme(dir) >= 0) return dir;
+        g_free(dir);
+    }
+    return NULL;
+}
+
+static int32_t open_theme_watch(const uint8_t *home, size_t len) {
+    char *root = g_strndup((const char *)home, len);
+    watcher.theme_dir = find_theme_dir(root);
+    g_free(root);
+    if (!watcher.theme_dir) return 0;
+    watcher.theme = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watcher.theme < 0) return fail("inotify", g_strerror(errno));
+    int wd = inotify_add_watch(watcher.theme, watcher.theme_dir, THEME_MASK);
+    int32_t rc = wd < 0 ? fail("inotify", g_strerror(errno)) : 0;
+    /* Después de empezar a vigilar: un cambio entre medias da un suceso, y no se pierde. */
+    SDL_SetAtomicInt(&watcher.theme_seen, read_theme(watcher.theme_dir));
+    return rc;
+}
+
+int32_t bp_watch_theme(const uint8_t *home, size_t len) {
+    stop_watching();
+    release_theme();
+    int32_t rc = !g.window ? fail("bp_watch_theme", "no hay ventana abierta") : len ? open_theme_watch(home, len) : 0;
+    /* Sin vigilancia, al menos se sabe el tema de ahora: theme_dir se queda. */
+    if (rc && watcher.theme >= 0) {
+        close(watcher.theme);
+        watcher.theme = -1;
+    }
+    int32_t started = start_watching();
+    return rc ? rc : started;
+}
+
+int32_t bp_system_theme(void) {
+    if (watcher.theme_dir) {
+        int light = read_theme(watcher.theme_dir);
+        /* A mitad de un cambio de tema no hay ninguno: vale el de antes. */
+        if (light < 0) light = SDL_GetAtomicInt(&watcher.theme_seen);
+        if (light >= 0) return light;
+    }
+    return SDL_GetSystemTheme() == SDL_SYSTEM_THEME_LIGHT;
 }
 
 /* ---- composición ---- */

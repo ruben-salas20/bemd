@@ -30,6 +30,9 @@ pub enum CommandId {
     ZoomOut
     ZoomReset
     ToggleBloodFx
+    ThemeAuto
+    ThemeDark
+    ThemeLight
 }
 
 @derive(Eq, Show)
@@ -63,7 +66,7 @@ priv struct CommandSpec {
     id: CommandId
 }
 
-const COMMANDS: [CommandSpec; 18] = [
+const COMMANDS: [CommandSpec; 21] = [
     CommandSpec { label: "Abrir archivo", shortcut: "Ctrl+P", id: CommandId.OpenFile }
     CommandSpec { label: "Abrir carpeta", shortcut: "Ctrl+Shift+P", id: CommandId.OpenFolder }
     CommandSpec { label: "Nuevo archivo", shortcut: "Ctrl+N", id: CommandId.NewFile }
@@ -82,6 +85,9 @@ const COMMANDS: [CommandSpec; 18] = [
     CommandSpec { label: "Reducir letra", shortcut: "Ctrl+−", id: CommandId.ZoomOut }
     CommandSpec { label: "Restablecer letra", shortcut: "Ctrl+0", id: CommandId.ZoomReset }
     CommandSpec { label: "Activar/Desactivar efectos de sangre", shortcut: "", id: CommandId.ToggleBloodFx }
+    CommandSpec { label: "Tema: Automático", shortcut: "", id: CommandId.ThemeAuto }
+    CommandSpec { label: "Tema: Oscuro (Blood)", shortcut: "", id: CommandId.ThemeDark }
+    CommandSpec { label: "Tema: Claro (Pergamino)", shortcut: "", id: CommandId.ThemeLight }
 ]
 
 /// Lo que se puede elegir en un modo. `titles` es la misma lista en la forma que entiende
@@ -254,6 +260,7 @@ pub fn UnifiedPalette.hit_click(mut p: UnifiedPalette, x: f32, y: f32) -> Unifie
 }
 
 pub fn UnifiedPalette.update(mut p: UnifiedPalette, frame: ChromeLayout) {
+    let pal = p.paint.pal
     p.paint.draws.clear()
     p.paint.used = 0
     p.area = Rect {}
@@ -279,21 +286,21 @@ pub fn UnifiedPalette.update(mut p: UnifiedPalette, frame: ChromeLayout) {
     let below_input = if rows > 0 { p.row * rows.to_f32() + 2.0 * b } else { 0.0 }
     p.area = Rect { x: std.f32.round((frame.width - w) / 2.0), y, w, h: input + below_input }
     let area = p.area
-    fill_in(mut p.paint, COAGULO, area, area)
-    fill_in(mut p.paint, SUPERFICIE, Rect { x: area.x + b, y: area.y + b, w: area.w - 2.0 * b, h: area.h - 2.0 * b }, area)
+    fill_in(mut p.paint, pal.coagulo, area, area)
+    fill_in(mut p.paint, pal.superficie, Rect { x: area.x + b, y: area.y + b, w: area.w - 2.0 * b, h: area.h - 2.0 * b }, area)
 
     let inset = std.f32.round(INSET * k)
     let line = Rect { x: area.x + inset, y, w: std.num.max(w - 2.0 * inset, 0.0), h: input }
-    add_label(mut p.paint, p.query, ui_para(14.0, HUESO), .Tail, line, area)
+    add_label(mut p.paint, p.query, ui_para(14.0, pal.hueso), .Tail, line, area)
     if p.query.is_empty() && w >= std.f32.round(HINT_FROM * k) {
-        add_label(mut p.paint, "> comandos   # títulos", ui_para(11.5, CENIZA_BAJA), .End, line, area)
+        add_label(mut p.paint, "> comandos   # títulos", ui_para(11.5, pal.ceniza_baja), .End, line, area)
     }
     if rows == 0 { return }
 
     let top = y + input + b
-    fill_in(mut p.paint, LINEA, Rect { x: area.x + b, y: y + input, w: w - 2.0 * b, h: b }, area)
+    fill_in(mut p.paint, pal.linea, Rect { x: area.x + b, y: y + input, w: w - 2.0 * b, h: b }, area)
     if n == 0 {
-        add_label(mut p.paint, "Sin resultados", ui_para(13.0, CENIZA), .Start, Rect { y: top, h: p.row, ..line }, area)
+        add_label(mut p.paint, "Sin resultados", ui_para(13.0, pal.ceniza), .Start, Rect { y: top, h: p.row, ..line }, area)
         return
     }
     let shown = std.num.min(rows, n - p.first)
@@ -303,27 +310,28 @@ pub fn UnifiedPalette.update(mut p: UnifiedPalette, frame: ChromeLayout) {
         let row = Rect { y: top + i.to_f32() * p.row, h: p.row, ..line }
         let active = at == p.selected
         if active {
-            fill_in(mut p.paint, SELECCION, Rect { x: p.list.x, w: p.list.w, ..row }, area)
-            fill_in(mut p.paint, ARTERIAL, Rect { x: p.list.x, w: std.f32.round(2.0 * k), ..row }, area)
+            fill_in(mut p.paint, pal.seleccion, Rect { x: p.list.x, w: p.list.w, ..row }, area)
+            fill_in(mut p.paint, pal.arterial, Rect { x: p.list.x, w: std.f32.round(2.0 * k), ..row }, area)
         }
         let .Some(entry) = p.entry(at) else { continue }
-        p.entry_labels(entry, ui_para(13.0, if active { HUESO_VIVO } else { HUESO_MEDIO }), row, k)
+        p.entry_labels(entry, ui_para(13.0, if active { pal.hueso_vivo } else { pal.hueso_medio }), row, k)
     }
 }
 
 priv fn UnifiedPalette.entry_labels(mut p: UnifiedPalette, entry: PaletteEntry, para: Para, row: Rect, k: f32) {
+    let pal = p.paint.pal
     let area = p.area
     match entry {
         .File { label, recent, .. } => {
             let tag = if recent { std.f32.round(RECENT_TAG * k) } else { 0.0 }
             // Pierde el principio: el nombre del archivo está al final de la ruta.
             add_label(mut p.paint, label, para, .Tail, Rect { w: std.num.max(row.w - tag, 0.0), ..row }, area)
-            if recent { add_label(mut p.paint, "reciente", ui_para(11.0, CENIZA_BAJA), .End, Rect { x: row.x + row.w - tag, w: tag, ..row }, area) }
+            if recent { add_label(mut p.paint, "reciente", ui_para(11.0, pal.ceniza_baja), .End, Rect { x: row.x + row.w - tag, w: tag, ..row }, area) }
         }
         .Command { label, shortcut, .. } => {
             let keys = if shortcut.is_empty() { 0.0 } else { std.f32.round(SHORTCUT_COLUMN * k) }
             add_label(mut p.paint, label, para, .Start, Rect { w: std.num.max(row.w - keys, 0.0), ..row }, area)
-            if keys > 0.0 { add_label(mut p.paint, shortcut, ui_para(11.5, CENIZA), .End, Rect { x: row.x + row.w - keys, w: keys, ..row }, area) }
+            if keys > 0.0 { add_label(mut p.paint, shortcut, ui_para(11.5, pal.ceniza), .End, Rect { x: row.x + row.w - keys, w: keys, ..row }, area) }
         }
         .Heading { label, level, .. } => {
             let indent = std.f32.round((level.to_u64().saturating_sub(1)).to_f32() * PALETTE_STEP * k)

@@ -18,6 +18,7 @@ const HELP: str = """
     bemd [archivo.md]                      abre un archivo; sin él, el último que abriste o una muestra
     bemd --bench [archivo.md]              mide la latencia por tecla; falla si no cumple los límites
     bemd --render-smoke img.png [arch.md]  guarda un fotograma en PNG, sin abrir ventana
+         [--theme light|dark]              con el tema claro o el oscuro, que es el normal
     bemd --version
 
     --bench exige: mediana < 0.25 ms, p99 < 0.60 ms, desplazamiento < 1.0 ms y 0 fotogramas en reposo.
@@ -27,7 +28,7 @@ const HELP: str = """
 priv enum Command {
     Edit { path: Option<str> }
     Bench { path: Option<str> }
-    Smoke { image: str, path: Option<str> }
+    Smoke { image: str, path: Option<str>, light: bool }
     Help
     Version
     Wrong { why: str }
@@ -39,13 +40,31 @@ priv fn parse_args(args: Vec<str>) -> Command {
         "--help" | "-h" => .Help
         "--version" => .Version
         "--bench" | "--bench-phase0" => if args.len() > 2 { extra(args[2]) } else { .Bench(args.get_cloned(1)) }
-        "--render-smoke" => {
-            let .Some(image) = args.get_cloned(1) else { return .Wrong("falta la ruta del PNG en --render-smoke") }
-            if args.len() > 3 { extra(args[3]) } else { .Smoke { image, path: args.get_cloned(2) } }
-        }
+        "--render-smoke" => parse_smoke(args)
         "--" => if args.len() == 2 { .Edit(args.get_cloned(1)) } else { .Wrong("tras -- va un solo archivo") }
         _ => if args[0].starts_with("-") { extra(args[0]) } else if args.len() > 1 { extra(args[1]) } else { .Edit(args.get_cloned(0)) }
     }
+}
+
+priv fn parse_smoke(args: Vec<str>) -> Command {
+    let names: Vec<str> = []
+    let light = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--theme" {
+            match args.get_cloned(i + 1) {
+                .Some("light") => { light = true }
+                .Some("dark") => { light = false }
+                _ => { return .Wrong("--theme pide light o dark") }
+            }
+            i += 2
+            continue
+        }
+        names.push(args[i].clone())
+        i += 1
+    }
+    let .Some(image) = names.get_cloned(0) else { return .Wrong("falta la ruta del PNG en --render-smoke") }
+    if names.len() > 2 { extra(names[2]) } else { .Smoke { image, path: names.get_cloned(1), light } }
 }
 
 priv fn extra(arg: str) -> Command { .Wrong("no entiendo el argumento «$arg»") }
@@ -100,6 +119,15 @@ priv struct Review {
     goal: Vec<u8>
 }
 
+/// De dónde sale el tema.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    /// El del sistema, y cambia con él.
+    Auto
+    Dark
+    Light
+}
+
 /// El editor junto con su archivo: abrir, guardar, vigilar y avisar. El teclado y el ratón pasan
 /// de largo hasta `Editor`; aquí se queda lo que toca el disco.
 pub struct Session {
@@ -122,6 +150,8 @@ pub struct Session {
     priv state_changed: bool
     /// El tamaño de letra que sale de `config.toml`.
     priv configured_size: f32
+    /// El de `config.toml`, hasta que se elija otro en `Ctrl+T`. Eso no se guarda.
+    priv theme: ThemeMode
 }
 
 /// Necesita la ventana abierta. Empieza a vigilar `path`.
@@ -171,7 +201,7 @@ priv fn Session.start(bytes: [u8], move path: Option<str>, move home: Option<str
 /// Sin vigilar el archivo ni mirar su carpeta.
 priv fn Session.bare(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>, move state: AppState) -> Session needs { Platform } {
     let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
-    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, picked: .None, task: .None, review: .None, found: [], state, state_changed: false, configured_size: 0.0 }
+    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, picked: .None, task: .None, review: .None, found: [], state, state_changed: false, configured_size: 0.0, theme: .Auto }
     s.configured_size = s.editor.view.font_size()
     if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
     s
@@ -188,6 +218,11 @@ pub fn Session.configure(mut s: Session, c: Config) needs { Platform } {
     s.editor.view.set_index(c.sidebar)
     s.editor.view.set_zen(c.zen)
     s.editor.view.blood_fx = c.blood_fx
+    s.set_theme(match c.theme {
+        "dark" => .Dark
+        "light" => .Light
+        _ => .Auto
+    })
     let mode: bemd_render.ViewMode = match c.mode {
         "read" => .Read
         "split" => .Split
@@ -196,6 +231,20 @@ pub fn Session.configure(mut s: Session, c: Config) needs { Platform } {
     s.editor.set_mode(mode)
     s.tracker.autosave_enabled = c.autosave
     s.tracker.autosave_delay_ns = c.autosave_ms * 1_000_000
+}
+
+pub fn Session.set_theme(mut s: Session, mode: ThemeMode) needs { Platform } {
+    s.theme = mode
+    s.follow_theme()
+}
+
+/// Pone el tema que toca ahora.
+priv fn Session.follow_theme(mut s: Session) needs { Platform } {
+    s.editor.view.set_light(match s.theme {
+        .Auto => Platform.system_theme() == 1
+        .Dark => false
+        .Light => true
+    })
 }
 
 /// Un aviso sobre el archivo. Sustituye al que hubiera, así que anula un «cerrar sin guardar» a medias.
@@ -242,6 +291,7 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             s.follow_review()
         }
         EV_DIR_CHANGED => { s.rescan() }
+        EV_THEME_CHANGED => { s.follow_theme() }
         EV_DROP_FILE => { s.request(.Open { path: event_string(ev), place: .Start }) }
         EV_DIALOG_OPEN | EV_DIALOG_SAVE => {
             let path = event_string(ev)
@@ -450,6 +500,9 @@ priv fn Session.run_command(mut s: Session, id: bemd_render.CommandId) needs { P
         .ZoomOut => { s.editor.view.step_font_size(-1.0) }
         .ZoomReset => { s.editor.view.set_zoom(1.0) }
         .ToggleBloodFx => { s.editor.view.blood_fx = !s.editor.view.blood_fx }
+        .ThemeAuto => { s.set_theme(.Auto) }
+        .ThemeDark => { s.set_theme(.Dark) }
+        .ThemeLight => { s.set_theme(.Light) }
     }
 }
 
@@ -1003,6 +1056,7 @@ priv fn Session.replace_with(mut s: Session, bytes: [u8], move path: Option<str>
     let next = Session.start(bytes, move path, s.home.clone(), std.mem.take(mut s.tree), std.mem.replace(mut s.state, AppState.new()))
     if s.state_changed { next.state_changed = true }
     next.configured_size = s.configured_size
+    next.theme = s.theme
     next.tracker.copy_autosave(s.tracker)
     next.editor.preserve_view_prefs(s.editor)
     let same = next.tree is .Some(t) && t.root == root
@@ -1075,6 +1129,8 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
     if !open_window("bemd", 0.0, 0) { return 1 }
     let home = std.sys.Env.var("HOME")
     let state = AppState.load()
+    // Si falla, el tema se lee igual al arrancar, pero no cambia en vivo.
+    if home is .Some(dir) { let _ = Platform.watch_theme(dir) }
     let s = if path is .None { Session.resume(move state, move home) } else { Session.start(bytes, path.clone(), move home, .None, move state) }
     s.configure(Config.load())
     let ev = Event {}
@@ -1106,10 +1162,11 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
 
 /// Un fotograma real a PNG. Con la muestra, además teclea acentos por la cola de eventos y
 /// deja una tecla muerta a medias.
-priv fn smoke(image: str, path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn smoke(image: str, path: Option<str>, light: bool) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let .Some(bytes) = load(path) else { return 1 }
     if !open_window("bemd", TEST_SCALE, HIDDEN) { return 1 }
     let e = Editor.new(bytes, path.clone(), window_size())
+    e.view.set_light(light)
     // Las gotas dependen del reloj, y dos capturas iguales tienen que salir idénticas.
     e.view.blood_fx = false
     let ev = Event {}
@@ -1145,7 +1202,7 @@ pub fn main() -> u8 {
         match parse_args(std.os.args()) {
             .Edit(path) => edit(path)
             .Bench(path) => measure(path)
-            .Smoke { image, path } => smoke(image, path)
+            .Smoke { image, path, light } => smoke(image, path, light)
             .Help => {
                 std.sys.Stdio.write_out(HELP) ?? ()
                 0

@@ -24,15 +24,15 @@ priv layer LetterShaper: Shaper {
 // ---- Código ----
 
 test "los tonos del código son los de la sección 2.1" {
-    assert syntax_color(.Keyword) == 0xff5a6cff
-    assert syntax_color(.TypeConst) == 0xd1bc8cff
-    assert syntax_color(.String) == 0xe0876cff
-    assert syntax_color(.Number) == 0xc98aa0ff
-    assert syntax_color(.Function) == 0xf2f2f2ff
-    assert syntax_color(.Comment) == 0x9a958dff
-    assert syntax_color(.Plain) == 0xd8d5cfff
-    assert syntax_color(.Added) == 0x8fb573ff
-    assert syntax_color(.Removed) == 0xff5a6cff
+    assert syntax_color(.Keyword, DARK) == 0xff5a6cff
+    assert syntax_color(.TypeConst, DARK) == 0xd1bc8cff
+    assert syntax_color(.String, DARK) == 0xe0876cff
+    assert syntax_color(.Number, DARK) == 0xc98aa0ff
+    assert syntax_color(.Function, DARK) == 0xf2f2f2ff
+    assert syntax_color(.Comment, DARK) == 0x9a958dff
+    assert syntax_color(.Plain, DARK) == 0xd8d5cfff
+    assert syntax_color(.Added, DARK) == 0x8fb573ff
+    assert syntax_color(.Removed, DARK) == 0xff5a6cff
 }
 
 test "solo los comentarios van en cursiva, y las vallas en marcador" {
@@ -41,7 +41,7 @@ test "solo los comentarios van en cursiva, y las vallas en marcador" {
     let spans: Vec<bemd_core.SyntaxSpan> = []
     h.scan(mut s, "```rust\nlet a // b\n```", mut spans)
     let runs: Vec<Run> = []
-    syntax_runs(block_style(.Code).para, spans, mut runs)
+    syntax_runs(block_style(.Code, DARK).para, spans, DARK, mut runs)
     assert [r.color for r in runs] == [MARCADOR, ENLACE, CENIZA, MARCADOR]
     assert [r.flags for r in runs] == [0u32, 0, ITALIC, 0]
     assert runs[1].from == 8 && runs[1].to == 11 && runs[1].font == MONO
@@ -50,9 +50,9 @@ test "solo los comentarios van en cursiva, y las vallas en marcador" {
     let f = bemd_core.SyntaxState.frontmatter_block()
     h.scan(mut f, "---\na: b # c\n---", mut spans)
     runs.clear()
-    syntax_runs(block_style(.Frontmatter).para, spans, mut runs)
+    syntax_runs(block_style(.Frontmatter, DARK).para, spans, DARK, mut runs)
     assert [r.color for r in runs] == [MARCADOR, CLAVE_YAML, CENIZA, MARCADOR]
-    assert block_style(.Frontmatter).para.color == 0xc9c5beff
+    assert block_style(.Frontmatter, DARK).para.color == 0xc9c5beff
 }
 
 // ---- Notas al pie ----
@@ -98,16 +98,16 @@ test "la llamada va en superíndice, en enlace y sin subrayar" {
     let notes: Vec<FootnoteSpan> = []
     footnotes(text, spans, mut notes)
     mark_footnotes(notes, mut spans)
-    let para = block_style(.Paragraph).para
-    let runs: Vec<Run> = [plain_run(para, 0, 1, HUESO)]
-    rich_runs(para, spans, mut runs)
+    let para = block_style(.Paragraph, DARK).para
+    let runs: Vec<Run> = [plain_run(para, 0, 1, HUESO, DARK)]
+    rich_runs(para, spans, DARK, mut runs)
     let raised = [r for r in runs if (r.flags & SUPERSCRIPT) != 0]
     assert raised.len() == 1 && raised[0].from == 3 && raised[0].to == 5
     assert raised[0].color == 0xff5a6cff && raised[0].flags == SUPERSCRIPT && raised[0].size < para.size
     let links = [r for r in runs if (r.flags & UNDERLINE) != 0]
     assert links.len() == 1 && links[0].from == 8
 
-    let small = footnote_style().para
+    let small = footnote_style(DARK).para
     assert small.font == SERIF && small.size == 14.0 && small.line == 22.0
 }
 
@@ -188,7 +188,7 @@ test "la casilla mide 14, tiene las esquinas quitadas y solo se llena si está h
             let p = TaskCheckbox { at: 3, text: 6, checked }.place(200.0, 100.0, scale)
             assert p.rect.w == side && p.rect.h == side && p.rect.x + side < 200.0
             let draws: Vec<Draw> = []
-            p.emit(mut draws)
+            p.emit(DARK, mut draws)
             assert bounds(draws, CARMESI) == p.rect
             for (x, y) in [(0.5f32, 0.5f32), (side - 0.5, 0.5), (0.5, side - 0.5), (side - 0.5, side - 0.5)] {
                 assert !covers(draws, CARMESI, p.rect.x + x, p.rect.y + y)
@@ -200,9 +200,9 @@ test "la casilla mide 14, tiene las esquinas quitadas y solo se llena si está h
             if checked { assert mark.x > p.rect.x && mark.y > p.rect.y && mark.x + mark.w < p.rect.x + side && mark.y + mark.h < p.rect.y + side }
         }
     }
-    let para = block_style(.List).para
-    assert TaskCheckbox { at: 3, text: 6, checked: true }.para(para).color == 0x9a958dff
-    assert TaskCheckbox { at: 3, text: 6, checked: false }.para(para) == para
+    let para = block_style(.List, DARK).para
+    assert TaskCheckbox { at: 3, text: 6, checked: true }.para(para, DARK).color == 0x9a958dff
+    assert TaskCheckbox { at: 3, text: 6, checked: false }.para(para, DARK) == para
 }
 
 test "el clic vale en la casilla y en un margen pequeño" {
@@ -338,8 +338,8 @@ test "línea de coágulo bajo la cabecera, sutil entre filas y ninguna vertical"
 }
 
 test "la cabecera y las celdas usan sus fuentes" {
-    assert table_para(true) == Para { font: SANS, size: 12.5, line: 26.0, flags: BOLD }
-    assert table_para(false) == Para { font: SERIF, size: 16.0, line: 26.0 }
+    assert table_para(true, DARK) == Para { font: SANS, size: 12.5, line: 26.0, color: HUESO, flags: BOLD }
+    assert table_para(false, DARK) == Para { font: SERIF, size: 16.0, line: 26.0, color: HUESO }
 }
 
 // ---- Editar una tabla ----

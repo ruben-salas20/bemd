@@ -239,7 +239,7 @@ test "una tabla real: columnas dentro de la página, texto alineado y nada fuera
 
         // La página empieza sucia: pintar una fila tiene que cubrir su franja entera.
         let width: u32 = 915
-        Platform.shape(bemd_render.SLOT_LEAF, std.text.repeat("█", 3000), [], bemd_render.Para { font: bemd_render.MONO, size: 20.0, line: 20.0, width: 915.0 }, mut bemd_render.Extent {})
+        Platform.shape(bemd_render.SLOT_LEAF, std.text.repeat("█", 3000), [], bemd_render.Para { font: bemd_render.MONO, size: 20.0, line: 20.0, width: 915.0, color: bemd_render.HUESO }, mut bemd_render.Extent {})
         assert Platform.page(0, width, 1024) == 0
         Platform.paint(bemd_render.SLOT_LEAF, 0.0, 0, width, 600)
         Platform.upload(0, 0, 0, width, 600)
@@ -253,8 +253,8 @@ test "una tabla real: columnas dentro de la página, texto alineado y nada fuera
         }
         let tasks: Vec<bemd_render.TaskCheckbox> = []
         bemd_render.task_checkboxes("- [ ] a\n- [x] b\n", mut tasks)
-        tasks[0].place(140.0, 400.0, 1.25).emit(mut draws)
-        tasks[1].place(180.0, 400.0, 1.25).emit(mut draws)
+        tasks[0].place(140.0, 400.0, 1.25).emit(bemd_render.DARK, mut draws)
+        tasks[1].place(180.0, 400.0, 1.25).emit(bemd_render.DARK, mut draws)
         Platform.draw(draws, bemd_render.VACIO)
         let p = picture_now(dir)?
 
@@ -279,7 +279,7 @@ test "el superíndice sube el texto sin cambiar el alto de la línea" {
         defer std.r#test.TempDir.close_quiet(move dir)
         assert Platform.open("nota", 200, 100, 1.0, HIDDEN | OFFSCREEN) == 0
         defer Platform.close()
-        let para = bemd_render.Para { font: bemd_render.SERIF, size: 18.0, line: 30.0 }
+        let para = bemd_render.Para { font: bemd_render.SERIF, size: 18.0, line: 30.0, color: bemd_render.HUESO }
         let boxes: Vec<Box> = []
         for flags in [0u32, bemd_render.SUPERSCRIPT] {
             let run = bemd_render.Run { from: 0, to: 1, font: bemd_render.SERIF, size: 12.0, color: 0xffffffff, flags, line_color: 0 }

@@ -63,7 +63,7 @@ test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
     let expected = [
         ("Ctrl+P", "Abrir archivo"), ("Ctrl+Shift+P", "Abrir carpeta"), ("Ctrl+N", "Nuevo"), ("Ctrl+S", "Guardar")
         ("Ctrl+Shift+S", "Guardar como"), ("F2", "Renombrar"), ("Clic derecho", "Crear, renombrar o tirar archivos"), ("Alt+V", "Revisar cambios externos"), ("Ctrl+Q", "Cerrar"), ("Ctrl+E", "Lectura"), ("Ctrl+Shift+E", "Doble")
-        ("F11", "Modo zen"), ("Ctrl+T", "Archivos, comandos y títulos"), ("Ctrl+F", "Buscar"), ("Ctrl+Shift+F", "Buscar en la carpeta"), ("Ctrl+O", "Ir a título"), ("Ctrl+Shift+O", "Índice / Archivos")
+        ("F11", "Modo zen"), ("Ctrl+T", "Archivo, comando, título o tema"), ("Ctrl+F", "Buscar"), ("Ctrl+Shift+F", "Buscar en la carpeta"), ("Ctrl+O", "Ir a título"), ("Ctrl+Shift+O", "Índice / Archivos")
         ("Ctrl+clic", "Abrir enlace (clic en Lectura)"), ("F1 / Ctrl+/", "Esta ayuda"), ("Ctrl+B", "Negrita"), ("Ctrl+I", "Cursiva"), ("Ctrl+K", "Enlace"), ("Ctrl+H", "Buscar y reemplazar")
         ("Ctrl+Z", "Deshacer"), ("Ctrl+Shift+Z", "Rehacer"), ("Tab", "Siguiente celda o más sangría")
         ("Shift+Tab", "Anterior celda o menos sangría"), ("Ctrl+Enter", "Añadir fila debajo")

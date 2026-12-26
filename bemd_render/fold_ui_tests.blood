@@ -78,7 +78,7 @@ test "la flecha cabe en su caja con cualquier tamaño" {
 
 test "la tarjeta plegada solo ocupa la cabecera" {
     let draws: Vec<Draw> = []
-    emit_details_card(10.0, 20.0, 300.0, 40.0, 200.0, false, 1.0, mut draws)
+    emit_details_card(10.0, 20.0, 300.0, 40.0, 200.0, false, 1.0, DARK, mut draws)
     assert draws[0].color == SUPERFICIE && draws[1].color == COAGULO
     let card: Vec<Draw> = [draws[0], draws[1]]
     assert fold_boxes(card) == "10,20,300,40 10,20,3,40 "
@@ -89,14 +89,14 @@ test "la tarjeta plegada solo ocupa la cabecera" {
 
 test "la tarjeta abierta separa la cabecera del cuerpo, también a escala 1.25" {
     let draws: Vec<Draw> = []
-    emit_details_card(10.0, 20.0, 300.0, 50.0, 250.0, true, 1.25, mut draws)
+    emit_details_card(10.0, 20.0, 300.0, 50.0, 250.0, true, 1.25, DARK, mut draws)
     let card: Vec<Draw> = [draws[0], draws[1], draws[2]]
     assert fold_boxes(card) == "10,20,300,250 10,20,4,250 14,69,296,1 "
     assert draws[2].color == LINEA
     for i in 3..draws.len() { assert draws[i].color == CARMESI && draws[i].h == 1.0 }
     // Sin cuerpo no hay línea, y la tarjeta nunca es más baja que su cabecera.
     draws.clear()
-    emit_details_card(0.0, 0.0, 100.0, 30.0, 0.0, true, 1.0, mut draws)
+    emit_details_card(0.0, 0.0, 100.0, 30.0, 0.0, true, 1.0, DARK, mut draws)
     assert draws[0].h == 30.0 && draws[2].color == CARMESI
 }
 

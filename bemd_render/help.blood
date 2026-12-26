@@ -4,8 +4,6 @@
 /// coordenadas van en píxeles físicos, y las constantes, en lógicos.
 namespace bemd_render
 
-/// `VACIO` al 72 %: el documento se adivina detrás.
-const VELO: u32 = VACIO - 0xff + 0xb8
 /// Con una ventana más estrecha no caben dos columnas.
 const HELP_NARROW: f32 = 860.0
 /// Ancho con dos columnas y con una.
@@ -42,7 +40,7 @@ const VIEW_SHORTCUTS: [Shortcut; 10] = [
     Shortcut { keys: "Ctrl+E", action: "Lectura" }
     Shortcut { keys: "Ctrl+Shift+E", action: "Doble" }
     Shortcut { keys: "F11", action: "Modo zen" }
-    Shortcut { keys: "Ctrl+T", action: "Archivos, comandos y títulos" }
+    Shortcut { keys: "Ctrl+T", action: "Archivo, comando, título o tema" }
     Shortcut { keys: "Ctrl+F", action: "Buscar" }
     Shortcut { keys: "Ctrl+Shift+F", action: "Buscar en la carpeta" }
     Shortcut { keys: "Ctrl+O", action: "Ir a título" }
@@ -97,6 +95,7 @@ pub fn HelpModal.scroll_by(mut h: HelpModal, dy: f32) { h.scroll = std.f32.round
 
 /// Dos columnas, o una por debajo de `HELP_NARROW`.
 pub fn HelpModal.update(mut h: HelpModal, l: ChromeLayout) {
+    let pal = h.paint.pal
     h.paint.draws.clear()
     h.paint.used = 0
     h.area = Rect {}
@@ -117,17 +116,17 @@ pub fn HelpModal.update(mut h: HelpModal, l: ChromeLayout) {
     h.hidden = head + content + pad - height
     h.scroll_by(0.0)
     let b = hairline(k)
-    help_fill(mut h.paint, VELO, Rect { x: 0.0, y: 0.0, w: l.width, h: l.height })
-    help_fill(mut h.paint, COAGULO, h.area)
-    help_fill(mut h.paint, SUPERFICIE, Rect { x: h.area.x + b, y: h.area.y + b, w: w - 2.0 * b, h: height - 2.0 * b })
+    help_fill(mut h.paint, pal.velo, Rect { x: 0.0, y: 0.0, w: l.width, h: l.height })
+    help_fill(mut h.paint, pal.coagulo, h.area)
+    help_fill(mut h.paint, pal.superficie, Rect { x: h.area.x + b, y: h.area.y + b, w: w - 2.0 * b, h: height - 2.0 * b })
 
     let a = h.area
     let x = a.x + pad
     let inner = std.num.max(w - 2.0 * pad, 0.0)
     let title = Rect { x, y: a.y + std.f32.round(20.0 * k), w: inner, h: std.f32.round(32.0 * k) }
-    help_label(mut h.paint, "Atajos de bemd", Para { font: DISPLAY, size: 24.0, line: 32.0, color: HUESO_VIVO, flags: BOLD }, title, a)
+    help_label(mut h.paint, "Atajos de bemd", Para { font: DISPLAY, size: 24.0, line: 32.0, color: pal.hueso_vivo, flags: BOLD }, title, a)
     let rule = Rect { x, y: a.y + std.f32.round(60.0 * k), w: std.num.min(std.f32.round(56.0 * k), inner), h: std.f32.round(3.0 * k) }
-    if rule.y + rule.h < a.y + a.h { help_fill(mut h.paint, CARMESI, rule) }
+    if rule.y + rule.h < a.y + a.h { help_fill(mut h.paint, pal.carmesi, rule) }
 
     let inside = Rect { x: a.x + b, y: a.y + head, w: std.num.max(w - 2.0 * b, 0.0), h: std.num.max(a.h - head - b, 0.0) }
     let column_gap = std.f32.round(HELP_COLUMN_GAP * k)
@@ -146,15 +145,16 @@ priv fn group_height(rows: u64, scale: f32) -> f32 {
 
 /// Un grupo a partir de `at`, que baja hasta el final. Lo que queda entero fuera de `clip` no sale.
 priv fn help_group(mut p: OverlayPaint, title: str, rows: [Shortcut], mut at: Rect, clip: Rect, scale: f32) {
+    let pal = p.pal
     at.h = std.f32.round(HELP_GROUP_TITLE * scale)
-    if meets(at, clip) { help_label(mut p, title, Para { flags: BOLD, spacing: 0.9, ..ui_para(12.0, CENIZA) }, at, clip) }
+    if meets(at, clip) { help_label(mut p, title, Para { flags: BOLD, spacing: 0.9, ..ui_para(12.0, pal.ceniza) }, at, clip) }
     at.y += at.h
     at.h = std.f32.round(HELP_ROW * scale)
     let keys_w = std.num.min(std.f32.round(HELP_KEYS * scale), at.w)
     for row in rows {
         if meets(at, clip) {
-            help_label(mut p, row.keys, Para { font: MONO, ..ui_para(12.5, ARTERIAL) }, Rect { w: keys_w, ..at }, clip)
-            help_label(mut p, row.action, ui_para(13.0, HUESO), Rect { x: at.x + keys_w, w: at.w - keys_w, ..at }, clip)
+            help_label(mut p, row.keys, Para { font: MONO, ..ui_para(12.5, pal.arterial_texto) }, Rect { w: keys_w, ..at }, clip)
+            help_label(mut p, row.action, ui_para(13.0, pal.hueso), Rect { x: at.x + keys_w, w: at.w - keys_w, ..at }, clip)
         }
         at.y += at.h
     }

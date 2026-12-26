@@ -15,6 +15,8 @@ pub struct Config {
     pub zen: bool
     /// Los efectos visuales de sangre.
     pub blood_fx: bool
+    /// `auto` sigue al sistema; `dark` y `light` no cambian.
+    pub theme: str = "auto"
 }
 
 pub fn Config.default() -> Config {
@@ -79,6 +81,7 @@ priv fn Config.set(mut c: Config, key: str, value: Value) {
         .Text { text } => match key {
             "font_body" => { if is_font_name(text) { c.font_body = text.clone() } }
             "mode" => { if text == "live" || text == "read" || text == "split" { c.mode = text.clone() } }
+            "theme" => { if text == "auto" || text == "dark" || text == "light" { c.theme = text.clone() } }
             _ => {}
         }
         .Bare { text } => match key {

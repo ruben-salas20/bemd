@@ -160,8 +160,8 @@ pub fn sync_pivot(scroll: f32, first: f32, last: f32, height: f32) -> f32 { std.
 // ---- Markdown crudo ----
 
 /// Todo el texto del panel izquierdo lleva la misma letra, y las líneas van seguidas.
-priv fn raw_style() -> BlockStyle {
-    BlockStyle { para: Para { font: MONO, size: 14.5, line: 22.0, color: CODIGO }, before: 0.0, after: 0.0, inline: false, keep_breaks: true }
+priv fn raw_style(pal: Palette) -> BlockStyle {
+    BlockStyle { para: Para { font: MONO, size: 14.5, line: 22.0, color: pal.codigo }, before: 0.0, after: 0.0, inline: false, keep_breaks: true }
 }
 
 /// La misma hoja con todas sus líneas, también las vacías del final. Solo le falta el salto que la
@@ -178,8 +178,8 @@ priv fn raw_part(p: Part, b: bemd_core.Buffer, block: u64) -> Part {
 }
 
 /// Colorea los marcadores de una hoja cruda. `spans` son los marcadores en línea de `text`.
-priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Run>) {
-    if kind is .Code | .Frontmatter { return line_runs(kind, para, text, part.first, mut out) }
+priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], spans: Vec<bemd_core.InlineSpan>, pal: Palette, mut out: Vec<Run>) {
+    if kind is .Code | .Frontmatter { return line_runs(kind, para, text, part.first, pal, mut out) }
     let at: u64 = 0
     while at < text.len() {
         let start = at
@@ -187,18 +187,18 @@ priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], 
         let i = skip_spaces(text, start, end)
         if i == end { continue }
         match kind {
-            .Rule => { out.push(plain_run(para, i, end, MARCADOR)) }
+            .Rule => { out.push(plain_run(para, i, end, pal.marcador, pal)) }
             .Heading(_) => {
                 if start == 0 {
                     let from = i
                     while i < end && text[i] == '#' { i += 1 }
-                    if i > from { out.push(plain_run(para, from, i, MARCADOR)) }
+                    if i > from { out.push(plain_run(para, from, i, pal.marcador, pal)) }
                 }
             }
             .Quote | .Callout { .. } => {
                 while i < end && (text[i] == '>' || text[i] == ' ') { i += 1 }
-                if i > start { out.push(plain_run(para, start, i, MARCADOR)) }
-                if part.first && start == 0 && kind is .Callout { .. } { out.push(plain_run(para, i, end, MARCADOR)) }
+                if i > start { out.push(plain_run(para, start, i, pal.marcador, pal)) }
+                if part.first && start == 0 && kind is .Callout { .. } { out.push(plain_run(para, i, end, pal.marcador, pal)) }
             }
             .List => {
                 if start > 0 || part.mark == .None { continue }
@@ -206,25 +206,25 @@ priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], 
                 while i < end && text[i] != ' ' && text[i] != '\t' { i += 1 }
                 let box = skip_spaces(text, i, end)
                 if is_box(text, box, end) { i = box + 3 }
-                out.push(plain_run(para, from, i, MARCADOR))
+                out.push(plain_run(para, from, i, pal.marcador, pal))
             }
             .Table => {
                 let row = i
                 while row < end && (text[row] == '|' || text[row] == '-' || text[row] == ':' || text[row] == ' ') { row += 1 }
                 if row == end {
-                    out.push(plain_run(para, i, end, MARCADOR))
+                    out.push(plain_run(para, i, end, pal.marcador, pal))
                     continue
                 }
                 for k in i..end {
-                    if text[k] == '|' && (k == 0 || text[k - 1] != '\\') { out.push(plain_run(para, k, k + 1, MARCADOR)) }
+                    if text[k] == '|' && (k == 0 || text[k - 1] != '\\') { out.push(plain_run(para, k, k + 1, pal.marcador, pal)) }
                 }
             }
             _ => {}
         }
     }
-    if kind is .Heading(_) && closing_mark(text, part.prefix == 0) is .Some(from) { out.push(plain_run(para, from, text.len(), MARCADOR)) }
+    if kind is .Heading(_) && closing_mark(text, part.prefix == 0) is .Some(from) { out.push(plain_run(para, from, text.len(), pal.marcador, pal)) }
     for s in spans {
-        if (s.style & bemd_core.MARKER) != 0 { out.push(plain_run(para, s.start.to_u64(), s.end.to_u64(), MARCADOR)) }
+        if (s.style & bemd_core.MARKER) != 0 { out.push(plain_run(para, s.start.to_u64(), s.end.to_u64(), pal.marcador, pal)) }
     }
 }
 

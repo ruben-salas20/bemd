@@ -44,7 +44,7 @@ test "el panel se centra, con su borde, su resumen y los botones de todo" {
     let p = diff_at(1536.0, 960.0, 1.0, 2)
     // Cabecera de 52, un bloque de 34 + 4 × 20 + 10, otro de 34 + 6 × 20 + 10 y el borde.
     assert p.area == Rect { x: 396.0, y: 310.0, w: 744.0, h: 341.0 }
-    assert ov_is_box(p.paint.draws[0], VELO, 0.0, 0.0, 1536.0, 960.0)
+    assert ov_is_box(p.paint.draws[0], DARK.velo, 0.0, 0.0, 1536.0, 960.0)
     assert ov_is_box(p.paint.draws[1], COAGULO, 396.0, 310.0, 744.0, 341.0)
     assert ov_is_box(p.paint.draws[2], SUPERFICIE, 397.0, 311.0, 742.0, 339.0)
     assert label_text(p.paint, 0) == "Cambios externos · 2 bloques (+2 / −2)"

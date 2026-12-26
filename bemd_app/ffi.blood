@@ -48,6 +48,8 @@ pub const EV_DIALOG_FOLDER: u32 = 15
 pub const EV_DIR_CHANGED: u32 = 16
 /// Se pulsó el botón derecho. Soltarlo no avisa.
 pub const EV_MOUSE_RIGHT: u32 = 17
+/// Puede haber cambiado lo que da `Platform.system_theme`.
+pub const EV_THEME_CHANGED: u32 = 18
 
 pub const KEY_BACKSPACE: u32 = 0x100
 pub const KEY_DELETE: u32 = 0x101
@@ -96,6 +98,9 @@ pub extern service Platform {
     fn unwatch_file() = "bp_unwatch_file"
     fn watch_dir(path: [u8]) -> i32 = "bp_watch_dir"
     fn unwatch_dir() = "bp_unwatch_dir"
+    fn watch_theme(home: [u8]) -> i32 = "bp_watch_theme"
+    /// 1 claro, 0 oscuro.
+    fn system_theme() -> i32 = "bp_system_theme"
     fn shape(slot: u32, text: [u8], runs: [bemd_render.Run], para: bemd_render.Para, mut out: bemd_render.Extent) = "bp_shape"
     fn caret(slot: u32, at: u32, mut out: bemd_render.Rect) = "bp_caret"
     fn hit(slot: u32, x: f32, y: f32) -> u32 = "bp_hit"

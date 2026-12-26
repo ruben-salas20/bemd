@@ -341,7 +341,7 @@ test "a la izquierda se ve el archivo línea a línea, y un clic lleva a su byte
 }
 
 test "los marcadores del Markdown crudo llevan su color y el resto no" {
-    let para = raw_style().para
+    let para = raw_style(DARK).para
     assert para.font == MONO && para.size == 14.5 && para.line == 22.0
     let scanner = bemd_core.InlineScanner.new()
     let cases: Vec<(str, Vec<str>)> = [
@@ -354,10 +354,10 @@ test "los marcadores del Markdown crudo llevan su color y el resto no" {
         let b = d.blocks.get(0)
         assert d.blocks.len() == 1
         let spans: Vec<bemd_core.InlineSpan> = []
-        if block_style(b.kind).inline { if is_single(b.kind) { scanner.scan_leaf(text, mut spans) } else { scanner.scan(text, mut spans) } }
+        if block_style(b.kind, DARK).inline { if is_single(b.kind) { scanner.scan_leaf(text, mut spans) } else { scanner.scan(text, mut spans) } }
         let runs: Vec<Run> = []
         let part = Part { len: b.len, body: b.body, prefix: b.prefix, first: true, mark: if b.kind is .List { .Bullet } else { .None } }
-        raw_runs(b.kind, part, para, text, spans, mut runs)
+        raw_runs(b.kind, part, para, text, spans, DARK, mut runs)
         runs.sort_by { x, y => x.from.cmp(y.from) }
         let got: Vec<str> = []
         for r in runs {

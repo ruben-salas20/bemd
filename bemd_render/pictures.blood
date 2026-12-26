@@ -30,9 +30,10 @@ priv fn has_image(text: [u8]) -> bool {
 /// Deja en `v.pictures` las imágenes que enseña una hoja, sin colocar. Verdadero si la hoja no tiene otra
 /// cosa y se cargaron todas: entonces sobra su texto. Usa `v.text`.
 priv fn find_pictures(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64) -> bool needs { Shaper } {
+    let pal = v.pal
     v.pictures.clear()
     let kind = v.groups[group].kind
-    if v.raw || v.groups[group].cover is .Folded || kind is .Heading(_) || !block_style(kind).inline || is_focus(v, group, index) { return false }
+    if v.raw || v.groups[group].cover is .Folded || kind is .Heading(_) || !block_style(kind, pal).inline || is_focus(v, group, index) { return false }
     let part = v.groups[group].leaves[index].part
     v.text.clear()
     d.buffer.copy_into(start + part.prefix, start + part.body, mut v.text)

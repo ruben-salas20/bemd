@@ -1239,7 +1239,7 @@ test "ampliar al 300 % y volver deja la misma imagen" {
 test "seleccionar por debajo de líneas vacías solo mide las seleccionadas" {
     provide { Platform, PangoShaper } {
         assert Platform.open("vacías", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
-        let para = bemd_render.Para { font: bemd_render.MONO, size: 14.0, line: 20.0 }
+        let para = bemd_render.Para { font: bemd_render.MONO, size: 14.0, line: 20.0, color: bemd_render.HUESO }
         let _ = bemd_render.Shaper.shape(bemd_render.SLOT_LEAF, "a\n\n\nbcd\n\nf", [], para)
         let out: Vec<bemd_render.Rect> = []
         bemd_render.Shaper.range_rects(bemd_render.SLOT_LEAF, 5, 7, mut out)

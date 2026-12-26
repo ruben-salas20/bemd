@@ -1,0 +1,190 @@
+namespace bemd_render
+
+/// Contraste de dos colores opacos según WCAG 2.
+priv fn contrast(a: u32, b: u32) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+priv fn luminance(color: u32) -> f32 { 0.2126 * channel(color >> 24) + 0.7152 * channel(color >> 16) + 0.0722 * channel(color >> 8) }
+
+priv fn channel(bits: u32) -> f32 {
+    let c = (bits & 0xff).to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// Lo que se escribe directamente sobre el papel, una barra o un panel.
+priv fn inks(p: Palette) -> Vec<(str, u32)> {
+    [
+        ("hueso_vivo", p.hueso_vivo), ("hueso", p.hueso), ("hueso_medio", p.hueso_medio), ("ceniza", p.ceniza), ("ceniza_baja", p.ceniza_baja)
+        ("carmesi", p.carmesi), ("arterial_texto", p.arterial_texto), ("enlace", p.enlace), ("marcador", p.marcador)
+        ("correcto", p.correcto), ("aviso", p.aviso), ("codigo", p.codigo), ("codigo_en_linea", p.codigo_en_linea), ("clave_yaml", p.clave_yaml)
+        ("palabra_clave", p.tono_palabra_clave), ("tipo", p.tono_tipo), ("cadena", p.tono_cadena), ("numero", p.tono_numero)
+        ("nota", p.nota), ("consejo", p.consejo), ("importante", p.importante), ("advertencia", p.advertencia), ("precaucion", p.precaucion)
+        ("funcion", p.tono_funcion), ("comentario", p.tono_comentario), ("anadido", p.tono_anadido), ("quitado", p.tono_quitado)
+    ]
+}
+
+/// Los pares que no llegan a 4,5:1.
+priv fn faint(pairs: [(str, u32)], back: str, color: u32, mut out: Vec<str>) {
+    for (name, ink) in pairs { if contrast(ink, color) < 4.5 { out.push("$name sobre $back: ${contrast(ink, color)}") } }
+}
+
+test "la fórmula del contraste da los valores conocidos" {
+    assert std.f32.abs(contrast(0x000000ff, 0xffffffff) - 21.0) < 0.01
+    assert std.f32.abs(contrast(0x777777ff, 0xffffffff) - 4.48) < 0.01
+    assert contrast(CARMESI, CARMESI) == 1.0
+}
+
+test "en claro, toda la letra pasa de 4,5:1 sobre los fondos en los que aparece" {
+    let p = LIGHT
+    let bad: Vec<str> = []
+    for (back, color) in [("vacio", p.vacio), ("panel", p.panel), ("superficie", p.superficie), ("seleccion", p.seleccion)] { faint(inks(p), back, color, mut bad) }
+    // Botones y código en línea, con sus acentos graves a la vista.
+    faint([("hueso", p.hueso), ("ceniza", p.ceniza), ("correcto", p.correcto), ("enlace", p.enlace), ("marcador", p.marcador), ("codigo_en_linea", p.codigo_en_linea)], "superficie_alta", p.superficie_alta, mut bad)
+    for tone in [bemd_core.CalloutTone.Note, .Tip, .Important, .Warning, .Caution] {
+        let inside = [("hueso", p.hueso), ("etiqueta", p.callout_color(tone)), ("enlace", p.enlace), ("marcador", p.marcador)]
+        faint(inside, "${callout_title(tone)}", p.callout_bg(tone), mut bad)
+    }
+    faint([("diff_anadido", p.diff_anadido_texto)], "su fondo", p.diff_anadido_fondo, mut bad)
+    faint([("diff_quitado", p.diff_quitado_texto)], "su fondo", p.diff_quitado_fondo, mut bad)
+    faint([("marca de la casilla", p.sobre_carmesi)], "carmesi", p.carmesi, mut bad)
+    // Un hallazgo garantiza el cuerpo y el código; ver docs/DESIGN.md, sección 7.3.
+    faint([("hueso_vivo", p.hueso_vivo), ("hueso", p.hueso), ("hueso_medio", p.hueso_medio), ("codigo", p.codigo)], "hallazgo", p.hallazgo, mut bad)
+    assert bad == []
+}
+
+test "las etiquetas de los callouts claros pasan de 5:1" {
+    for tone in [bemd_core.CalloutTone.Note, .Tip, .Important, .Warning, .Caution] { assert contrast(LIGHT.callout_color(tone), LIGHT.callout_bg(tone)) > 5.0 }
+}
+
+test "el papel es claro, el negro es oscuro y no comparten ningún lienzo ni ninguna tinta" {
+    assert DARK != LIGHT
+    for (dark, light) in [(DARK.vacio, LIGHT.vacio), (DARK.panel, LIGHT.panel), (DARK.superficie, LIGHT.superficie), (DARK.superficie_alta, LIGHT.superficie_alta)] {
+        assert luminance(dark) < 0.02 && luminance(light) > 0.6
+    }
+    for (dark, light) in [(DARK.hueso_vivo, LIGHT.hueso_vivo), (DARK.hueso, LIGHT.hueso), (DARK.hueso_medio, LIGHT.hueso_medio), (DARK.ceniza, LIGHT.ceniza)] {
+        assert luminance(dark) > luminance(light)
+    }
+}
+
+test "lo que solo existe para el modo claro vale en oscuro lo mismo que antes" {
+    assert DARK.velo == 0x0a0a0ab8 && DARK.coagulo_acento == COAGULO && DARK.arterial_texto == ARTERIAL
+    assert DARK.sobre_carmesi == HUESO_VIVO && DARK.brillo_gota == HUESO_VIVO
+    assert DARK.diff_anadido_fondo == SUPERFICIE_ALTA && DARK.diff_anadido_texto == CORRECTO
+    assert DARK.diff_quitado_fondo == SELECCION && DARK.diff_quitado_texto == ENLACE
+}
+
+const THEME_SAMPLE: str = """
+    # Uno
+
+    Texto con `código`, un [enlace](a.md) y una nota[^1].
+
+    > [!TIP]
+    > Consejo.
+
+    ```rust
+    fn a() {}
+    ```
+
+    | a | b |
+    |---|---|
+    | 1 | `2` |
+
+    - [x] hecha
+    - punto
+
+    1. cifra
+
+    <details open>
+    <summary>Más</summary>
+
+    Dentro.
+
+    </details>
+
+    [^1]: Nota.
+    """
+
+/// Los tonos del modo oscuro que no están en el claro.
+priv fn only_dark(color: u32) -> bool {
+    let p = DARK
+    for c in [
+        p.vacio, p.panel, p.superficie, p.superficie_alta, p.linea, p.velo, p.hueso_vivo, p.hueso, p.ceniza, p.carmesi, p.arterial, p.enlace, p.marcador
+        p.coagulo, p.seleccion, p.hallazgo, p.correcto, p.callout_bg_tip, p.sangre_brillo, p.sangre_fresca, p.sangre_vena,
+    ] { if c >> 8 == color >> 8 { return true } }
+    false
+}
+
+priv fn lit_view(d: bemd_core.Document, light: bool) -> View {
+    let v = View.new(1400.0, 1600.0, 1.0)
+    v.set_light(light)
+    v.set_index(true)
+    v.set_selection(2, 5)
+    v.set_error("Aviso de prueba")
+    v
+}
+
+test "cambiar de tema recompone todo, y nada se queda con los colores de antes" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes(THEME_SAMPLE)
+        let v = lit_view(d, false)
+        assert !v.is_light()
+        v.render(d, 5, "")
+        let dark = v.draws.clone()
+        v.set_light(true)
+        assert v.is_light()
+        v.render(d, 5, "")
+        assert v.draws.len() == dark.len()
+        for i in 0..dark.len() {
+            // Las letras no llevan color: están en su franja.
+            assert v.draws[i].x == dark[i].x && v.draws[i].y == dark[i].y && v.draws[i].w == dark[i].w && v.draws[i].h == dark[i].h
+            if v.draws[i].page == -1 { assert !only_dark(v.draws[i].color) }
+        }
+        // La gota de «sin guardar» se dibuja con rectángulos: su etiqueta no se pinta nunca.
+        for l in v.bars { if l.strip.is_some() { assert !only_dark(l.para.color) } }
+        for l in v.words { assert !only_dark(l.para.color) }
+        for l in v.titles { assert !only_dark(l.para.color) }
+        for l in v.captions { assert !only_dark(l.para.color) }
+        assert v.titles.len() == 1 && v.captions.len() == 1 && v.words.len() > 0
+        assert v.gutter.para.color == LIGHT.marcador && v.digits.para.color == LIGHT.carmesi && v.figures.para.color == LIGHT.ceniza
+
+        // De vuelta, lo mismo que al principio.
+        v.set_light(false)
+        v.render(d, 5, "")
+        for i in 0..dark.len() { assert v.draws[i].color == dark[i].color }
+    }
+}
+
+test "el tema llega a los paneles y pasa al documento siguiente" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes(THEME_SAMPLE)
+        for panel in 0..3u32 {
+            let v = lit_view(d, true)
+            match panel {
+                0 => { v.open_unified(d, [], []) }
+                1 => { v.help.toggle() }
+                _ => { v.set_mode(.Split) }
+            }
+            v.render(d, 5, "")
+            for x in v.draws { if x.page == -1 { assert !only_dark(x.color) } }
+            let next = View.new(1400.0, 1600.0, 1.0)
+            next.copy_prefs(v)
+            assert next.is_light()
+        }
+    }
+}
+
+test "poner el tema que ya hay no repinta nada" {
+    provide { GridShaper, NoPainter } {
+        let d = bemd_core.Document.from_bytes("# Uno\n\nDos.\n")
+        let v = View.new(1400.0, 900.0, 1.0)
+        v.render(d, 2, "")
+        let strip = v.groups[1].leaves[0].strips[0]
+        v.set_light(false)
+        assert strip is .Some(s) && v.atlas.holds(s) && !v.groups[1].leaves[0].dirty
+        v.set_light(true)
+        assert v.groups[1].leaves[0].dirty
+    }
+}

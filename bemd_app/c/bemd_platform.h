@@ -44,6 +44,7 @@ enum {
     BP_EV_DIALOG_FOLDER, /* carpeta elegida; lo demás, como BP_EV_DIALOG_OPEN */
     BP_EV_DIR_CHANGED, /* apareció, desapareció o cambió de nombre algo en la carpeta vigilada */
     BP_EV_MOUSE_RIGHT, /* se pulsó el botón derecho; soltarlo no avisa */
+    BP_EV_THEME_CHANGED, /* puede haber cambiado lo que da bp_system_theme */
 };
 
 /* BpEvent.key: ASCII en minúscula para letras; estas constantes para el resto */
@@ -135,7 +136,7 @@ void bp_follow_pointer(uint32_t on);
 uint32_t bp_event_text(uint8_t *out, size_t cap);
 void bp_text_area(float x, float y, float h);
 /* Encola en SDL un evento sintético, para pruebas y medidas: recorre la traducción real.
- * Admite teclas, texto, composición, archivo arrastrado, diálogos y cambio de archivo o de carpeta. También el
+ * Admite teclas, texto, composición, archivo arrastrado, diálogos y cambio de archivo, de carpeta o de tema. También el
  * botón derecho y el movimiento del ratón, con la posición en key: x en los 16 bits bajos, y en los altos.
  * Hay que leerlo antes de encolar otros 16. */
 void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, size_t len);
@@ -175,6 +176,15 @@ void bp_unwatch_file(void);
  * Comparte hilo con bp_watch_file. 0 si fue bien. */
 int32_t bp_watch_dir(const uint8_t *path, size_t len);
 void bp_unwatch_dir(void);
+
+/* Busca el tema de Omarchy en la carpeta personal `home` y sustituye a la búsqueda anterior. Si lo hay, avisa con
+ * BP_EV_THEME_CHANGED cuando pasa de claro a oscuro o al revés; un cambio de tema tarda unos 60 ms en contarse.
+ * Que no haya Omarchy no es un fallo: entonces solo avisa SDL. Vacía, deja de buscarlo.
+ * Comparte hilo con bp_watch_file. 0 si fue bien. */
+int32_t bp_watch_theme(const uint8_t *home, size_t len);
+/* 1 si el tema del sistema es claro, 0 si es oscuro o no se sabe. Manda Omarchy, si bp_watch_theme lo encontró; si
+ * no, lo que diga SDL. */
+int32_t bp_system_theme(void);
 
 void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs, size_t nruns,
               const BpPara *para, BpExtent *out);

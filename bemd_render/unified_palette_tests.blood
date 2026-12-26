@@ -51,14 +51,17 @@ test "filtra por aproximación, sin mayúsculas ni acentos" {
 test "con > salen los comandos, todos y con su atajo" {
     let p = loaded_palette()
     p.open_commands()
-    assert p.query() == ">" && p.len() == 18
+    assert p.query() == ">" && p.len() == 21
     assert p.entry(0) == .Some(.Command { label: "Abrir archivo", shortcut: "Ctrl+P", id: CommandId.OpenFile })
     assert p.entry(17) == .Some(.Command { label: "Activar/Desactivar efectos de sangre", shortcut: "", id: CommandId.ToggleBloodFx })
+    assert p.entry(18) == .Some(.Command { label: "Tema: Automático", shortcut: "", id: CommandId.ThemeAuto })
+    assert p.entry(19) == .Some(.Command { label: "Tema: Oscuro (Blood)", shortcut: "", id: CommandId.ThemeDark })
+    assert p.entry(20) == .Some(.Command { label: "Tema: Claro (Pergamino)", shortcut: "", id: CommandId.ThemeLight })
     let ids: Set<str> = Set.new()
     for i in 0..p.len() {
         if p.entry(i) is .Some(.Command { id, .. }) { assert ids.insert("${id}") }
     }
-    assert ids.len() == 18
+    assert ids.len() == 21
     for (query, first) in [(">zen", "Modo Zen"), ("> guardar como", "Guardar como"), (">carpeta", "Abrir carpeta"), (">SANGRE", "Activar/Desactivar efectos de sangre")] {
         p.set_query(query)
         assert p.len() > 0 && listing(p).starts_with(first)
@@ -79,7 +82,7 @@ test "el prefijo cambia de lista al escribirlo y al borrarlo" {
     let p = loaded_palette()
     p.open_files()
     p.set_query(">")
-    assert p.len() == 18
+    assert p.len() == 21
     p.set_query("#")
     assert p.len() == 4
     p.set_query("")
@@ -170,8 +173,8 @@ test "con muchos resultados solo se ven diez y la activa siempre se ve" {
     assert label_text(p.paint, 1) == "Abrir archivo"
     let _ = p.key(.Up)
     redraw(mut p)
-    assert p.selected == 17
-    assert label_text(p.paint, 1) == "Modo Vista Viva"
+    assert p.selected == 20
+    assert label_text(p.paint, 1) == "Modo Zen"
     let bar = painted(p.paint, ARTERIAL)
     assert bar.len() == 1 && bar[0].y + bar[0].h <= p.area.y + p.area.h
 }
@@ -188,8 +191,8 @@ test "un clic elige la fila, y fuera de la paleta la cierra" {
     p.open_commands()
     let _ = p.key(.Up)
     redraw(mut p)
-    // La primera fila visible es la novena.
-    assert p.hit_click(600.0, 102.0) == .RunCommand(.ModeLive)
+    // La primera fila visible es la duodécima.
+    assert p.hit_click(600.0, 102.0) == .RunCommand(.ToggleZen)
 
     p.open_files()
     redraw(mut p)

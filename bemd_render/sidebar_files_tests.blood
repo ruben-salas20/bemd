@@ -146,7 +146,7 @@ test "la pregunta de un nombre va bajo la carpeta, empuja la lista y se quita si
     // El campo es la primera etiqueta aunque esté vacío: detrás de ella va el cursor.
     let t = s.paint.labels()
     assert label_text(s.paint, 0) == "" && t[0].align == .Tail && label_text(s.paint, 1) == "Nuevo archivo" && label_text(s.paint, 2) == "Enter · Esc"
-    assert ov_is_box(t[0].caret(.None, 1.0), ARTERIAL, 34.0, 173.0, 2.0, 20.0)
+    assert ov_is_box(t[0].caret(.None, 1.0, DARK), ARTERIAL, 34.0, 173.0, 2.0, 20.0)
     // Una tarjeta con el campo dentro.
     let card = painted(s.paint, COAGULO)
     assert card.len() == 1 && ov_is_box(card[0], COAGULO, 12.0, 127.0, 275.0, 112.0)

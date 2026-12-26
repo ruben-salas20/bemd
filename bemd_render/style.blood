@@ -25,7 +25,8 @@ pub struct Para {
     pub line: f32
     /// Ancho de la columna; 0 = sin salto de línea.
     pub width: f32 = 0.0
-    pub color: u32 = HUESO
+    /// Sin valor por defecto: un color olvidado saldría oscuro sobre oscuro en uno de los dos temas.
+    pub color: u32
     pub flags: u32 = 0
     pub spacing: f32 = 0.0
 }
@@ -75,14 +76,14 @@ pub struct BlockStyle {
 }
 
 /// La tabla 2.2 del diseño, en píxeles lógicos.
-pub fn block_style(kind: bemd_core.BlockKind) -> BlockStyle {
-    let body = Para { font: SERIF, size: 18.0, line: 30.0 }
-    let code = Para { font: MONO, size: 14.5, line: 22.0, color: CODIGO }
+pub fn block_style(kind: bemd_core.BlockKind, pal: Palette) -> BlockStyle {
+    let body = Para { font: SERIF, size: 18.0, line: 30.0, color: pal.hueso }
+    let code = Para { font: MONO, size: 14.5, line: 22.0, color: pal.codigo }
     match kind {
-        .Heading { level } => heading_style(level)
+        .Heading { level } => heading_style(level, pal)
         .Quote => BlockStyle {
-            para: Para { flags: ITALIC, color: HUESO_MEDIO, ..body }
-            before: 4.0, after: 22.0, indent: 26.0, decor: .Bar(CARMESI), keep_breaks: true
+            para: Para { flags: ITALIC, color: pal.hueso_medio, ..body }
+            before: 4.0, after: 22.0, indent: 26.0, decor: .Bar(pal.carmesi), keep_breaks: true
         }
         .Callout { tone } => BlockStyle {
             para: body
@@ -92,33 +93,33 @@ pub fn block_style(kind: bemd_core.BlockKind) -> BlockStyle {
         .List => BlockStyle { para: body, before: 0.0, after: 18.0, gap: 4.0, indent: 32.0, keep_breaks: true }
         .Code => BlockStyle { para: code, before: 18.0, after: 34.0, decor: .Panel, inline: false, keep_breaks: true }
         .Frontmatter => BlockStyle {
-            para: Para { color: HUESO_MEDIO, ..code }
+            para: Para { color: pal.hueso_medio, ..code }
             before: 0.0, after: 44.0, decor: .Panel, inline: false, keep_breaks: true
         }
         // Solo mientras se edita: con el cursor fuera la dibuja `TableLayout`.
         // Con el margen del título de encima, caben los botones de la tabla sin taparlo.
         .Table => BlockStyle { para: code, before: 20.0, after: 26.0, inline: false, keep_breaks: true }
         .Html | .Reference => BlockStyle {
-            para: Para { color: CENIZA, ..code }
+            para: Para { color: pal.ceniza, ..code }
             before: 8.0, after: 26.0, inline: false, keep_breaks: true
         }
-        .Rule => BlockStyle { para: Para { color: MARCADOR, ..code }, before: 14.0, after: 32.0, decor: .Divider, inline: false }
+        .Rule => BlockStyle { para: Para { color: pal.marcador, ..code }, before: 14.0, after: 32.0, decor: .Divider, inline: false }
         .Blank | .Paragraph => BlockStyle { para: body, before: 0.0, after: 18.0 }
     }
 }
 
-priv fn heading_style(level: u8) -> BlockStyle {
+priv fn heading_style(level: u8, pal: Palette) -> BlockStyle {
     match level {
         1 => BlockStyle {
-            para: Para { font: DISPLAY, size: 46.0, line: 54.0, color: HUESO_VIVO, flags: BOLD }
+            para: Para { font: DISPLAY, size: 46.0, line: 54.0, color: pal.hueso_vivo, flags: BOLD }
             before: 0.0, after: 36.0, decor: .TitleRule
         }
-        2 => BlockStyle { para: Para { font: DISPLAY, size: 30.0, line: 40.0, flags: BOLD }, before: 34.0, after: 12.0 }
-        3 => BlockStyle { para: Para { font: DISPLAY, size: 24.0, line: 34.0, flags: BOLD }, before: 28.0, after: 10.0 }
-        4 => BlockStyle { para: Para { font: SERIF, size: 20.0, line: 30.0, flags: BOLD }, before: 24.0, after: 8.0 }
-        5 => BlockStyle { para: Para { font: SERIF, size: 18.0, line: 30.0, flags: BOLD | ITALIC }, before: 20.0, after: 6.0 }
+        2 => BlockStyle { para: Para { font: DISPLAY, size: 30.0, line: 40.0, color: pal.hueso, flags: BOLD }, before: 34.0, after: 12.0 }
+        3 => BlockStyle { para: Para { font: DISPLAY, size: 24.0, line: 34.0, color: pal.hueso, flags: BOLD }, before: 28.0, after: 10.0 }
+        4 => BlockStyle { para: Para { font: SERIF, size: 20.0, line: 30.0, color: pal.hueso, flags: BOLD }, before: 24.0, after: 8.0 }
+        5 => BlockStyle { para: Para { font: SERIF, size: 18.0, line: 30.0, color: pal.hueso, flags: BOLD | ITALIC }, before: 20.0, after: 6.0 }
         _ => BlockStyle {
-            para: Para { font: SANS, size: 13.0, line: 20.0, color: CENIZA, flags: BOLD, spacing: 0.9 }
+            para: Para { font: SANS, size: 13.0, line: 20.0, color: pal.ceniza, flags: BOLD, spacing: 0.9 }
             before: 20.0, after: 6.0
         }
     }
@@ -129,29 +130,29 @@ pub fn Para.scaled(p: Para, scale: f32, width: f32) -> Para {
     Para { size: p.size * scale, line: std.f32.round(p.line * scale), width, spacing: p.spacing * scale, ..p }
 }
 
-pub fn plain_run(para: Para, from: u64, to: u64, color: u32) -> Run {
-    Run { from: from.to_u32(), to: to.to_u32(), font: para.font, size: para.size, color, flags: para.flags, line_color: COAGULO }
+pub fn plain_run(para: Para, from: u64, to: u64, color: u32, pal: Palette) -> Run {
+    Run { from: from.to_u32(), to: to.to_u32(), font: para.font, size: para.size, color, flags: para.flags, line_color: pal.coagulo }
 }
 
 /// Traduce los tramos de `bemd_core` a tramos con fuente y color. `para` ya va escalado.
-pub fn inline_runs(para: Para, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Run>) {
+pub fn inline_runs(para: Para, spans: Vec<bemd_core.InlineSpan>, pal: Palette, mut out: Vec<Run>) {
     for s in spans {
-        let r = plain_run(para, s.start.to_u64(), s.end.to_u64(), para.color)
+        let r = plain_run(para, s.start.to_u64(), s.end.to_u64(), para.color, pal)
         if (s.style & bemd_core.STRONG) != 0 { r.flags |= BOLD }
         if (s.style & bemd_core.EMPHASIS) != 0 { r.flags = r.flags ^ ITALIC }
         if (s.style & bemd_core.STRIKE) != 0 { r.flags |= STRIKEOUT }
         if (s.style & bemd_core.LINK) != 0 {
-            r.color = ENLACE
+            r.color = pal.enlace
             r.flags |= UNDERLINE
         }
         if (s.style & bemd_core.CODE) != 0 {
             r.font = MONO
             r.size = para.size * 0.85
-            r.color = CODIGO_EN_LINEA
+            r.color = pal.codigo_en_linea
             r.flags = r.flags & ~(BOLD | ITALIC)
         }
         if (s.style & bemd_core.MARKER) != 0 {
-            r.color = MARCADOR
+            r.color = pal.marcador
             r.flags = r.flags & ~(UNDERLINE | STRIKEOUT)
         }
         out.push(r)
@@ -160,7 +161,7 @@ pub fn inline_runs(para: Para, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Ru
 
 /// Colorea lo que depende del bloque: etiqueta del callout, `>` de las citas anidadas,
 /// vallas y claves YAML. `opens` dice que la hoja abre el bloque.
-pub fn line_runs(kind: bemd_core.BlockKind, para: Para, text: [u8], opens: bool, mut out: Vec<Run>) {
+pub fn line_runs(kind: bemd_core.BlockKind, para: Para, text: [u8], opens: bool, pal: Palette, mut out: Vec<Run>) {
     let at: u64 = 0
     // Columna de la clave cuyo valor sigue en las líneas de debajo (`clave: >`).
     let folded: Option<u64> = .None
@@ -170,17 +171,17 @@ pub fn line_runs(kind: bemd_core.BlockKind, para: Para, text: [u8], opens: bool,
         match kind {
             .Quote | .Callout { .. } => {
                 if start == 0 && opens && kind is .Callout { tone } {
-                    out.push(Run { flags: BOLD, ..plain_run(para, start, end, callout_color(tone)) })
+                    out.push(Run { flags: BOLD, ..plain_run(para, start, end, pal.callout_color(tone), pal) })
                     continue
                 }
                 // El primer `>` está oculto; los de una cita anidada, no.
                 let i = start
                 while i < end && (text[i] == '>' || text[i] == ' ') { i += 1 }
-                if i > start { out.push(plain_run(para, start, i, MARCADOR)) }
+                if i > start { out.push(plain_run(para, start, i, pal.marcador, pal)) }
             }
             .Frontmatter => {
                 if end - start >= 3 && text[start] == '-' && text[start + 1] == '-' {
-                    out.push(plain_run(para, start, end, MARCADOR))
+                    out.push(plain_run(para, start, end, pal.marcador, pal))
                     continue
                 }
                 let key = skip_spaces(text, start, end)
@@ -192,14 +193,14 @@ pub fn line_runs(kind: bemd_core.BlockKind, para: Para, text: [u8], opens: bool,
                 }
                 let colon = key_end(text, key, end)
                 if colon == key { continue }
-                out.push(plain_run(para, key, colon, CLAVE_YAML))
+                out.push(plain_run(para, key, colon, pal.clave_yaml, pal))
                 let value = skip_spaces(text, colon + 1, end)
                 if value < end && (text[value] == '>' || text[value] == '|') { folded = .Some(key - start) }
             }
             .Code => {
                 let i = skip_spaces(text, start, end)
                 if i + 3 <= end && (text[i] == '`' || text[i] == '~') && text[i + 1] == text[i] && text[i + 2] == text[i] {
-                    out.push(plain_run(para, start, end, MARCADOR))
+                    out.push(plain_run(para, start, end, pal.marcador, pal))
                 }
             }
             _ => { return }

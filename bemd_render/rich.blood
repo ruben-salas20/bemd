@@ -6,25 +6,25 @@ namespace bemd_render
 
 // ---- Código ----
 
-pub fn syntax_color(tone: bemd_core.SyntaxTone) -> u32 {
+pub fn syntax_color(tone: bemd_core.SyntaxTone, pal: Palette) -> u32 {
     match tone {
-        .Plain => CODIGO
-        .Keyword => TONO_PALABRA_CLAVE
-        .TypeConst => TONO_TIPO
-        .String => TONO_CADENA
-        .Number => TONO_NUMERO
-        .Function => TONO_FUNCION
-        .Comment => TONO_COMENTARIO
-        .Added => TONO_ANADIDO
-        .Removed => TONO_QUITADO
+        .Plain => pal.codigo
+        .Keyword => pal.tono_palabra_clave
+        .TypeConst => pal.tono_tipo
+        .String => pal.tono_cadena
+        .Number => pal.tono_numero
+        .Function => pal.tono_funcion
+        .Comment => pal.tono_comentario
+        .Added => pal.tono_anadido
+        .Removed => pal.tono_quitado
     }
 }
 
 /// Lo que no cubre ningún tramo se queda en el color de `para`: el del código o, en el
 /// frontmatter, el de los valores.
-pub fn syntax_runs(para: Para, spans: Vec<bemd_core.SyntaxSpan>, mut out: Vec<Run>) {
+pub fn syntax_runs(para: Para, spans: Vec<bemd_core.SyntaxSpan>, pal: Palette, mut out: Vec<Run>) {
     for s in spans {
-        let r = plain_run(para, s.start.to_u64(), s.end.to_u64(), if s.marker { MARCADOR } else { syntax_color(s.tone) })
+        let r = plain_run(para, s.start.to_u64(), s.end.to_u64(), if s.marker { pal.marcador } else { syntax_color(s.tone, pal) }, pal)
         if s.tone == .Comment { r.flags |= ITALIC }
         out.push(r)
     }
@@ -48,8 +48,8 @@ pub struct FootnoteSpan {
 }
 
 /// La definición de una nota: más pequeña que el cuerpo.
-pub fn footnote_style() -> BlockStyle {
-    BlockStyle { para: Para { font: SERIF, size: 14.0, line: 22.0 }, before: 4.0, after: 4.0 }
+pub fn footnote_style(pal: Palette) -> BlockStyle {
+    BlockStyle { para: Para { font: SERIF, size: 14.0, line: 22.0, color: pal.hueso }, before: 4.0, after: 4.0 }
 }
 
 /// La definición que abre `text`, con hasta tres espacios delante. `bemd_core` la da como párrafo o
@@ -112,12 +112,12 @@ pub fn mark_footnotes(notes: Vec<FootnoteSpan>, mut spans: Vec<bemd_core.InlineS
 }
 
 /// Como `inline_runs`, con los identificadores de nota en superíndice y sin subrayar.
-pub fn rich_runs(para: Para, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Run>) {
+pub fn rich_runs(para: Para, spans: Vec<bemd_core.InlineSpan>, pal: Palette, mut out: Vec<Run>) {
     let base = out.len()
-    inline_runs(para, spans, mut out)
+    inline_runs(para, spans, pal, mut out)
     for i in 0..spans.len() {
         if (spans[i].style & FOOTNOTE) == 0 { continue }
-        let r = plain_run(para, spans[i].start.to_u64(), spans[i].end.to_u64(), ENLACE)
+        let r = plain_run(para, spans[i].start.to_u64(), spans[i].end.to_u64(), pal.enlace, pal)
         out[base + i] = Run { size: para.size * 0.7, flags: r.flags | SUPERSCRIPT, ..r }
     }
 }
@@ -173,7 +173,7 @@ pub fn task_checkboxes(list: [u8], mut out: Vec<TaskCheckbox>) {
 pub fn TaskCheckbox.toggled(t: TaskCheckbox) -> u8 { if t.checked { ' ' } else { 'x' } }
 
 /// El estilo del texto de la tarea.
-pub fn TaskCheckbox.para(t: TaskCheckbox, para: Para) -> Para { if t.checked { Para { color: CENIZA, ..para } } else { para } }
+pub fn TaskCheckbox.para(t: TaskCheckbox, para: Para, pal: Palette) -> Para { if t.checked { Para { color: pal.ceniza, ..para } } else { para } }
 
 /// Una casilla en pantalla.
 @derive(Copy)
@@ -195,7 +195,7 @@ pub fn PlacedCheckbox.hit_checkbox(p: PlacedCheckbox, x: f32, y: f32) -> bool {
 }
 
 /// Vacía, solo el borde; hecha, llena y con la marca.
-pub fn PlacedCheckbox.emit(p: PlacedCheckbox, mut out: Vec<Draw>) {
+pub fn PlacedCheckbox.emit(p: PlacedCheckbox, pal: Palette, mut out: Vec<Draw>) {
     let r = p.rect
     let k = r.w / CHECKBOX
     let side = r.w.to_u32()
@@ -210,11 +210,11 @@ pub fn PlacedCheckbox.emit(p: PlacedCheckbox, mut out: Vec<Draw>) {
         let y = r.y + row.to_f32()
         let h = (end - row).to_f32()
         if inner * 2 >= side {
-            out.push(Draw { color: CARMESI, x: r.x + outer.to_f32(), y, w: (side - outer * 2).to_f32(), h })
+            out.push(Draw { color: pal.carmesi, x: r.x + outer.to_f32(), y, w: (side - outer * 2).to_f32(), h })
         } else {
             let w = (inner - outer).to_f32()
-            out.push(Draw { color: CARMESI, x: r.x + outer.to_f32(), y, w, h })
-            out.push(Draw { color: CARMESI, x: r.x + (side - inner).to_f32(), y, w, h })
+            out.push(Draw { color: pal.carmesi, x: r.x + outer.to_f32(), y, w, h })
+            out.push(Draw { color: pal.carmesi, x: r.x + (side - inner).to_f32(), y, w, h })
         }
         row = end
     }
@@ -226,7 +226,7 @@ pub fn PlacedCheckbox.emit(p: PlacedCheckbox, mut out: Vec<Draw>) {
     while from < to {
         let x = (from + 0.5) / k
         let mid = if x < 6.0 { 7.0 + (x - 3.0) } else { 10.0 - (x - 6.0) * 1.2 }
-        out.push(Draw { color: HUESO_VIVO, x: r.x + from, y: r.y + std.f32.round(mid * k - thick / 2.0), w: 1.0, h: thick })
+        out.push(Draw { color: pal.sobre_carmesi, x: r.x + from, y: r.y + std.f32.round(mid * k - thick / 2.0), w: 1.0, h: thick })
         from += 1.0
     }
 }
@@ -455,6 +455,8 @@ priv struct CellText {
     starts: Vec<u32>
     /// Por línea, lo que la separa de la izquierda de su columna.
     shifts: Vec<f32>
+    /// La de toda la tabla.
+    pal: Palette = DARK
     /// Cómo se leyó.
     look: Look
     /// La composición en curso, dentro de `text`.
@@ -472,6 +474,9 @@ pub fn TableLayout.new() -> TableLayout {
         }
     }
 }
+
+/// Los colores del próximo `layout` y de lo que se dibuje después.
+pub fn TableLayout.set_palette(mut t: TableLayout, pal: Palette) { t.cell.pal = pal }
 
 pub fn TableLayout.columns(t: TableLayout) -> u64 { t.aligns.len() }
 pub fn TableLayout.rows(t: TableLayout) -> u64 { if t.aligns.len() == 0 { 0 } else { t.cells.len() / t.aligns.len() } }
@@ -570,8 +575,8 @@ pub fn TableCell.copy_into(c: TableCell, text: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// El estilo de la cabecera y el de las demás filas.
-pub fn table_para(header: bool) -> Para {
-    if header { Para { font: SANS, size: 12.5, line: 26.0, flags: BOLD } } else { Para { font: SERIF, size: 16.0, line: 26.0 } }
+pub fn table_para(header: bool, pal: Palette) -> Para {
+    if header { Para { font: SANS, size: 12.5, line: 26.0, color: pal.hueso, flags: BOLD } } else { Para { font: SERIF, size: 16.0, line: 26.0, color: pal.hueso } }
 }
 
 /// Lo que separa el texto de una fila de sus bordes, arriba y abajo.
@@ -633,13 +638,14 @@ priv fn map_cell(mut c: CellText, source: [u8], cell: TableCell) -> TextMap {
 
 /// Compone una celda en `SLOT_LEAF`. `width` 0 no parte líneas.
 priv fn CellText.shape(mut c: CellText, source: [u8], cell: TableCell, look: Look, preedit: [u8], header: bool, scale: f32, width: f32) -> Extent needs { Shaper } {
-    let para = table_para(header).scaled(scale, width)
+    let pal = c.pal
+    let para = table_para(header, pal).scaled(scale, width)
     read_cell(mut c, source, cell, look, preedit)
     c.runs.clear()
-    rich_runs(para, c.spans, mut c.runs)
+    rich_runs(para, c.spans, pal, mut c.runs)
     if c.extra_len > 0 {
-        let r = plain_run(para, c.extra_at, c.extra_at + c.extra_len, HUESO_VIVO)
-        c.runs.push(Run { flags: r.flags | UNDERLINE, line_color: ARTERIAL, ..r })
+        let r = plain_run(para, c.extra_at, c.extra_at + c.extra_len, pal.hueso_vivo, pal)
+        c.runs.push(Run { flags: r.flags | UNDERLINE, line_color: pal.arterial, ..r })
     }
     Shaper.shape(SLOT_LEAF, c.text, c.runs, para)
 }
@@ -685,6 +691,7 @@ priv fn CellText.fit(mut c: CellText, source: [u8], cell: TableCell, look: Look,
 /// leyó `parse`. Compone cada celda una vez, y otra si no cabe en su columna. La celda de `set_focus`
 /// se mide con lo que enseña.
 pub fn TableLayout.layout(mut t: TableLayout, source: [u8], width: f32, scale: f32) needs { Shaper } {
+    let pal = t.cell.pal
     t.scale = scale
     t.lefts.clear()
     t.widths.clear()
@@ -715,7 +722,7 @@ pub fn TableLayout.layout(mut t: TableLayout, source: [u8], width: f32, scale: f
         t.tops.push(y)
         let header = row == 0
         let pad = std.f32.round(table_pad(header) * scale)
-        let line = std.f32.round(table_para(header).line * scale)
+        let line = std.f32.round(table_para(header, pal).line * scale)
         let height = line
         for k in 0..columns {
             let i = row * columns + k
@@ -835,6 +842,7 @@ pub fn TableLayout.emit(t: TableLayout, x: f32, y: f32, mut out: Vec<Draw>) {
 
 /// Lo mismo de una sola fila, colocada en `(x, y)`.
 pub fn TableLayout.emit_row(t: TableLayout, row: u64, x: f32, y: f32, mut out: Vec<Draw>) {
+    let pal = t.cell.pal
     let k = t.scale
     let thick = std.num.max(std.f32.round(k), 1.0)
     let top = t.tops[row]
@@ -846,11 +854,11 @@ pub fn TableLayout.emit_row(t: TableLayout, row: u64, x: f32, y: f32, mut out: V
         let side = std.f32.round(t.gap / 2.0)
         let column = t.focus.index % t.columns()
         box = Rect { x: x + t.lefts[column] - side, y, w: t.widths[column] + side * 2.0, h: end - top }
-        out.push(Draw { color: SUPERFICIE, x: box.x, y: box.y, w: box.w, h: box.h })
+        out.push(Draw { color: pal.superficie, x: box.x, y: box.y, w: box.w, h: box.h })
     }
     // Debajo de la cabecera y entre filas; la última no lleva.
     if row == 0 || row + 1 < t.rows() {
-        out.push(Draw { color: if row == 0 { COAGULO } else { LINEA }, x, y: y + end - top - thick, w: t.width(), h: thick })
+        out.push(Draw { color: if row == 0 { pal.coagulo_acento } else { pal.linea }, x, y: y + end - top - thick, w: t.width(), h: thick })
     }
     // Están por filas: así dibujar una fila no recorre los de toda la tabla.
     let first = t.fills.view_of().partition_point({ f => f.y < top })
@@ -858,15 +866,15 @@ pub fn TableLayout.emit_row(t: TableLayout, row: u64, x: f32, y: f32, mut out: V
         let f = t.fills[i]
         if f.y >= end { break }
         out.push(Draw {
-            color: SUPERFICIE_ALTA, x: std.f32.round(x + f.x - 3.0 * k), y: std.f32.round(y + f.y - top + 4.0 * k)
+            color: pal.superficie_alta, x: std.f32.round(x + f.x - 3.0 * k), y: std.f32.round(y + f.y - top + 4.0 * k)
             w: std.f32.round(f.w + 6.0 * k), h: std.f32.round(f.h - 7.0 * k)
         })
     }
     if !lit { return }
-    out.push(Draw { color: COAGULO, x: box.x, y: box.y, w: box.w, h: thick })
-    out.push(Draw { color: COAGULO, x: box.x, y: box.y + box.h - thick, w: box.w, h: thick })
-    out.push(Draw { color: COAGULO, x: box.x, y: box.y + thick, w: thick, h: box.h - thick * 2.0 })
-    out.push(Draw { color: COAGULO, x: box.x + box.w - thick, y: box.y + thick, w: thick, h: box.h - thick * 2.0 })
+    out.push(Draw { color: pal.coagulo_acento, x: box.x, y: box.y, w: box.w, h: thick })
+    out.push(Draw { color: pal.coagulo_acento, x: box.x, y: box.y + box.h - thick, w: box.w, h: thick })
+    out.push(Draw { color: pal.coagulo_acento, x: box.x, y: box.y + thick, w: thick, h: box.h - thick * 2.0 })
+    out.push(Draw { color: pal.coagulo_acento, x: box.x + box.w - thick, y: box.y + thick, w: thick, h: box.h - thick * 2.0 })
 }
 
 /// Huella de lo que se pinta en una fila. Nunca es 0.
@@ -898,7 +906,7 @@ priv fn TableLayout.shape_cell(mut t: TableLayout, source: [u8], row: u64, colum
 }
 
 priv fn TableLayout.pad(t: TableLayout, row: u64) -> f32 { std.f32.round(table_pad(row == 0) * t.scale) }
-priv fn TableLayout.line(t: TableLayout, row: u64) -> f32 { std.f32.round(table_para(row == 0).line * t.scale) }
+priv fn TableLayout.line(t: TableLayout, row: u64) -> f32 { std.f32.round(table_para(row == 0, t.cell.pal).line * t.scale) }
 
 /// Línea de la celda recién compuesta que hay a la altura `y` de su texto.
 priv fn TableLayout.line_at(t: TableLayout, row: u64, y: f32) -> u64 {
@@ -969,10 +977,11 @@ pub fn TableLayout.push_plain(mut t: TableLayout, source: [u8], row: u64, from: 
 /// Pinta el texto de una fila en una franja del atlas de `row_height` de alto y `width` de ancho, la
 /// del atlas. Se dibuja `PAD` a la izquierda de la tabla, como las demás franjas. Usa `SLOT_LEAF`.
 pub fn TableLayout.paint_row(mut t: TableLayout, source: [u8], row: u64, page: u32, y: u32, width: u32) needs { Shaper, Painter } {
+    let pal = t.cell.pal
     let header = row == 0
     let pad = std.f32.round(PAD * t.scale)
     let inset = std.f32.round(table_pad(header) * t.scale).to_u32()
-    let line = std.f32.round(table_para(header).line * t.scale).to_u32()
+    let line = std.f32.round(table_para(header, pal).line * t.scale).to_u32()
     let height = t.row_height(row).to_u32()
     let columns = t.columns()
     for k in 0..columns {
@@ -1366,18 +1375,19 @@ priv fn TableLayout.can(t: TableLayout, action: TableAction) -> bool {
 /// Añade los cuatro botones, si la tabla tiene el cursor y ya pasó por `layout`. `(ox, oy)` es la esquina
 /// de la tabla; ocupan los 26 píxeles lógicos de encima. El que ahora no haría nada va en ceniza.
 pub fn TableLayout.action_bar_emit(t: TableLayout, ox: f32, oy: f32, mut draws: Vec<Draw>, mut labels: Vec<OverlayLabel>) {
+    let pal = t.cell.pal
     if !t.focus.on || t.tops.len() == 0 { return }
     let b = hairline(t.scale)
     let pad = std.f32.round(ACTION_PAD * t.scale)
     for i in 0..ACTION_BUTTONS.len() {
         let r = t.action_rect(i)
         let box = Rect { x: ox + r.x, y: oy + r.y, ..r }
-        draws.push(filled(box, COAGULO))
-        draws.push(filled(Rect { x: box.x + b, y: box.y + b, w: box.w - 2.0 * b, h: box.h - 2.0 * b }, SUPERFICIE))
+        draws.push(filled(box, pal.coagulo))
+        draws.push(filled(Rect { x: box.x + b, y: box.y + b, w: box.w - 2.0 * b, h: box.h - 2.0 * b }, pal.superficie))
         let text = std.bytes.Bytes.new()
         text.push_str(ACTION_BUTTONS[i].text)
         labels.push(OverlayLabel {
-            text, para: ui_para(11.0, if t.can(ACTION_BUTTONS[i].action) { HUESO } else { CENIZA }), align: .Start
+            text, para: ui_para(11.0, if t.can(ACTION_BUTTONS[i].action) { pal.hueso } else { pal.ceniza }), align: .Start
             band: Rect { x: box.x + pad, w: box.w - 2.0 * pad, ..box }, clip: box
         })
     }
