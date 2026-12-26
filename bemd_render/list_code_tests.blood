@@ -1,0 +1,244 @@
+/// Bloques de código con vallas dentro de un elemento de lista: el reparto en hojas, la caja, los colores y
+/// lo que cambia al entrar con el cursor.
+namespace bemd_render
+
+/// El caso de verdad: una tabla literal y un ejemplo en Go dentro del paso 4.
+const INTERVIEW: str = "4. **Prepara**, si la hay:\n\n   ```\n   | # | Enlace |\n   |---|---|\n   ```\n\n   También en Go:\n\n   ```go\n   func hola() string { return \"sangre\" }\n   ```\n\n5. Otro paso\n\nFin"
+
+test "un bloque de código con sangría va en sus propias hojas, sin repetir la marca del elemento" {
+    for (text, want) in [
+        ("4. uno\n\n   ```\n   | # |\n   |---|\n   ```\n\n   sigue\n\n5. dos\n", "4.1 uno¦·1 ```\n   | # |\n   |---|\n   ```¦·1 sigue¦5.1 dos")
+        ("- uno\n  ```blood\n  fn x\n  ```\n- dos\n", "-1 uno¦·1 ```blood\n  fn x\n  ```¦-1 dos")
+        // Dentro de la valla todo es literal: otra valla, una marca de lista o una línea vacía.
+        ("- uno\n\n  ~~~go\n  ```\n  - a\n\n  1. b\n  ~~~~\n  sigue\n", "-1 uno¦·1 ~~~go\n  ```\n  - a\n\n  1. b\n  ~~~~¦·1 sigue")
+        ("- uno\n  ````\n  ```\n  ````\n", "-1 uno¦·1 ````\n  ```\n  ````")
+        // En una sublista, y en el elemento de fuera después de ella.
+        ("- a\n  - b\n\n    ```\n    x\n    ```\n\n  c\n", "-1 a¦-2 b¦·2 ```\n    x\n    ```¦·1 c")
+        ("- a\n  - b\n  ```\n  x\n  ```\n  - c\n", "-1 a¦-2 b¦·1 ```\n  x\n  ```¦-2 c")
+        // Dos bloques seguidos no se juntan. Sin cerrar, acaba con su elemento.
+        ("- a\n  ```\n  x\n  ```\n  ~~~\n  y\n  ~~~\n", "-1 a¦·1 ```\n  x\n  ```¦·1 ~~~\n  y\n  ~~~")
+        ("- a\n  ```\n  x\n- b\n", "-1 a¦·1 ```\n  x¦-1 b")
+        // En la línea de la marca, la hoja lleva las dos cosas.
+        ("- ```\n  x\n  ```\n  sigue\n", "-1 ```\n  x\n  ```¦·1 sigue")
+        // Una tabla de verdad detrás del código.
+        ("- a\n  ```\n  x\n  ```\n  | b |\n  |---|\n", "-1 a¦·1 ```\n  x\n  ```¦·1 | b |\n  |---|")
+        // Con cuatro espacios de más, o en mitad de una línea, no hay valla.
+        ("- a\n\n      ```\n      x\n", "-1 a\n\n      ```\n      x")
+        ("- a ```b``` c\n  ```d``` e\n", "-1 a ```b``` c\n  ```d``` e"),
+    ] {
+        let now = std.text.join(list_parts(text), "¦")
+        if now != want { dbg(now.clone()) }
+        assert now == want
+    }
+}
+
+test "el código de una lista se dibuja en una caja a la altura de su texto, y no como código en línea" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        for mode in [ViewMode.Live, .Read] {
+            let d = bemd_core.Document.from_bytes(INTERVIEW)
+            let v = in_mode(d, INTERVIEW.len(), 920.0, 1200.0, mode)
+            assert boxes(v, SUPERFICIE_ALTA).len() == 0 && v.groups[0].tables.len() == 0
+            let panels = boxes(v, SUPERFICIE)
+            assert panels.len() == 2
+            for (b, n, lines) in [(panels[0], 1u64, 4u32), (panels[1], 3, 3)] {
+                // La columna empieza en 100 y mide 720; la sangría, 32.
+                assert b.x == 132.0 && b.w == 720.0 - 32.0
+                assert v.groups[0].leaves[n].height == lines * 22
+                assert b.y == leaf_y(v, 0, n) - 16.0 && b.h == (lines * 22 + 32).to_f32()
+                // Ni el texto de encima ni el de debajo tocan la caja.
+                assert leaf_y(v, 0, n - 1) + v.groups[0].leaves[n - 1].height.to_f32() < b.y
+                assert leaf_y(v, 0, n + 1) > b.y + b.h
+            }
+            let edges: u64 = 0
+            for b in boxes(v, DARK.coagulo_acento) { if b.x == 132.0 && b.w == 2.0 { edges += 1 } }
+            assert edges == 2
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+/// El primer tramo de la hoja `leaf` que empieza en `word`, compuesta con el cursor fuera.
+priv fn ink_of(mut v: View, d: bemd_core.Document, desk: Mutex<Desk>, leaf: u64, word: str) -> Option<Run> needs { Shaper } {
+    compose(mut v, SLOT_LEAF, d, 0, leaf, v.groups[0].leaves[leaf].part.from, 0, "")
+    let at = text_in(desk, SLOT_LEAF).find(word) ?? std.u64.MAX
+    for r in v.runs { if r.from.to_u64() == at { return .Some(r) } }
+    .None
+}
+
+test "el código de una lista lleva los colores de su lenguaje" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        for (text, word) in [
+            (INTERVIEW, "func"), ("- a\n\n  ```blood\n  fn f() {}\n  ```\n\nFin", "fn"), ("- a\n  - b\n\n    ~~~go\n    func f() {}\n    ~~~\n\nFin", "func")
+            ("- ```go\n  func f() {}\n  ```\n\nFin", "func"),
+        ] {
+            let d = bemd_core.Document.from_bytes(text)
+            for mode in [ViewMode.Live, .Read, .Split] {
+                let v = in_mode(d, text.len(), 1400.0, 1200.0, mode)
+                let found = false
+                for n in 0..v.groups[0].leaves.len() {
+                    if ink_of(mut v, d, desk, n, word) is .Some(r) {
+                        found = true
+                        assert r.color == DARK.tono_palabra_clave && r.font == MONO && r.size == 14.5
+                    }
+                }
+                assert found
+            }
+        }
+        // Sin lenguaje no hay colores, ni enlaces ni énfasis.
+        let d = bemd_core.Document.from_bytes("- a\n  ```\n  **b** [c](u) `d` ![e](foto.png)\n  ```\n\nFin")
+        let v = in_mode(d, d.buffer.len(), 920.0, 900.0, .Live)
+        compose(mut v, SLOT_LEAF, d, 0, 1, v.groups[0].leaves[1].part.from, 0, "")
+        assert v.runs.len() == 0 && v.pictures.len() == 0 && text_in(desk, SLOT_LEAF) == "\n**b** [c](u) `d` ![e](foto.png)\n"
+    }
+    let _ = desk.into_inner()
+}
+
+test "un bloque largo de una lista se parte cada 64 líneas, en una sola caja y sin perder los colores" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let text = "- a\n\n  ```go\n  /*\n${repeated("  x\n", 99)}\n${repeated("  x\n", 97)}  */\n  ```\n\n  sigue\n\n- b\n\nFin"
+        let d = bemd_core.Document.from_bytes(text)
+        let v = in_mode(d, text.len(), 920.0, 9000.0, .Live)
+        let leaves = v.groups[0].leaves
+        assert leaves.len() == 7
+        for (n, lines) in [(1u64, 64u32), (2, 64), (3, 64), (4, 9)] { assert leaves[n].part.lines == lines && leaves[n].height == lines * 22 }
+        for n in 1..4u64 { assert leaf_y(v, 0, n + 1) == leaf_y(v, 0, n) + 64.0 * 22.0 }
+        let panels = boxes(v, SUPERFICIE)
+        assert panels.len() == 1 && panels[0].h == 201.0 * 22.0 + 32.0
+        // El comentario sigue abierto en las hojas siguientes, y se compone la última sin las de antes.
+        for n in 2..5u64 { assert ink_of(mut v, d, desk, n, "x") is .Some(r) && r.color == DARK.tono_comentario }
+
+        // Desplazado a mitad del bloque, la caja sigue ahí.
+        let w = in_mode(d, text.len(), 920.0, 600.0, .Live)
+        w.scroll_by(-2000.0)
+        w.render(d, text.len(), "")
+        let part = boxes(w, SUPERFICIE)
+        assert part.len() == 1 && part[0].y <= 0.0 && part[0].y + part[0].h >= 600.0
+
+        // Teclear solo recompone su hoja; cerrar el comentario, también las de detrás, pero no el texto.
+        let at = place_of(d, "/*") + 2
+        v.render(d, at, "")
+        v.splice(mut d, at, 0, "y", at + 1)
+        sync_leaves(mut v, d)
+        for n in 0..7u64 { assert v.groups[0].leaves[n].dirty == (n == 1) }
+        v.render(d, at + 1, "")
+        v.splice(mut d, at + 1, 0, "*/", at + 3)
+        sync_leaves(mut v, d)
+        for n in 0..7u64 { assert v.groups[0].leaves[n].dirty == (n >= 1 && n <= 4) }
+        v.render(d, at + 3, "")
+        assert ink_of(mut v, d, desk, 3, "x").is_none()
+    }
+    let _ = desk.into_inner()
+}
+
+test "las vallas de una lista aparecen al entrar en su bloque, y nada se mueve" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(INTERVIEW)
+        let v = in_mode(d, INTERVIEW.len(), 920.0, 1200.0, .Live)
+        let height = v.groups[0].height
+        for (word, leaf, want) in [("| # |", 1u64, "```\n| # | Enlace |\n|---|---|\n```"), ("return", 3, "```go\nfunc hola() string { return \"sangre\" }\n```")] {
+            v.render(d, place_of(d, word), "")
+            assert text_in(desk, SLOT_ACTIVE) == want && v.gutter.text == ""
+            compose(mut v, SLOT_LEAF, d, 0, leaf, v.groups[0].leaves[leaf].part.from, 0, "")
+            let marks: u64 = 0
+            for r in v.runs { if r.color == DARK.marcador { marks += 1 } }
+            assert marks == 2 && v.groups[0].height == height && boxes(v, SUPERFICIE).len() == 2
+            // El otro bloque las sigue ocultando.
+            let other = 4 - leaf
+            compose(mut v, SLOT_LEAF, d, 0, other, v.groups[0].leaves[other].part.from, 0, "")
+            assert !text_in(desk, SLOT_LEAF).contains("```")
+        }
+        // Al salir se vuelven a ocultar, sin salir de la lista.
+        v.render(d, place_of(d, "Otro"), "")
+        compose(mut v, SLOT_LEAF, d, 0, 3, v.groups[0].leaves[3].part.from, 0, "")
+        assert text_in(desk, SLOT_LEAF) == "\nfunc hola() string { return \"sangre\" }\n"
+        assert v.gutter.text == "5." && v.groups[0].height == height
+    }
+    let _ = desk.into_inner()
+}
+
+test "dar Enter después de cerrar la valla no alarga la caja de una lista" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        for tail in ["", "- b\n"] {
+            let d = bemd_core.Document.from_bytes("- a\n  ```\n  x\n  ```\n$tail")
+            let at = place_of(d, "x\n") + 7
+            let v = in_mode(d, at, 920.0, 900.0, .Live)
+            let before = boxes(v, SUPERFICIE)
+            assert before.len() == 1 && before[0].h == 3.0 * 22.0 + 32.0
+            for n in 1..3u64 {
+                v.splice(mut d, at + n - 1, 0, "\n", at + n)
+                v.render(d, at + n, "")
+                let now = boxes(v, SUPERFICIE)
+                assert now.len() == 1 && now[0].y == before[0].y && now[0].h == before[0].h
+                assert v.caret_rect().y >= now[0].y + now[0].h - 16.0
+            }
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+test "escribir la valla convierte el texto en caja, y borrarla lo devuelve" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("- a\n  ``\n  x\n\nFin")
+        let at = place_of(d, "``") + 2
+        let v = in_mode(d, at, 920.0, 900.0, .Live)
+        assert v.groups[0].leaves.len() == 1 && boxes(v, SUPERFICIE).len() == 0
+        v.splice(mut d, at, 0, "`", at + 1)
+        v.render(d, at + 1, "")
+        assert v.groups[0].leaves.len() == 2 && boxes(v, SUPERFICIE).len() == 1 && v.groups[0].leaves[1].height == 44
+        v.splice(mut d, at, 1, "", at)
+        v.render(d, at, "")
+        assert v.groups[0].leaves.len() == 1 && boxes(v, SUPERFICIE).len() == 0 && v.groups[0].leaves[0].height == 90
+    }
+    let _ = desk.into_inner()
+}
+
+test "en Doble, el código de una lista se ve entero y con color a la izquierda, y en su caja a la derecha" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        // Con ocho espacios de sangría, la valla se sigue reconociendo.
+        for (text, leaf, want) in [(INTERVIEW, 3u64, "   ```go\n   func hola() string { return \"sangre\" }\n   ```\n"), ("1. a\n   - b\n     - c\n\n       ```go\n       func f() {}\n       ```\n\nFin", 3, "       ```go\n       func f() {}\n       ```\n")] {
+            let d = bemd_core.Document.from_bytes(text)
+            let v = in_mode(d, text.len(), 1400.0, 1200.0, .Split)
+            assert v.raw && v.groups[0].leaves.len() == v.twin.groups[0].leaves.len()
+            compose(mut v, SLOT_LEAF, d, 0, leaf, v.groups[0].leaves[leaf].part.from, 0, "")
+            assert text_in(desk, SLOT_LEAF) == want
+            let marks: u64 = 0
+            for r in v.runs {
+                if r.color == DARK.marcador { marks += 1 }
+                if r.color == DARK.tono_palabra_clave { assert want[r.from.to_u64()..r.to.to_u64()] == "func" || want[r.from.to_u64()..r.to.to_u64()] == "return" }
+            }
+            assert marks == 2
+            for b in boxes(v, SUPERFICIE) { assert b.x > v.twin.x }
+            assert boxes(v, SUPERFICIE).len() > 0
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+test "lo que se copia en Lectura del código de una lista no lleva vallas ni sangría" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let text = "- a\n  ```go\n  uno\n    dos\n  ```\n  b\n\nFin"
+        let d = bemd_core.Document.from_bytes(text)
+        let v = in_mode(d, 0, 920.0, 900.0, .Read)
+        assert std.text.from_utf8_lossy(v.plain_text(d, 0, text.len())) == "a\nuno\n  dos\nb\n\nFin"
+    }
+    let _ = desk.into_inner()
+}
+
+test "un enlace escrito en el código de una lista no se abre" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("- [a](https://a.b)\n  - b\n\n    ```\n    [c](https://c.d)\n    ```\n\nFin")
+        let v = in_mode(d, d.buffer.len(), 920.0, 900.0, .Read)
+        assert v.link_target_at(d, 100.0 + 32.0 + 5.0, leaf_y(v, 0, 0) + 5.0).is_some()
+        assert v.link_target_at(d, 100.0 + leaf_indent(v, 0, 2) + 15.0, leaf_y(v, 0, 2) + 30.0).is_none()
+    }
+    let _ = desk.into_inner()
+}

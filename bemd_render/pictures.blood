@@ -37,7 +37,7 @@ priv fn find_pictures(mut v: View, d: bemd_core.Document, group: u64, index: u64
     let part = v.groups[group].leaves[index].part
     v.text.clear()
     d.buffer.copy_into(start + part.prefix, start + part.body, mut v.text)
-    if !has_image(v.text) { return false }
+    if part.code != .None || !has_image(v.text) { return false }
     hide_line_starts(kind, part.margin.to_u64(), mut v.text, mut v.line_cuts)
     scan_leaf(kind, mut v.scanner, v.text, mut v.piece, mut v.spans)
     let alone = image_targets(v.text, v.spans, mut v.image_fragments, mut v.targets)

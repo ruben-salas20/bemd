@@ -48,7 +48,7 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 - **Avisos como tarjetas.** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` y `[!CAUTION]`, cada uno con su color y su icono.
 - **Lo largo se pliega.** Los avisos y los `<details>` se abren y se cierran con un clic en su cabecera. `> [!NOTE]-` empieza plegado.
 - **Hecho para `SKILL.md`, GitHub y Linear.** Frontmatter visible y editable, casillas que se marcan con un clic y notas al pie.
-- **Código coloreado.** Blood, Rust, JavaScript, TypeScript, Python, shell, JSON, C, SQL, diff, YAML, Go, HTML, CSS y TOML.
+- **Código coloreado.** Blood, Rust, JavaScript, TypeScript, Python, shell, JSON, C, SQL, diff, YAML, Go, HTML, CSS y TOML. También dentro de una lista.
 - **Imágenes locales** en PNG, JPEG, WebP y SVG.
 - **Tres modos y Zen.** Viva, Lectura, Doble y pantalla limpia.
 - **Enlaces que llevan a su sitio,** con `Ctrl`+clic. Una web se abre en tu navegador; `references/guia.md`, en `bemd`; `#titulo` salta a ese título.

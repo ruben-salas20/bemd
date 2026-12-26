@@ -197,7 +197,7 @@ priv fn check_stack(v: View) needs { std.test.Asserts } {
     let y = std.f32.round(TOP * v.ui_scale) - v.placed
     let last: (u64, u64) = (0, 0)
     for i in 0..v.groups.len() {
-        let style = block_style(v.groups[i].kind, DARK)
+        let style = style_of(v, i)
         if i > 0 { y += std.f32.round(style.before * v.scale) }
         for n in 0..v.groups[i].leaves.len() {
             if n > 0 { y += gap_after(v, i, n - 1, style).to_f32() }
@@ -216,7 +216,7 @@ test "el reparto en hojas cubre el bloque exacto tras ediciones al azar" (seed: 
     let pieces = ["\n", "- ", "> ", "  ", "```\n", "x", "1. ", "\n\n", "* a\n", "~~~\n", "\t", "\r\n", "|", "  | x | y |\n"]
     let rng = seed * 7919 + 13
     provide { GridShaper, NoPainter } {
-        for base in ["```\n${repeated("linea\n", 150)}```\n", repeated("- a\n  1. b\n     c\n", 30), repeated("- a\n\n  | b | c |\n  |---|---|\n  | d | e |\n  | f | g |\n\n  h\n", 12), "> [!TIP]\n${repeated("> t\n", 90)}", "---\n${repeated("k: v\n", 90)}---\n"] {
+        for base in ["```\n${repeated("linea\n", 150)}```\n", "- a\n\n  ~~~go\n${repeated("  x\n", 90)}  ~~~\n  b\n${repeated("- c\n  ```\n  d\n\n  ```\n", 9)}", repeated("- a\n  1. b\n     c\n", 30), repeated("- a\n\n  | b | c |\n  |---|---|\n  | d | e |\n  | f | g |\n\n  h\n", 12), "> [!TIP]\n${repeated("> t\n", 90)}", "---\n${repeated("k: v\n", 90)}---\n"] {
             let d = bemd_core.Document.from_bytes(base)
             let v = View.new(920.0, 900.0, 1.0)
             for _ in 0..60 {
@@ -510,7 +510,7 @@ test "fuera del cursor no se ve ningún marcador en línea" {
         // Sin contenido no queda nada que ver ni que pulsar: se deja a la vista.
         ("a [](u) b", "a [](u) b"), ("![](falta.png)", "![](falta.png)"),
         ("- a **b**\n  *c*", "a b\nc"), ("> a **b\n> c** d", "a b\nc d"), ("> a\n> > *b* c", "a\n> b c"),
-        ("- a\n  ```\n  **x**\n  ```\n  *b*", "a\n\n**x**\n\nb"), ("- ~~~ c\n  *x*\n  ~~~", "\n*x*\n"),
+        ("- a\n  ```\n  **x**\n  ```\n  *b*", "a"), ("- ```\n  **x**\n  ```\n  *b*", "\n**x**\n"), ("- ~~~ c\n  *x*\n  ~~~", "\n*x*\n"),
         ("```c\n**x**\n```", "\n**x**\n"), ("~~~\n```\n~~~", "\n```\n"), ("    **x**", "    **x**"),
         ("---\na: **b**\n---", "---\na: **b**\n---"),
     ] {
@@ -562,7 +562,7 @@ priv fn hard_cases() -> Vec<str> {
         "a **b** c *d* `e` [f](g) h",
         "# T **a** b\n\nuno **dos\ntres** cuatro\ncinco\n\n- [ ] a **b**\n  sigue *c*\n  - `d`\n\n10. x\n\nFin **z**",
         "> [!NOTE]\n> a **b\n> c** d\n>\n> > *e* f\n\n```c\n**x**\n```\n\nFin.",
-        "- a\n  ```\n  **x**\n  ```\n  *b*\n\n***a** b* \\*c\\* <http://a.b>",
+        "- a\n  ```\n  **x**\n  ```\n  *b*\n  - ```c\n    int  y;\n\n      z\n    ```\n\n***a** b* \\*c\\* <http://a.b>",
         "---\na: b\n---\n\n## **T**\n\n---\n\n| a | b |\n|---|---|\n| **c** | d |\n",
         "a\r\n**b**\r\n\r\n- c *d*\r\n  e\r\n",
         "**${repeated("palabra ", 20)}fin** y *${repeated("otra ", 30)}fin* `x`",
@@ -585,8 +585,7 @@ priv fn click_everywhere(mut v: View, d: bemd_core.Document, desk: Mutex<Desk>) 
             let slot = if active { SLOT_ACTIVE } else { SLOT_LEAF }
             if !active { compose(mut v, SLOT_LEAF, d, g, n, block + v.groups[g].leaves[n].part.from, 0, "") }
             let text: Vec<u8> = desk.with { k => k.sheets[slot.to_u64()].text.clone() }
-            let depth = block_style(v.groups[g].kind, DARK).indent * v.groups[g].leaves[n].part.depth.to_f32()
-            let x = std.f32.round((v.width - column(v.width, v.ui_scale)) / 2.0) + std.f32.round(depth * v.scale)
+            let x = std.f32.round((v.width - column(v.width, v.ui_scale)) / 2.0) + leaf_indent(v, g, n)
             let y = leaf_y(v, g, n)
             for i in 0..text.len() {
                 if text[i] == '\n' { continue }

@@ -140,13 +140,16 @@ const NESTED_ABOVE: f32 = ACTION_HEIGHT + ACTION_GAP
 /// Entre una tabla y lo que la sigue dentro de su lista.
 const NESTED_BELOW: f32 = 18.0
 
-/// El hueco que sigue a una hoja. Entre las filas de una tabla no hay ninguno.
+/// El hueco que sigue a una hoja. Entre las filas de una tabla, o entre dos hojas del mismo código, no hay ninguno.
 priv fn gap_after(v: View, group: u64, leaf: u64, style: BlockStyle) -> i64 {
-    if style.gap == 0.0 || v.groups[group].tables.len() == 0 || leaf + 1 == v.groups[group].leaves.len() { return to_pixels(v, style.gap) }
-    to_pixels(v, match v.groups[group].leaves[leaf + 1].part.row {
+    if style.gap == 0.0 || leaf + 1 == v.groups[group].leaves.len() { return to_pixels(v, style.gap) }
+    let above = v.groups[group].leaves[leaf].part
+    let below = v.groups[group].leaves[leaf + 1].part
+    if above.code != .None || below.code != .None { return to_pixels(v, code_gap(above, below)) }
+    to_pixels(v, match below.row {
         .Data => 0.0
         .Head => NESTED_ABOVE
-        .None => if v.groups[group].leaves[leaf].part.row == .None { style.gap } else { NESTED_BELOW }
+        .None => if above.row == .None { style.gap } else { NESTED_BELOW }
     })
 }
 

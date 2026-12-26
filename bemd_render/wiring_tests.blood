@@ -184,7 +184,7 @@ test "los colores del código tras editar al azar son los de leerlo entero" (see
     let pieces = ["/*", "*/", "\"", "\n", "let x = 1", "// y", "```", "\n\n", "'", "a"]
     let rng = seed * 7919 + 41
     provide { GridShaper, NoPainter } {
-        let d = bemd_core.Document.from_bytes("---\na: \"b\"\n---\n\n```rust\n${repeated("let a = \"b\"; // c\n", 200)}```\n\nFin")
+        let d = bemd_core.Document.from_bytes("---\na: \"b\"\n---\n\n```rust\n${repeated("let a = \"b\"; // c\n", 200)}```\n\n- d\n\n  ```rust\n${repeated("  let a = \"b\";\n", 150)}  ```\n  e\n- ```go\n${repeated("  x := 1\n", 70)}  ```\n\nFin")
         let v = in_mode(d, d.buffer.len(), 920.0, 60000.0, .Live)
         for _ in 0..40 {
             rng = (rng * 1103515245 + 12345) % 2147483648
@@ -193,7 +193,7 @@ test "los colores del código tras editar al azar son los de leerlo entero" (see
             v.apply(d.splice(at, gone, pieces[rng / 32 % 10]))
             v.render(d, at, "")
             for g in 0..v.groups.len() {
-                if !has_tones(v.groups[g].kind) { continue }
+                if !has_tones(v.groups[g].kind) && v.groups[g].kind != .List { continue }
                 let last = v.groups[g].leaves.len() - 1
                 learn_tones(mut v, d, g, last, d.blocks.start_of(g))
                 let kept = v.groups[g].tones.clone()

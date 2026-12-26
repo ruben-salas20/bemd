@@ -1,6 +1,7 @@
 /// Reparto de un bloque en hojas: los trozos que se componen y pintan de una vez.
 ///
-/// Una lista da una hoja por elemento, y una tabla, una por fila, también si está dentro de un elemento.
+/// Una lista da una hoja por elemento, y una tabla, una por fila, también si está dentro de un elemento. Un
+/// bloque de código dentro de un elemento lleva las suyas.
 /// El código, el frontmatter, las citas y demás bloques que conservan sus líneas se parten cada
 /// `LEAF_LINES`. Un párrafo se parte si pasa de `PARAGRAPH_MAX`. El resto es una sola hoja.
 namespace bemd_render
@@ -27,6 +28,11 @@ priv enum Mark {
 @derive(Copy, Eq)
 priv enum TableRow { None, Head, Data }
 
+/// Qué ocupa una hoja en un bloque de código que está dentro de una lista: desde la valla que lo abre, o lo
+/// que sigue a otra hoja del mismo bloque.
+@derive(Copy, Eq)
+priv enum CodeRow { None, Open, More }
+
 /// Qué parte del bloque ocupa una hoja. Los offsets cuentan desde el principio del bloque.
 @derive(Copy, Eq)
 priv struct Part {
@@ -47,6 +53,7 @@ priv struct Part {
     /// Columnas de sangría ocultas en las líneas que siguen a la primera de un elemento.
     margin: u32 = 0
     row: TableRow = .None
+    code: CodeRow = .None
     /// La casilla que abre el elemento, contando desde el principio de la hoja. Está en `prefix`.
     task: Option<TaskCheckbox> = .None
     /// Huella del texto; 0 si no se calculó.
@@ -330,8 +337,6 @@ priv fn fence_at(text: [u8], from: u64, end: u64) -> u64 {
 /// empieza el texto de cada nivel abierto.
 priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Part>) {
     levels.clear()
-    let fence: u8 = 0
-    let fence_len: u64 = 0
     let after_blank = false
     let in_paragraph = false
     // Final de la última línea con texto y de la última línea.
@@ -343,7 +348,8 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
         let end = std.bytes.next_line(text[0..body], mut at)
         let (col, i) = indentation(text, start, end, 0)
         if i == end {
-            if out.len() > 0 { out[out.len() - 1].lines += 1 }
+            // Las del código ya las cuenta `split_code`.
+            if out.len() > 0 && out[out.len() - 1].code == .None { out[out.len() - 1].lines += 1 }
             after_blank = true
             in_paragraph = false
             last_end = end
@@ -351,14 +357,9 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
         }
         let depth = levels.len()
         while depth > 0 && col < levels[depth - 1] { depth -= 1 }
-        if fence != 0 && depth < levels.len() {
-            // El elemento terminó sin cerrar su valla.
-            fence = 0
-            after_blank = true
-        }
         // Un párrafo de una sublista sigue aunque la línea tenga menos sangría.
         let own = depth > 0 && (depth == levels.len() || !in_paragraph)
-        if fence == 0 && own && table_opens(text, body, i, end, col, levels[depth - 1], at) {
+        if own && table_opens(text, body, i, end, col, levels[depth - 1], at) {
             levels.truncate(depth)
             close_part(mut out, start, filled)
             filled = split_rows(text, body, start, depth, levels[depth - 1], mut at, mut out)
@@ -367,9 +368,16 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
             in_paragraph = false
             continue
         }
+        // Una valla corta el párrafo, así que manda la sangría de su línea.
+        let fenced = depth > 0 && col - levels[depth - 1] <= 3 && fence_at(text, i, end) > 0
+        if fenced {
+            levels.truncate(depth)
+            close_part(mut out, start, filled)
+            out.push(continued(text, start, end, depth, levels[depth - 1]))
+        }
         let content = i
-        let opened = false
-        if fence == 0 {
+        let opened = fenced
+        if !fenced {
             let base = if depth > 0 { levels[depth - 1] } else { 0 }
             if col - base < 4 && opener_at(text, i, end) is .Some(o) {
                 // Dentro de un párrafo solo abre lista un elemento con texto, y si es numerado, el 1.
@@ -389,6 +397,7 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
                     out.push(Part { from: start, len: 0, body: 0, prefix: content - start, mark: o.mark, depth: depth.to_u32(), margin: next.to_u32() })
                     opened = true
                     in_paragraph = !o.empty
+                    fenced = fence_at(text, content, end) > 0
                 }
             }
             if !opened {
@@ -402,8 +411,15 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
                 }
             }
         }
-        if !opened && out.len() > 0 && out[out.len() - 1].row != .None {
-            // Lo que sigue a una tabla es del elemento, pero no de su última fila.
+        if fenced {
+            filled = split_code(text, body, content, end, levels[levels.len() - 1], mut at, mut out)
+            last_end = filled
+            after_blank = false
+            in_paragraph = false
+            continue
+        }
+        if !opened && out.len() > 0 && (out[out.len() - 1].row != .None || out[out.len() - 1].code != .None) {
+            // Lo que sigue a una tabla o al código es del elemento, pero no de su última hoja.
             levels.truncate(std.num.max(depth, 1))
             close_part(mut out, start, filled)
             out.push(continued(text, start, end, levels.len(), levels[levels.len() - 1]))
@@ -415,17 +431,6 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
             opened = true
         }
         if !opened { out[out.len() - 1].lines += 1 }
-
-        let run = fence_at(text, content, end)
-        if fence == 0 && run > 0 {
-            fence = text[content]
-            fence_len = run
-            in_paragraph = false
-        } else if fence != 0 && run >= fence_len && text[content] == fence {
-            let (_, rest) = indentation(text, content + run, end, 0)
-            if rest == end { fence = 0 }
-            in_paragraph = false
-        }
         after_blank = false
         filled = end
         last_end = end
@@ -440,6 +445,38 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
         }
         out[i].sum = fingerprint(text[p.from..p.from + p.len])
     }
+}
+
+/// Convierte en código la última hoja de `out`, que abre la valla `[from, end)`, y le suma sus líneas; cada
+/// `LEAF_LINES` empieza otra. `at` pasa de la línea que sigue a la valla a la que sigue al bloque: detrás de
+/// la valla de cierre o, si falta, donde acaba el elemento. Devuelve dónde acaba su texto.
+priv fn split_code(text: [u8], body: u64, from: u64, end: u64, margin: u64, mut at: u64, mut out: Vec<Part>) -> u64 {
+    let run = fence_at(text, from, end)
+    let i = out.len() - 1
+    let depth = out[i].depth.to_u64()
+    out[i].code = .Open
+    let filled = end
+    while at < body {
+        let start = at
+        let stop = std.bytes.next_line(text[0..body], mut at)
+        let (col, first) = indentation(text, start, stop, 0)
+        if first < stop && col < margin {
+            at = start
+            break
+        }
+        if out[out.len() - 1].lines.to_u64() >= LEAF_LINES {
+            close_part(mut out, start, filled)
+            out.push(Part { code: .More, ..continued(text, start, stop, depth, margin) })
+        } else {
+            i = out.len() - 1
+            out[i].lines += 1
+        }
+        filled = stop
+        if first == stop || col - margin > 3 || text[first] != text[from] { continue }
+        let closing = fence_at(text, first, stop)
+        if closing >= run && skip_spaces(text, first + closing, stop) == stop { break }
+    }
+    filled
 }
 
 /// La línea `[from, end)` es la cabecera de una tabla GFM con la sangría `margin`: lleva `|`, y la línea

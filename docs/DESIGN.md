@@ -248,6 +248,9 @@ En Doble, la izquierda enseña todos los bytes del archivo en letra monoespaciad
   - `#título` salta a ese título, con los nombres que genera GitHub.
   - Una ruta relativa parte de la carpeta del documento y se abre en `bemd`, con la pregunta por los cambios sin guardar. Nunca se ejecuta ni se pasa al sistema.
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
+- **Código dentro de una lista:** se ve igual, en una caja que empieza donde el texto de su elemento y acaba con la columna. Hay 12 px entre la caja y el texto del elemento.
+  - Lo que hay entre las vallas es literal: una tabla o una lista escritas ahí no se dibujan.
+  - Con el cursor en el código no cuelga la marca del elemento (`1.`, `-`) en el margen, salvo si la valla va en su misma línea.
 - **Frontmatter:** siempre visible y completo, porque en un `SKILL.md` es contenido.
 - **Tablas:** se ven siempre dibujadas, también con el cursor dentro. La celda del cursor lleva fondo y borde, y solo ella enseña los marcadores que toca.
 - **Tablas dentro de una lista:** se ven y se editan igual, a la altura del texto de su elemento y con el ancho que deja la sangría.

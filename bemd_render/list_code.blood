@@ -1,0 +1,103 @@
+/// Los bloques de código con vallas que van dentro de un elemento de lista. Se ven y se editan como los de
+/// primer nivel, en una caja con la sangría de su elemento: `split_list` les da hojas propias, y aquí está
+/// lo que esas hojas tienen distinto de las demás de la lista.
+namespace bemd_render
+
+/// Lo que la caja del código sobresale de su texto por los lados. No crece con la letra: tiene que caber
+/// en el margen.
+const CODE_SIDE: f32 = 20.0
+/// Y por encima y por debajo.
+const CODE_PAD: f32 = 16.0
+/// Entre la caja y el texto de su elemento.
+const CODE_AIR: f32 = 12.0
+
+/// La hoja es de un bloque de código que está dentro de una lista, y se dibuja en su caja.
+priv fn is_list_code(v: View, group: u64, leaf: u64) -> bool { !v.raw && v.groups[group].leaves[leaf].part.code != .None }
+
+/// La primera y la última hoja del bloque de código que tiene `leaf`. `.None` si no es código.
+priv fn code_rows(v: View, group: u64, leaf: u64) -> Option<(u64, u64)> {
+    let end = v.groups[group].leaves.len()
+    if v.groups[group].kind is .Code { return .Some((0, end - 1)) }
+    if v.groups[group].leaves[leaf].part.code == .None { return .None }
+    let first = leaf
+    while first > 0 && v.groups[group].leaves[first].part.code == .More { first -= 1 }
+    let last = leaf
+    while last + 1 < end && v.groups[group].leaves[last + 1].part.code == .More { last += 1 }
+    .Some((first, last))
+}
+
+/// El estilo con el que este panel muestra una hoja: el de su bloque, salvo en el código de una lista.
+priv fn leaf_style(v: View, group: u64, leaf: u64) -> BlockStyle {
+    if is_list_code(v, group, leaf) { block_style(.Code, v.pal) } else { style_of(v, group) }
+}
+
+/// Lo que el texto del código se aparta de la sangría de su elemento, donde empieza la caja.
+priv fn code_inset(v: View, group: u64, leaf: u64) -> f32 { if is_list_code(v, group, leaf) { std.f32.round(CODE_SIDE * v.ui_scale) } else { 0.0 } }
+
+/// Ancho del texto de una hoja, en píxeles físicos.
+priv fn leaf_width(v: View, group: u64, leaf: u64) -> f32 {
+    std.num.max(v.column - leaf_indent(v, group, leaf) - code_inset(v, group, leaf), 1.0)
+}
+
+/// El hueco entre dos hojas seguidas cuando alguna es código.
+priv fn code_gap(above: Part, below: Part) -> f32 {
+    if below.code == .More { return 0.0 }
+    let pads = (if above.code == .None { 0.0 } else { CODE_PAD }) + if below.code == .None { 0.0 } else { CODE_PAD }
+    pads + if below.row == .Head { NESTED_ABOVE } else if above.row != .None { NESTED_BELOW } else { CODE_AIR }
+}
+
+/// Una lista que empieza o acaba en código deja sitio a su caja, como un bloque de código suelto.
+priv fn with_code_margins(g: Group, style: BlockStyle) -> BlockStyle {
+    if style.gap == 0.0 { return style }
+    let s = style
+    if g.leaves[0].part.code != .None { s.before += CODE_PAD + 2.0 }
+    if g.leaves[g.leaves.len() - 1].part.code != .None { s.after += CODE_PAD }
+    s
+}
+
+/// Las líneas vacías que enseña el cursor detrás del código, en píxeles: quedan fuera de la caja. `start` es
+/// donde empieza el bloque.
+priv fn lines_after_code(v: View, d: bemd_core.Document, group: u64, start: u64, line: f32) -> f32 {
+    let .Some(f) = v.focus else { return 0.0 }
+    let part = v.groups[group].leaves[f.leaf].part
+    let below: f32 = 0.0
+    for k in part.body..f.body {
+        if d.buffer.byte(start + part.from + k) == '\n' { below += std.f32.round(line * v.scale) }
+    }
+    below
+}
+
+/// Rellena la caja que `emit` reservó en `at`. La hoja `leaf` es del bloque, que acaba en `bottom`.
+priv fn emit_code_box(mut v: View, group: u64, leaf: u64, bottom: f32, at: u64) {
+    let .Some((first, _)) = code_rows(v, group, leaf) else { return }
+    let k = v.scale
+    let indent = leaf_indent(v, group, leaf) - code_inset(v, group, leaf)
+    let x = column_left(v) + indent
+    // Recortada a la pantalla, como en `emit_decor`.
+    let top = std.num.max(leaf_y(v, group, first), -100.0 * k) - CODE_PAD * k
+    let h = bottom + CODE_PAD * k - top
+    v.draws[at] = solid(x, top, v.column - indent, h, v.pal.superficie)
+    v.draws[at + 1] = solid(x, top, 2.0 * k, h, v.pal.coagulo_acento)
+}
+
+/// Resalta en `runs` el código de una lista en el panel crudo, que está entero en `v.text`. El coloreado lo
+/// lee sin la sangría del elemento: con ella, una valla muy metida no lo parecería.
+priv fn raw_list_code(mut v: View, d: bemd_core.Document, group: u64, index: u64, block: u64, para: Para) {
+    let pal = v.pal
+    let part = v.groups[group].leaves[index].part
+    let state = tone_state(mut v, d, group, index, block)
+    let map = TextMap { hidden: part.prefix }
+    v.tone_text.clear()
+    v.tone_text.push_bytes(v.text.view_range(part.prefix, v.text.len()))
+    hide_line_starts(.List, part.margin.to_u64(), mut v.tone_text, mut map.cuts)
+    map.shown = v.tone_text.len()
+    v.highlighter.scan(mut state, v.tone_text, mut v.tones)
+    for t in mut v.tones {
+        let last = map.to_source(t.end.to_u64() - 1)
+        t.start = map.to_source(t.start.to_u64()).to_u32()
+        t.end = last.to_u32() + 1
+    }
+    // La marca del elemento, si la valla va en su misma línea.
+    raw_runs(.List, part, para, v.text, [], pal, mut v.runs)
+    syntax_runs(para, v.tones, pal, mut v.runs)
+}

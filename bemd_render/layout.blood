@@ -417,8 +417,8 @@ pub fn gutter_marker(prefix: [u8]) -> [u8] {
     prefix[skip_spaces(prefix, 0, to)..to]
 }
 
-/// Marcadores y estilos de una hoja. `InlineScanner` solo ve las vallas que siguen a un `>` o a
-/// un `-`, y la hoja llega sin ellos: las vallas de una lista o una cita se buscan aquí.
+/// Marcadores y estilos de una hoja. `InlineScanner` solo ve las vallas que siguen a un `>`, y la hoja llega
+/// sin ellos: las vallas de una cita se buscan aquí. Las de una lista tienen sus hojas: ver `split_code`.
 priv fn scan_leaf(kind: bemd_core.BlockKind, mut scanner: bemd_core.InlineScanner, text: [u8], mut piece: Vec<bemd_core.InlineSpan>, mut out: Vec<bemd_core.InlineSpan>) {
     out.clear()
     if is_single(kind) { return scanner.scan_leaf(text, mut out) }

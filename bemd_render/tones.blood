@@ -1,5 +1,6 @@
-/// Los colores de un bloque de código o del frontmatter, hoja a hoja. Cada hoja empieza en el estado en
-/// que acabó la anterior: así una cadena abierta en una sigue siendo cadena en la siguiente.
+/// Los colores de un bloque de código, también dentro de una lista, o del frontmatter, hoja a hoja. Cada hoja
+/// empieza en el estado en que acabó la anterior: así una cadena abierta en una sigue siendo cadena en la
+/// siguiente.
 namespace bemd_render
 
 priv fn has_tones(kind: bemd_core.BlockKind) -> bool { kind is .Code | .Frontmatter }
@@ -7,23 +8,38 @@ priv fn has_tones(kind: bemd_core.BlockKind) -> bool { kind is .Code | .Frontmat
 /// Colorea `v.text`, que es la hoja `index` entera. `block` es donde empieza su bloque.
 priv fn color_code(mut v: View, d: bemd_core.Document, group: u64, index: u64, block: u64, para: Para) {
     let pal = v.pal
-    learn_tones(mut v, d, group, index, block)
-    let state = v.groups[group].tones[index]
+    let state = tone_state(mut v, d, group, index, block)
     v.highlighter.scan(mut state, v.text, mut v.tones)
     syntax_runs(para, v.tones, pal, mut v.runs)
 }
 
-/// Averigua con qué estado empieza la hoja `upto`, leyendo las anteriores que falten.
+/// El estado con el que empieza a leerse una hoja. En una lista, cada valla empieza de cero.
+priv fn tone_state(mut v: View, d: bemd_core.Document, group: u64, index: u64, block: u64) -> bemd_core.SyntaxState {
+    learn_tones(mut v, d, group, index, block)
+    if v.groups[group].leaves[index].part.code == .Open { bemd_core.SyntaxState.code_block() } else { v.groups[group].tones[index] }
+}
+
+/// Averigua en qué estado acaba lo que hay delante de la hoja `upto`, leyendo las anteriores que falten. Lo
+/// que deja el texto de una lista no lo usa nadie: es siempre lo mismo y no hace falta leerlo.
 priv fn learn_tones(mut v: View, d: bemd_core.Document, group: u64, upto: u64, block: u64) {
     if v.groups[group].tones.len() == 0 {
-        v.groups[group].tones.push(if v.groups[group].kind is .Code { bemd_core.SyntaxState.code_block() } else { bemd_core.SyntaxState.frontmatter_block() })
+        v.groups[group].tones.push(if v.groups[group].kind is .Code | .List { bemd_core.SyntaxState.code_block() } else { bemd_core.SyntaxState.frontmatter_block() })
     }
     while v.groups[group].tones.len() <= upto {
         let k = v.groups[group].tones.len() - 1
-        let state = v.groups[group].tones[k]
         let part = v.groups[group].leaves[k].part
+        let nested = v.groups[group].kind is .List
+        if nested && part.code == .None {
+            v.groups[group].tones.push(bemd_core.SyntaxState.code_block())
+            continue
+        }
+        let state = if part.code == .Open { bemd_core.SyntaxState.code_block() } else { v.groups[group].tones[k] }
         v.tone_text.clear()
-        d.buffer.copy_into(block + part.from, block + part.from + part.body, mut v.tone_text)
+        d.buffer.copy_into(block + part.from + part.prefix, block + part.from + part.body, mut v.tone_text)
+        if nested {
+            let cuts: Vec<Cut> = []
+            hide_line_starts(.List, part.margin.to_u64(), mut v.tone_text, mut cuts)
+        }
         normalize(mut v.tone_text.slice_mut(0, v.tone_text.len()), true)
         v.highlighter.scan(mut state, v.tone_text, mut v.tones)
         v.groups[group].tones.push(state)
@@ -44,5 +60,8 @@ priv fn retone(mut v: View, d: bemd_core.Document, group: u64, block: u64, head:
         for k in 1..rest.len() { v.groups[group].tones.push(rest[k]) }
         return
     }
-    for n in next..v.groups[group].leaves.len() { v.groups[group].leaves[n].dirty = true }
+    for n in next..v.groups[group].leaves.len() {
+        if v.groups[group].kind is .List && v.groups[group].leaves[n].part.code != .More { break }
+        v.groups[group].leaves[n].dirty = true
+    }
 }

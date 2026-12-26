@@ -288,6 +288,17 @@ test "código, tablas, notas, casillas e imágenes se ven como dice la sección 
         assert top.x == LEFT + 40 && top.h == 1 && nested.find(bemd_render.MARCADOR).count == 0
         let _ = picture_with("lista-tabla-activa", steps, .Some(bemd_core.Selection.at((steps.find("fijo") ?? 0) + 2)), dir)?
 
+        // El código de una lista, igual: la caja empieza donde el texto del elemento y acaba con la columna.
+        let snippet = "4. **Prepara la entrevista.**\n\n   ```go\n   func hola() string { return \"sangre\" }\n   ```\n\n   Sigue el paso.\n\n5. Otro paso."
+        let framed = picture_of("lista-codigo", snippet, dir)?
+        let panel = framed.below(45).find(bemd_render.SUPERFICIE)
+        assert panel.x == LEFT + 40 + 3 && panel.x + panel.w == LEFT + 900
+        assert framed.find(bemd_render.COAGULO).x == LEFT + 40 && framed.find(bemd_render.MARCADOR).count == 0
+        assert framed.find(bemd_render.SUPERFICIE_ALTA).count == 0 && framed.find(bemd_render.TONO_PALABRA_CLAVE).count > 0
+        let entered = picture_with("lista-codigo-activa", snippet, .Some(bemd_core.Selection.at((snippet.find("hola") ?? 0) + 2)), dir)?
+        let still = entered.below(45).find(bemd_render.SUPERFICIE)
+        assert entered.find(bemd_render.MARCADOR).count > 0 && Box { count: panel.count, ..still } == panel
+
         // Notas: la llamada en `enlace`, y la definición más pequeña, sin corchetes ni dos puntos.
         let notes = picture_of("notas", "Un dato con llamada[^1] y otra[^fuente].\n\n[^1]: Medido en la **máquina** de desarrollo.\n[^fuente]: Ver `--bench`.", dir)?
         assert notes.find(bemd_render.ENLACE).count > 0 && notes.find(bemd_render.MARCADOR).count == 0
