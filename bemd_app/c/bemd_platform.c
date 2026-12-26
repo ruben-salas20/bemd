@@ -5,14 +5,21 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <librsvg/rsvg.h>
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <poll.h>
+#include <setjmp.h>
+#include <stdio.h> /* jpeglib.h lo necesita y no lo incluye */
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <webp/decode.h>
+
+#include <jpeglib.h>
+#include <jerror.h>
 
 _Static_assert(sizeof(BpWindow) == 12 && sizeof(BpEvent) == 36, "espejo de ffi.blood");
 _Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 && offsetof(BpEvent, cursor) == 28 &&
@@ -27,6 +34,7 @@ _Static_assert(sizeof(BpPara) == 28 && sizeof(BpRun) == 28, "espejo de style.blo
 _Static_assert(sizeof(BpExtent) == 12 && sizeof(BpRect) == 16, "espejo de layout.blood");
 _Static_assert(sizeof(BpDraw) == 32, "espejo de scene.blood");
 _Static_assert(BP_SUPER == 16 && BP_IMAGE_PAGE == 1000, "constantes SUPERSCRIPT e IMAGE_PAGE de rich.blood");
+_Static_assert(G_BYTE_ORDER == G_LITTLE_ENDIAN, "los decodificadores dan BGRA, que solo así es el ARGB32 de Cairo");
 _Static_assert((int)BP_PAGES <= (int)BP_IMAGE_PAGE, "una franja no se confunde con una imagen");
 
 enum { DESC_CACHE = 48, IMAGE_CACHE = 32, IMAGE_MAX_SIDE = 8192 };
@@ -35,6 +43,15 @@ enum { CAIRO_MAX_SIDE = 32767 };
 /* Una imagen se guarda, como mucho, con este ancho y con los píxeles de un cuadrado de este lado. Limitar también
  * el alto dejaría ilegible una captura larga. */
 static const double IMAGE_KEEP_SIDE = 1600;
+/* Lo que se lee de un JPEG o un WebP, y de un SVG: el trabajo de dibujar un SVG crece con su texto. */
+enum { IMAGE_MAX_FILE = 32 << 20, SVG_MAX_FILE = 4 << 20 };
+/* Un SVG de 3 KB puede pedir horas de trabajo con referencias anidadas. Solo limita el dibujo, y librsvg lo mira
+ * entre un elemento y el siguiente: ni leer el documento ni un filtro ya empezado se cortan. */
+enum { SVG_MAX_MS = 2000 };
+/* Un JPEG progresivo de pocos bytes puede pedir miles de pasadas sobre todos sus píxeles. Uno normal lleva unas 10. */
+enum { JPEG_MAX_SCANS = 100 };
+/* Donde cabe un SVG que no dice cuánto mide. */
+static const double SVG_DEFAULT_W = 720, SVG_DEFAULT_H = 400;
 /* Lo que ocupan entre todas las imágenes decodificadas, salvo que las de un solo fotograma pidan más. */
 static const size_t IMAGE_MAX_BYTES = 256u << 20;
 /* Mesa tarda hasta siete veces más con una subida de entre 0.5 y 1 MB que con la misma a trozos. */
@@ -1098,7 +1115,7 @@ static bool is_remote(const char *path) {
     return path[n] == ':' && n > 1;
 }
 
-static cairo_status_t read_png(void *fd, unsigned char *out, unsigned int len) {
+static cairo_status_t read_all(void *fd, unsigned char *out, unsigned int len) {
     while (len) {
         ssize_t n = read(*(int *)fd, out, len);
         if (n < 0 && errno == EINTR) continue;
@@ -1113,17 +1130,17 @@ static uint32_t big_endian(const uint8_t *b) {
     return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
 }
 
-/* Mira el tamaño en la cabecera antes de pedir memoria para los píxeles. */
-static const char *check_png(int fd) {
-    uint8_t head[24];
-    if (read_png(&fd, head, sizeof head) != CAIRO_STATUS_SUCCESS || memcmp(head, "\x89PNG\r\n\x1a\n", 8) ||
-        memcmp(head + 12, "IHDR", 4))
-        return "no es un PNG";
-    uint32_t w = big_endian(head + 16), h = big_endian(head + 20);
-    if (!w || !h) return "no tiene píxeles";
-    if (w > IMAGE_MAX_SIDE || h > IMAGE_MAX_SIDE) return "pasa de 8192 píxeles de lado";
-    return lseek(fd, 0, SEEK_SET) == 0 ? NULL : g_strerror(errno);
+static const char *check_size(double w, double h) {
+    if (!(w > 0) || !(h > 0)) return "no tiene píxeles";
+    return w > IMAGE_MAX_SIDE || h > IMAGE_MAX_SIDE ? "pasa de 8192 píxeles de lado" : NULL;
 }
+
+/* Lo que hay que reducir una imagen para guardarla; nunca pasa de 1. */
+static double keep_scale(double w, double h) {
+    return SDL_min(SDL_min(IMAGE_KEEP_SIDE / w, IMAGE_KEEP_SIDE / sqrt(w * h)), 1.0);
+}
+
+static int scaled(int side, double scale) { return SDL_max((int)(side * scale), 1); }
 
 /* Un PNG de 16 bits por canal ocupa cuatro veces más: se guarda en 8. */
 static cairo_surface_t *to_argb(cairo_surface_t *s, int w, int h, cairo_filter_t filter) {
@@ -1140,18 +1157,217 @@ static cairo_surface_t *to_argb(cairo_surface_t *s, int w, int h, cairo_filter_t
     return out;
 }
 
-static cairo_surface_t *decode_png(int fd, int *w, int *h, const char **why) {
-    if ((*why = check_png(fd))) return NULL;
-    cairo_surface_t *s = cairo_image_surface_create_from_png_stream(read_png, &fd);
-    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+/* Los decodificadores devuelven NULL y el motivo en `why`, o una imagen que puede estar en error. El tamaño se
+ * comprueba en la cabecera, antes de pedir memoria para los píxeles. */
+static cairo_surface_t *decode_png(int fd, const char **why) {
+    uint8_t head[24];
+    if (read_all(&fd, head, sizeof head) != CAIRO_STATUS_SUCCESS || memcmp(head + 12, "IHDR", 4))
+        return *why = "el PNG está roto", NULL;
+    if ((*why = check_size(big_endian(head + 16), big_endian(head + 20)))) return NULL;
+    if (lseek(fd, 0, SEEK_SET) < 0) return *why = g_strerror(errno), NULL;
+    return cairo_image_surface_create_from_png_stream(read_all, &fd);
+}
+
+typedef struct {
+    struct jpeg_decompress_struct info;
+    struct jpeg_error_mgr errors;
+    struct jpeg_progress_mgr progress;
+    jmp_buf failed;
+    cairo_surface_t *out;
+} Jpeg;
+
+/* La de libjpeg llama a exit(). */
+[[noreturn]] static void jpeg_failed(j_common_ptr info) { longjmp(((Jpeg *)info->client_data)->failed, 1); }
+
+/* libjpeg rellena de gris lo que falta y solo avisa. Aquí un JPEG cortado o dañado es un error; los demás avisos
+ * salen con archivos que se ven bien. */
+static void jpeg_warned(j_common_ptr info, int level) {
+    if (level >= 0) return;
+    switch (info->err->msg_code) {
+    case JWRN_JPEG_EOF:
+    case JWRN_HIT_MARKER:
+    case JWRN_HUFF_BAD_CODE:
+    case JWRN_ARITH_BAD_CODE:
+    case JWRN_MUST_RESYNC: jpeg_failed(info);
+    }
+}
+
+static void jpeg_advanced(j_common_ptr info) {
+    if (((j_decompress_ptr)info)->input_scan_number > JPEG_MAX_SCANS) jpeg_failed(info);
+}
+
+/* Aparte de decode_jpeg: longjmp puede estropear las variables locales de la función que llama a setjmp. */
+static const char *read_jpeg(Jpeg *j, const uint8_t *data, size_t len) {
+    if (setjmp(j->failed)) return "el JPEG está roto o no se admite";
+    jpeg_create_decompress(&j->info);
+    j->info.progress = &j->progress;
+    jpeg_mem_src(&j->info, data, len);
+    jpeg_read_header(&j->info, TRUE);
+    const char *why = check_size(j->info.image_width, j->info.image_height);
+    if (why) return why;
+    if (j->info.jpeg_color_space == JCS_CMYK || j->info.jpeg_color_space == JCS_YCCK) return "es un JPEG en CMYK";
+    j->info.out_color_space = JCS_EXT_BGRA; /* opaco: no hay nada que premultiplicar */
+    jpeg_start_decompress(&j->info);
+    j->out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)j->info.output_width, (int)j->info.output_height);
+    uint8_t *pixels = cairo_image_surface_get_data(j->out);
+    if (!pixels) return NULL;
+    size_t stride = (size_t)cairo_image_surface_get_stride(j->out);
+    while (j->info.output_scanline < j->info.output_height) {
+        JSAMPROW row = pixels + j->info.output_scanline * stride;
+        jpeg_read_scanlines(&j->info, &row, 1);
+    }
+    cairo_surface_mark_dirty(j->out);
+    return NULL;
+}
+
+static cairo_surface_t *decode_jpeg(const uint8_t *data, size_t len, const char **why) {
+    Jpeg j = {.progress.progress_monitor = jpeg_advanced};
+    j.info.err = jpeg_std_error(&j.errors);
+    j.info.client_data = &j;
+    j.errors.error_exit = jpeg_failed;
+    j.errors.emit_message = jpeg_warned;
+    *why = read_jpeg(&j, data, len);
+    jpeg_destroy_decompress(&j.info);
+    if (!*why) return j.out;
+    if (j.out) cairo_surface_destroy(j.out);
+    return NULL;
+}
+
+static cairo_surface_t *decode_webp(const uint8_t *data, size_t len, const char **why) {
+    int w = 0, h = 0;
+    if (!WebPGetInfo(data, len, &w, &h)) return *why = "el WebP está roto", NULL;
+    if ((*why = check_size(w, h))) return NULL;
+    cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    uint8_t *pixels = cairo_image_surface_get_data(out);
+    if (!pixels) return out;
+    int stride = cairo_image_surface_get_stride(out);
+    size_t size = (size_t)stride * (size_t)h;
+    if (!WebPDecodeBGRAInto(data, len, pixels, size, stride)) {
+        cairo_surface_destroy(out);
+        return *why = "el WebP está roto o es animado", NULL;
+    }
+    for (uint8_t *p = pixels; p < pixels + size; p += 4) {
+        if (p[3] == 255) continue;
+        for (int c = 0; c < 3; c++) p[c] = (uint8_t)((p[c] * p[3] + 127) / 255);
+    }
+    cairo_surface_mark_dirty(out);
+    return out;
+}
+
+typedef struct {
+    SDL_Semaphore *done;
+    GCancellable *cancel;
+} SvgTimer;
+
+static int SDLCALL svg_timer(void *data) {
+    SvgTimer *t = data;
+    if (!SDL_WaitSemaphoreTimeout(t->done, SVG_MAX_MS)) g_cancellable_cancel(t->cancel);
+    return 0;
+}
+
+static const char *draw_svg(RsvgHandle *svg, cairo_t *cr, double w, double h) {
+    const char *why = NULL;
+    SvgTimer timer = {SDL_CreateSemaphore(0), g_cancellable_new()};
+    SDL_Thread *thread = timer.done ? SDL_CreateThread(svg_timer, "bemd-svg", &timer) : NULL;
+    if (thread) {
+        rsvg_handle_set_cancellable_for_rendering(svg, timer.cancel);
+        bool ok = rsvg_handle_render_document(svg, cr, &(RsvgRectangle){0, 0, w, h}, NULL);
+        SDL_SignalSemaphore(timer.done);
+        SDL_WaitThread(thread, NULL);
+        rsvg_handle_set_cancellable_for_rendering(svg, NULL);
+        if (!ok && g_cancellable_is_cancelled(timer.cancel)) why = "el SVG tarda demasiado en dibujarse";
+        else if (!ok || cairo_status(cr) != CAIRO_STATUS_SUCCESS) why = "el SVG no se puede dibujar";
+    } else {
+        why = "no se pudo crear el hilo que limita el tiempo del SVG";
+    }
+    SDL_DestroySemaphore(timer.done);
+    g_object_unref(timer.cancel);
+    return why;
+}
+
+/* Se dibuja ya reducido; `w` y `h` son los del documento. Sin ruta base, librsvg no abre los archivos que el SVG
+ * nombre. */
+static cairo_surface_t *decode_svg(const uint8_t *data, size_t len, int *w, int *h, const char **why) {
+    RsvgHandle *svg = rsvg_handle_new_from_data(data, len, NULL);
+    if (!svg) return *why = "el SVG está roto", NULL;
+    rsvg_handle_set_dpi(svg, 96); /* el de CSS; librsvg usa 90 si no se le dice */
+    double dw = 0, dh = 0;
+    if (!rsvg_handle_get_intrinsic_size_in_pixels(svg, &dw, &dh)) {
+        gboolean has_w, has_h, has_box;
+        RsvgLength lw, lh;
+        RsvgRectangle box = {0};
+        rsvg_handle_get_intrinsic_dimensions(svg, &has_w, &lw, &has_h, &lh, &has_box, &box);
+        dw = SVG_DEFAULT_W;
+        dh = SVG_DEFAULT_H;
+        if (has_box && box.width > 0 && box.height > 0) {
+            double fit = SDL_min(dw / box.width, dh / box.height);
+            dw = box.width * fit;
+            dh = box.height * fit;
+        }
+    }
+    cairo_surface_t *out = NULL;
+    if (!(*why = check_size(dw, dh))) {
+        *w = (int)ceil(dw);
+        *h = (int)ceil(dh);
+        double keep = keep_scale(*w, *h);
+        int pw = scaled(*w, keep), ph = scaled(*h, keep);
+        out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+        cairo_t *cr = cairo_create(out);
+        cairo_scale(cr, pw / dw, ph / dh);
+        *why = draw_svg(svg, cr, dw, dh);
+        cairo_destroy(cr);
+        cairo_surface_flush(out);
+    }
+    g_object_unref(svg);
+    if (*why && out) {
+        cairo_surface_destroy(out);
+        out = NULL;
+    }
+    return out;
+}
+
+/* Un SVG no tiene bytes propios al principio: puede empezar por espacios, y por un comentario si el nombre lo dice. */
+static bool is_svg(const char *path, const uint8_t *head, size_t len) {
+    const char *p = (const char *)head, *end = p + len;
+    if (len >= 3 && !memcmp(p, "\xef\xbb\xbf", 3)) p += 3;
+    while (p < end && g_ascii_isspace(*p)) p++;
+    size_t left = (size_t)(end - p);
+    if ((left >= 4 && !memcmp(p, "<svg", 4)) || (left >= 5 && !memcmp(p, "<?xml", 5))) return true;
+    size_t n = strlen(path);
+    return left && *p == '<' && n >= 4 && !g_ascii_strcasecmp(path + n - 4, ".svg");
+}
+
+/* El formato sale del contenido: hay archivos con la extensión equivocada. */
+static cairo_surface_t *decode_image(const char *path, int fd, size_t size, int *w, int *h, const char **why) {
+    uint8_t head[256];
+    size_t n = SDL_min(size, sizeof head);
+    if (read_all(&fd, head, (unsigned int)n) != CAIRO_STATUS_SUCCESS || lseek(fd, 0, SEEK_SET) < 0)
+        return *why = "no se puede leer", NULL;
+    cairo_surface_t *s = NULL;
+    if (n >= 8 && !memcmp(head, "\x89PNG\r\n\x1a\n", 8)) {
+        s = decode_png(fd, why);
+    } else {
+        bool jpeg = n >= 3 && !memcmp(head, "\xff\xd8\xff", 3);
+        bool webp = n >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WEBP", 4);
+        bool svg = !jpeg && !webp && is_svg(path, head, n);
+        if (!jpeg && !webp && !svg) return *why = "no es un PNG, JPEG, WebP ni SVG", NULL;
+        if (size > (size_t)(svg ? SVG_MAX_FILE : IMAGE_MAX_FILE)) return *why = "el archivo es demasiado grande", NULL;
+        uint8_t *data = g_try_malloc(size);
+        if (!data) return *why = "no hay memoria", NULL;
+        if (read_all(&fd, data, (unsigned int)size) != CAIRO_STATUS_SUCCESS) *why = "no se puede leer";
+        else if (svg) s = decode_svg(data, size, w, h, why);
+        else s = jpeg ? decode_jpeg(data, size, why) : decode_webp(data, size, why);
+        g_free(data);
+    }
+    if (!s) return NULL;
+    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS && !*w) {
         cairo_format_t format = cairo_image_surface_get_format(s);
         *w = cairo_image_surface_get_width(s);
         *h = cairo_image_surface_get_height(s);
-        double keep = SDL_min(IMAGE_KEEP_SIDE / *w, IMAGE_KEEP_SIDE / sqrt((double)*w * *h));
+        double keep = keep_scale(*w, *h);
         if (keep >= 1 && (format == CAIRO_FORMAT_ARGB32 || format == CAIRO_FORMAT_RGB24)) return s;
-        keep = SDL_min(keep, 1.0);
-        cairo_surface_t *small = to_argb(s, SDL_max((int)(*w * keep), 1), SDL_max((int)(*h * keep), 1),
-                                         keep < 1 ? CAIRO_FILTER_GOOD : CAIRO_FILTER_NEAREST);
+        cairo_surface_t *small =
+            to_argb(s, scaled(*w, keep), scaled(*h, keep), keep < 1 ? CAIRO_FILTER_GOOD : CAIRO_FILTER_NEAREST);
         cairo_surface_destroy(s);
         s = small;
     }
@@ -1218,7 +1434,7 @@ static Image *load_image(const char *path, int fd, const char **why) {
         break;
     }
     int w = 0, h = 0;
-    cairo_surface_t *s = decode_png(fd, &w, &h, why);
+    cairo_surface_t *s = decode_image(path, fd, (size_t)file.st_size, &w, &h, why);
     make_room(image_bytes(s));
     Image *m = &images.items[images.count++];
     *m = (Image){.path = g_strdup(path), .file = file, .pixels = s, .why = *why, .w = w, .h = h, .id = -1};
