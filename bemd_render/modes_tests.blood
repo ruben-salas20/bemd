@@ -650,3 +650,25 @@ test "editar al azar en Doble y en Lectura deja lo mismo que abrir de nuevo" (se
     }
     let _ = desk.into_inner()
 }
+
+test "tras una valla de cierre al final, el Markdown crudo no enseña una línea que no existe" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        for text in ["```\n```\n", "```\r\n```\r\n", "a\n\n```c\nx\n```\n", "```\n```\n\n", "```\n```", "- ```\n  ```\n"] {
+            // En pantalla, el retorno de carro es un espacio.
+            let shown = text.replace("\r\n", "\n")
+            let d = bemd_core.Document.from_bytes(text)
+            let v = in_mode(d, 0, 1500.0, 900.0, .Split)
+            assert raw_all(mut v, d, desk).replace(" \n", "\n") == shown
+            // Escribir detrás sustituye al bloque vacío del final y deja el código intacto: es lo mínimo de la
+            // semilla 47 de «editar al azar en Doble».
+            v.apply(d.splice(text.len(), 0, "b c"))
+            v.render(d, d.buffer.len(), "")
+            assert raw_all(mut v, d, desk).replace(" \n", "\n") == "${shown}b c"
+            v.apply(d.splice(text.len(), 3, ""))
+            v.render(d, d.buffer.len(), "")
+            assert raw_all(mut v, d, desk).replace(" \n", "\n") == shown
+        }
+    }
+    let _ = desk.into_inner()
+}

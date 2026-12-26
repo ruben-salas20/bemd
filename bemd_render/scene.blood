@@ -836,7 +836,7 @@ priv fn sync_leaves(mut v: View, d: bemd_core.Document) {
 priv fn View.extend_last(mut v: View, d: bemd_core.Document) {
     let g = v.groups.len() - 1
     let n = v.groups[g].leaves.len() - 1
-    let part = raw_part(v.groups[g].leaves[n].part, d.buffer, d.blocks.start_of(g))
+    let part = raw_part(v.groups[g].leaves[n].part, d.buffer, d.blocks.start_of(g), true)
     if part == v.groups[g].leaves[n].part { return }
     v.groups[g].leaves[n].part = part
     v.groups[g].leaves[n].dirty = true
@@ -920,7 +920,10 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
         }
     }
 
-    if v.raw { for p in mut v.parts { p = raw_part(p, d.buffer, start) } }
+    if v.raw {
+        let ends = index + 1 == d.blocks.len()
+        for i in 0..v.parts.len() { v.parts[i] = raw_part(v.parts[i], d.buffer, start, ends && i + 1 == v.parts.len()) }
+    }
 
     // Las hojas iguales por delante y por detrás de la edición no se vuelven a componer.
     let old = v.groups[index].leaves.len()
@@ -2437,6 +2440,50 @@ pub fn View.task_start(mut v: View, d: bemd_core.Document, caret: u64) -> Option
     if part.task.is_none() || caret != from + part.prefix { return .None }
     while is_blank(d.buffer.byte(from)) { from += 1 }
     .Some(from)
+}
+
+/// La sangría que lleva la línea que `Enter` abre en `caret`, si está dentro de un bloque de código: la de la
+/// línea actual y, dentro de una lista, al menos la de la valla, para no salirse del elemento. `.None` fuera
+/// del código, también detrás de la valla de cierre y delante de la que abre en la línea de la marca (`- ~~~`).
+pub fn View.code_indent(mut v: View, d: bemd_core.Document, caret: u64) -> Option<std.bytes.Bytes> {
+    sync_leaves(mut v, d)
+    let pos = d.blocks.find(caret)
+    let leaf = v.groups[pos.index].leaf_at(caret - pos.start)
+    let Some((first, last)) = code_rows(v, pos.index, leaf) else { return .None }
+    let opening = v.groups[pos.index].leaves[first].part
+    let closing = v.groups[pos.index].leaves[last].part
+    let from = pos.start + opening.from
+    let head = std.bytes.Bytes.new()
+    d.buffer.copy_into(from, bemd_core.Selection.line_at(d.buffer, from).end(), mut head)
+    let fence = skip_spaces(head, opening.prefix, head.len())
+    let run = fence_at(head, fence, head.len())
+    if opening.mark != .None && caret <= from + fence { return .None }
+
+    let line = std.bytes.Bytes.new()
+    let end = pos.start + closing.from + closing.body
+    while end > from && (is_blank(d.buffer.byte(end - 1)) || d.buffer.byte(end - 1) == '\n' || d.buffer.byte(end - 1) == '\r') { end -= 1 }
+    let start = bemd_core.Selection.line_at(d.buffer, end).start()
+    if run > 0 && start > from {
+        d.buffer.copy_into(start, end, mut line)
+        let (col, i) = indentation(line, 0, line.len(), 0)
+        let close = fence_at(line, i, line.len())
+        let closed = close >= run && i + close == line.len() && line.view_of()[i] == head.view_of()[fence]
+        if closed && col <= opening.margin.to_u64() + 3 && caret > start + i { return .None }
+    }
+
+    let here = bemd_core.Selection.line_at(d.buffer, caret)
+    line.clear()
+    d.buffer.copy_into(here.start(), here.end(), mut line)
+    let (col, i) = indentation(line, 0, line.len(), 0)
+    let out = std.bytes.Bytes.new()
+    if opening.margin.to_u64() > col {
+        // Una línea vacía sin sangría, o la de la marca. Los tabuladores se quedan, para llegar a la misma columna.
+        for k in 0..fence { out.push_byte(if head.view_of()[k] == '\t' { '\t' } else { ' ' }) }
+    } else {
+        // Con el cursor en medio de la sangría, el resto ya va detrás de él.
+        out.push_bytes(line.view_range(0, std.num.min(i, caret - here.start())))
+    }
+    .Some(out)
 }
 
 /// Dónde está un offset del archivo: su hoja, compuesta en `slot`, y el cursor dentro de ella.

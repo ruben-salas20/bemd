@@ -172,12 +172,13 @@ priv fn raw_style(kind: bemd_core.BlockKind, pal: Palette) -> BlockStyle {
 }
 
 /// La misma hoja con todas sus líneas, también las vacías del final. Solo le falta el salto que la
-/// separa de la siguiente. `block` es donde empieza su bloque.
-priv fn raw_part(p: Part, b: bemd_core.Buffer, block: u64) -> Part {
+/// separa de la siguiente; `last` dice que no hay ninguna. Llegar al final del archivo no basta para saberlo:
+/// tras una valla de cierre aún queda un bloque de longitud 0. `block` es donde empieza su bloque.
+priv fn raw_part(p: Part, b: bemd_core.Buffer, block: u64, last: bool) -> Part {
     let start = block + p.from
     let end = start + p.len
     let body = p.len
-    if end < b.len() && body > 0 && b.byte(end - 1) == '\n' {
+    if !last && body > 0 && b.byte(end - 1) == '\n' {
         body -= 1
         if body > 0 && b.byte(end - 2) == '\r' { body -= 1 }
     }
