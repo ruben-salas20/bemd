@@ -340,32 +340,103 @@ test "a la izquierda se ve el archivo línea a línea, y un clic lleva a su byte
     let _ = desk.into_inner()
 }
 
-test "los marcadores del Markdown crudo llevan su color y el resto no" {
-    let para = raw_style(DARK).para
-    assert para.font == MONO && para.size == 14.5 && para.line == 22.0
-    let scanner = bemd_core.InlineScanner.new()
-    let cases: Vec<(str, Vec<str>)> = [
-        ("# T **a** #", ["#", "**", "**", "#"]), ("T\n===", ["==="]), ("> [!TIP]\n> > *a*", ["> ", "[!TIP]", "> > ", "*", "*"]),
-        ("- [x] a `b`", ["- [x]", "`", "`"]), ("12) a", ["12)"]), ("---", ["---"]), ("```c\n- x\n```", ["```c", "```"]),
-        ("a|b\n-|-\n1\\|2|3", ["|", "-|-", "|"]), ("a [b](u) c", ["[", "](u)"]), ("a - b # c", []),
-    ]
-    for (text, want) in cases {
-        let d = bemd_core.Document.from_bytes(text)
-        let b = d.blocks.get(0)
-        assert d.blocks.len() == 1
-        let spans: Vec<bemd_core.InlineSpan> = []
-        if block_style(b.kind, DARK).inline { if is_single(b.kind) { scanner.scan_leaf(text, mut spans) } else { scanner.scan(text, mut spans) } }
-        let runs: Vec<Run> = []
-        let part = Part { len: b.len, body: b.body, prefix: b.prefix, first: true, mark: if b.kind is .List { .Bullet } else { .None } }
-        raw_runs(b.kind, part, para, text, spans, DARK, mut runs)
-        runs.sort_by { x, y => x.from.cmp(y.from) }
-        let got: Vec<str> = []
-        for r in runs {
-            assert r.color == MARCADOR && r.font == MONO && r.size == 14.5
-            got.push(text[r.from.to_u64()..r.to.to_u64()].clone())
+/// Cómo queda en el panel izquierdo la primera letra de la primera aparición de `needle`: su color y sus
+/// efectos, resueltos como en el C, donde un tramo solo cambia lo que difiere del estilo base.
+priv fn raw_ink(mut v: View, d: bemd_core.Document, desk: Mutex<Desk>, needle: str) -> (u32, u32) needs { Shaper, std.test.Asserts } {
+    for g in 0..v.groups.len() {
+        for n in 0..v.groups[g].leaves.len() {
+            compose(mut v, SLOT_LEAF, d, g, n, d.blocks.start_of(g) + v.groups[g].leaves[n].part.from, 0, "")
+            let at = text_in(desk, SLOT_LEAF).find(needle) ?? std.u64.MAX
+            if at == std.u64.MAX { continue }
+            let para = style_of(v, g).para
+            let color = para.color
+            let flags = para.flags
+            for r in v.runs {
+                assert r.font == MONO && r.size == 14.5
+                if r.from.to_u64() > at || r.to.to_u64() <= at { continue }
+                if r.color != para.color { color = r.color }
+                if ((r.flags ^ para.flags) & (BOLD | ITALIC)) != 0 { flags = flags & ~(BOLD | ITALIC) | r.flags & (BOLD | ITALIC) }
+                flags |= r.flags & (UNDERLINE | STRIKEOUT)
+            }
+            return (color, flags)
         }
-        assert got == want
     }
+    assert false
+    (0, 0)
+}
+
+test "el Markdown crudo se resalta con la paleta del tema sin ocultar ningún byte" {
+    let text = "---\ntitle: Nota\n---\n\n## Título **fuerte** y `codigo`\n\nTexto *suave*, ~~viejo~~ y [enlace](https://ejemplo.com).\n\n> cita normal\n\n> [!WARNING]\n> cuerpo del aviso\n\n- [x] hecho\n1. uno\n\n***\n\n| a | **b** |\n|---|---|\n\n```rust\nlet x = 1 // nota\n```\n\n<details>\n<summary>Resumen</summary>\n\ndentro\n\n</details>\n"
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(text)
+        for light in [false, true] {
+            let pal = if light { LIGHT } else { DARK }
+            let v = View.new(1600.0, 3000.0, 1.0)
+            v.set_light(light)
+            v.set_mode(.Split)
+            v.render(d, 0, "")
+            assert raw_all(mut v, d, desk) == text
+            let cases: Vec<(str, u32, u32)> = [
+                ("---\ntitle", pal.marcador, 0u32), ("title", pal.tono_tipo, 0u32)
+                ("## ", pal.carmesi, BOLD), ("Título", pal.hueso_vivo, BOLD), ("**fuerte", pal.marcador, BOLD), ("fuerte", pal.hueso_vivo, BOLD)
+                ("`codigo", pal.marcador, BOLD), ("codigo`", pal.codigo_en_linea, 0u32)
+                ("*suave", pal.marcador, 0u32), ("suave", pal.codigo, ITALIC), ("viejo", pal.codigo, STRIKEOUT)
+                ("enlace", pal.enlace, UNDERLINE), ("](https", pal.marcador, 0u32)
+                ("> cita", pal.carmesi, ITALIC), ("cita normal", pal.hueso_medio, ITALIC)
+                ("[!WARNING]", pal.advertencia, BOLD), ("cuerpo del", pal.hueso_medio, 0u32)
+                ("- [x]", pal.carmesi, 0u32), ("hecho", pal.codigo, 0u32), ("1.", pal.carmesi, 0u32), ("***", pal.marcador, 0u32)
+                ("| a", pal.marcador, 0u32), ("**b", pal.marcador, 0u32), ("b**", pal.codigo, BOLD), ("|---|", pal.marcador, 0u32)
+                ("```rust", pal.marcador, 0u32), ("let", pal.tono_palabra_clave, 0u32), ("// nota", pal.tono_comentario, ITALIC)
+                ("<details>", pal.marcador, 0u32), ("<summary>", pal.marcador, 0u32), ("Resumen", pal.codigo, 0u32), ("</details>", pal.marcador, 0u32)
+            ]
+            for (needle, color, flags) in cases { assert raw_ink(mut v, d, desk, needle) == (color, flags) }
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+/// Anota el alto de cada trozo que se pinta de la hoja del cursor.
+priv layer Strokes(seen: view Mutex<Vec<u32>>): Painter {
+    fn paint(slot: u32, pad: f32, y0: u32, w: u32, h: u32) { if slot == SLOT_ACTIVE { seen.with { s => s.push(h) } } }
+    fn page(page: u32, w: u32, h: u32) {}
+    fn upload(page: u32, x: u32, y: u32, w: u32, h: u32) {}
+    fn draw(draws: [Draw], clear: u32) {}
+}
+
+test "si la hoja cruda cambia de tipo se repinta entera" {
+    let desk = Mutex.new(new_desk())
+    let seen: Mutex<Vec<u32>> = Mutex.new([])
+    provide { Book(desk), Strokes(seen) } {
+        let d = bemd_core.Document.from_bytes("uno\ndos")
+        let v = in_mode(d, 0, 1600.0, 900.0, .Split)
+        seen.with { s => s.clear() }
+        // Ahora es una cita: la segunda línea cambia de color aunque sus tramos sigan igual.
+        v.apply(d.splice(0, 0, "> "))
+        v.render(d, 2, "")
+        assert seen.with { s => s.contains(44) }
+    }
+    let _ = desk.into_inner()
+    let _ = seen.into_inner()
+}
+
+test "en Doble solo la vista de la derecha dibuja y pliega los details" {
+    let text = "<details open>\n<summary>Resumen</summary>\n\nCuerpo\n\n</details>\n\nFin."
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(text)
+        let v = in_mode(d, 0, 1600.0, 900.0, .Split)
+        let divider = split_layout(v).divider.x
+        let left: u64 = 0
+        let right: Vec<Draw> = []
+        for x in page_boxes(v, SUPERFICIE) { if x.x < divider { left += 1 } else { right.push(x) } }
+        assert left == 0 && !right.is_empty()
+        assert raw_all(mut v, d, desk) == text
+        // Donde la izquierda tendría la cabecera no hay nada que plegar.
+        assert !v.toggle_fold_at(d, 200.0, right[0].y + 5.0)
+        assert v.toggle_fold_at(d, right[0].x + 40.0, right[0].y + 5.0)
+    }
+    let _ = desk.into_inner()
 }
 
 /// Todo lo dibujado está en su panel, en la divisoria o en las barras.

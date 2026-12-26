@@ -1192,7 +1192,7 @@ test "cambiar la letra refluye el texto y no mueve la columna" {
                     assert lines > before
                     before = lines
                     // Las líneas llenan la columna con cualquier tamaño: solo sobra menos de una letra.
-                    let letter = (if v.raw { raw_style(DARK) } else { block_style(.Paragraph, DARK) }).para.size * v.scale / 2.0
+                    let letter = (if v.raw { raw_style(.Paragraph, DARK) } else { block_style(.Paragraph, DARK) }).para.size * v.scale / 2.0
                     assert leaf.width.to_f32() <= column + 1.0 && leaf.width.to_f32() > column - letter
                 }
             }

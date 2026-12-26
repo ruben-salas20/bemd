@@ -159,9 +159,16 @@ pub fn sync_pivot(scroll: f32, first: f32, last: f32, height: f32) -> f32 { std.
 
 // ---- Markdown crudo ----
 
-/// Todo el texto del panel izquierdo lleva la misma letra, y las líneas van seguidas.
-priv fn raw_style(pal: Palette) -> BlockStyle {
-    BlockStyle { para: Para { font: MONO, size: 14.5, line: 22.0, color: pal.codigo }, before: 0.0, after: 0.0, inline: false, keep_breaks: true }
+/// Todo el texto del panel izquierdo lleva la misma letra, y las líneas van seguidas. El color y el peso de
+/// títulos y citas van en el estilo base: los tramos en línea los heredan.
+priv fn raw_style(kind: bemd_core.BlockKind, pal: Palette) -> BlockStyle {
+    let (color, flags) = match kind {
+        .Heading(_) => (pal.hueso_vivo, BOLD)
+        .Quote => (pal.hueso_medio, ITALIC)
+        .Callout { .. } => (pal.hueso_medio, 0u32)
+        _ => (pal.codigo, 0u32)
+    }
+    BlockStyle { para: Para { font: MONO, size: 14.5, line: 22.0, color, flags }, before: 0.0, after: 0.0, inline: false, keep_breaks: true }
 }
 
 /// La misma hoja con todas sus líneas, también las vacías del final. Solo le falta el salto que la
@@ -177,9 +184,26 @@ priv fn raw_part(p: Part, b: bemd_core.Buffer, block: u64) -> Part {
     Part { body, lines: newlines_between(b, start, start + body).to_u32() + 1, ..p }
 }
 
-/// Colorea los marcadores de una hoja cruda. `spans` son los marcadores en línea de `text`.
+/// Deja en `out` los marcadores y estilos en línea de una hoja cruda. En una tabla se mira celda a celda,
+/// para que un `**` no se empareje con el de la celda vecina.
+priv fn raw_scan(kind: bemd_core.BlockKind, pal: Palette, mut scanner: bemd_core.InlineScanner, text: [u8], mut piece: Vec<bemd_core.InlineSpan>, mut out: Vec<bemd_core.InlineSpan>) {
+    out.clear()
+    if kind is .Table {
+        let from: u64 = 0
+        for i in 0..=text.len() {
+            if i < text.len() && text[i] != '\n' && (text[i] != '|' || i > 0 && text[i - 1] == '\\') { continue }
+            scan_piece(mut scanner, text, from, i, mut piece, mut out)
+            from = i + 1
+        }
+    } else if block_style(kind, pal).inline {
+        if is_single(kind) { scanner.scan_leaf(text, mut out) } else { scanner.scan(text, mut out) }
+    }
+}
+
+/// Resalta una hoja cruda sin ocultar ningún byte. `spans` son los de `raw_scan`. El código y el
+/// frontmatter se colorean aparte, con `color_code`.
 priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], spans: Vec<bemd_core.InlineSpan>, pal: Palette, mut out: Vec<Run>) {
-    if kind is .Code | .Frontmatter { return line_runs(kind, para, text, part.first, pal, mut out) }
+    if kind is .Html { return raw_tags(para, text, pal, mut out) }
     let at: u64 = 0
     while at < text.len() {
         let start = at
@@ -192,13 +216,15 @@ priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], 
                 if start == 0 {
                     let from = i
                     while i < end && text[i] == '#' { i += 1 }
-                    if i > from { out.push(plain_run(para, from, i, pal.marcador, pal)) }
+                    if i > from { out.push(plain_run(para, from, i, pal.carmesi, pal)) }
                 }
             }
             .Quote | .Callout { .. } => {
                 while i < end && (text[i] == '>' || text[i] == ' ') { i += 1 }
-                if i > start { out.push(plain_run(para, start, i, pal.marcador, pal)) }
-                if part.first && start == 0 && kind is .Callout { .. } { out.push(plain_run(para, i, end, pal.marcador, pal)) }
+                if i > start { out.push(plain_run(para, start, i, pal.carmesi, pal)) }
+                if part.first && start == 0 && kind is .Callout { tone } {
+                    out.push(Run { flags: BOLD, ..plain_run(para, i, end, pal.callout_color(tone), pal) })
+                }
             }
             .List => {
                 if start > 0 || part.mark == .None { continue }
@@ -206,7 +232,7 @@ priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], 
                 while i < end && text[i] != ' ' && text[i] != '\t' { i += 1 }
                 let box = skip_spaces(text, i, end)
                 if is_box(text, box, end) { i = box + 3 }
-                out.push(plain_run(para, from, i, pal.marcador, pal))
+                out.push(plain_run(para, from, i, pal.carmesi, pal))
             }
             .Table => {
                 let row = i
@@ -222,9 +248,32 @@ priv fn raw_runs(kind: bemd_core.BlockKind, part: Part, para: Para, text: [u8], 
             _ => {}
         }
     }
-    if kind is .Heading(_) && closing_mark(text, part.prefix == 0) is .Some(from) { out.push(plain_run(para, from, text.len(), pal.marcador, pal)) }
-    for s in spans {
-        if (s.style & bemd_core.MARKER) != 0 { out.push(plain_run(para, s.start.to_u64(), s.end.to_u64(), pal.marcador, pal)) }
+    if kind is .Heading(_) && closing_mark(text, part.prefix == 0) is .Some(from) { out.push(plain_run(para, from, text.len(), pal.carmesi, pal)) }
+    let first = out.len()
+    inline_runs(para, spans, pal, mut out)
+    // En crudo todo mide lo mismo: el código en línea no se encoge.
+    for i in first..out.len() { out[i].size = para.size }
+}
+
+/// Las etiquetas y los comentarios de un bloque HTML. El texto que hay entre ellos queda como está.
+priv fn raw_tags(para: Para, text: [u8], pal: Palette, mut out: Vec<Run>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.bytes.find_byte(text, at, text.len(), '<')
+        if open == text.len() { return }
+        at = open + 1
+        if at == text.len() { return }
+        let comment = text.len() - open >= 4 && text[open + 1] == '!' && text[open + 2] == '-' && text[open + 3] == '-'
+        if !comment && text[at] != '/' && text[at] != '!' && !std.text.is_ascii_alnum(text[at]) { continue }
+        let close = if comment {
+            std.num.min(std.bytes.find(text, open + 4, text.len(), "-->") + 3, text.len())
+        } else {
+            std.bytes.find_byte(text, open, text.len(), '>') + 1
+        }
+        // Una etiqueta a medio escribir no tiñe el resto.
+        if close > text.len() { continue }
+        out.push(plain_run(para, open, close, if comment { pal.ceniza } else { pal.marcador }, pal))
+        at = close
     }
 }
 

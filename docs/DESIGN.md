@@ -237,6 +237,8 @@ Tampoco cambian los márgenes de la página.
 | **Lectura** | `Ctrl+E` alterna | Sin cursor ni marcadores |
 | **Doble** | `Ctrl+Shift+E` alterna | Markdown crudo a la izquierda, resultado a la derecha |
 
+En Doble, la izquierda enseña todos los bytes del archivo en letra monoespaciada y los resalta con los colores del tema. No dibuja cajas ni tarjetas, y no pliega nada.
+
 ### 3.2 Qué se revela en la vista viva
 
 - **Marcadores de bloque** (`#`, `>`, `-`): aparecen en el margen y el texto no se mueve.

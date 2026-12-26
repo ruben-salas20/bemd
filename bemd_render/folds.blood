@@ -443,10 +443,10 @@ priv fn toggle_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> bool 
 }
 
 /// Dibuja las tarjetas de los `<details>` que tocan los bloques `[from, to]`, debajo de lo que hay en `draws` desde
-/// `base`. Falso si faltó sitio en el atlas.
+/// `base`. Falso si faltó sitio en el atlas. Lo que se puede plegar es común a los dos paneles: el crudo no lo dibuja.
 priv fn emit_details(mut v: View, base: u64, from: u64, to: u64) -> bool needs { Shaper, Painter } {
     let pal = v.pal
-    if v.spots.is_empty() { return true }
+    if v.raw || v.spots.is_empty() { return true }
     let k = v.scale
     v.cards.clear()
     for i in 0..v.spots.len() {

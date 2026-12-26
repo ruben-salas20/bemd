@@ -592,7 +592,7 @@ priv fn View.style(v: View, group: u64) -> BlockStyle { style_of(v, group) }
 
 priv fn style_of(v: View, group: u64) -> BlockStyle {
     let pal = v.pal
-    if v.raw { return raw_style(pal) }
+    if v.raw { return raw_style(v.groups[group].kind, pal) }
     covered_style(v.groups[group].cover, if v.groups[group].note { footnote_style(pal) } else { block_style(v.groups[group].kind, pal) })
 }
 
@@ -925,6 +925,8 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
     if old != new { v.replace_leaves(index, head, old - head - tail, new - head - tail) }
     // Lo pintado con otro estilo no sirve para repintar solo las líneas cambiadas.
     if !same_kind && v.focus is .Some(f) && f.group == index { v.release_focus() }
+    // El panel crudo no tiene `focus`, y el color base de una línea puede cambiar sin que cambien sus tramos.
+    if !same_kind && v.raw && v.active is .Some(a) && a.group == index { v.active = .None }
     for i in 0..new {
         v.groups[index].leaves[i].part = v.parts[i]
         if i >= head && i < new - tail { v.groups[index].leaves[i].dirty = true }
@@ -945,7 +947,7 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
     v.groups[index].note = note
     v.groups[index].stale = false
     if !same_kind { v.groups[index].tones.clear() }
-    if has_tones(b.kind) && !v.raw { retone(mut v, d, index, start, head, old - head - tail, new - head - tail) }
+    if has_tones(b.kind) { retone(mut v, d, index, start, head, old - head - tail, new - head - tail) }
     v.groups[index].grid.clear()
     v.groups[index].flat = false
     // Las filas nuevas aún no tienen altura prevista.
@@ -1301,7 +1303,7 @@ priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index
     v.groups[group].leaves[index].picture = picture
 }
 
-/// Deja en `text` una hoja tal como está en el archivo, y en `runs` el color de sus marcadores.
+/// Deja en `text` una hoja tal como está en el archivo, y en `runs` su resaltado.
 priv fn View.raw_text(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64, para: Para, mut map: TextMap) {
     let pal = v.pal
     let kind = v.groups[group].kind
@@ -1311,8 +1313,13 @@ priv fn View.raw_text(mut v: View, d: bemd_core.Document, group: u64, index: u64
     normalize(mut v.text.slice_mut(0, v.text.len()), true)
     v.runs.clear()
     v.spans.clear()
-    if block_style(kind, pal).inline { if is_single(kind) { v.scanner.scan_leaf(v.text, mut v.spans) } else { v.scanner.scan(v.text, mut v.spans) } }
-    raw_runs(kind, part, para, v.text, v.spans, pal, mut v.runs)
+    if has_tones(kind) {
+        color_code(mut v, d, group, index, start - part.from, para)
+    } else {
+        raw_scan(kind, pal, mut v.scanner, v.text, mut v.piece, mut v.spans)
+        raw_runs(kind, part, para, v.text, v.spans, pal, mut v.runs)
+    }
+    // Sin cajas de código ni marcadores que ocultar.
     v.spans.clear()
     v.fragments.read("", v.spans)
     map.cuts.clear()
