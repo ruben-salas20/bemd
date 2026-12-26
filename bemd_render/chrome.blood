@@ -451,6 +451,12 @@ pub fn Chrome.hit_action(c: Chrome, x: f32, y: f32) -> ChromeAction {
     .None
 }
 
+/// El punto está sobre un aviso pintado como error. Siempre falso si no hay ninguno.
+pub fn Chrome.hit_error(c: Chrome, x: f32, y: f32) -> bool {
+    let notice = c.label(.Notice)
+    c.conflict && c.notice.len() > 0 && notice.text.len() > 0 && contains(notice.band, x, y)
+}
+
 /// El punto está sobre la pista `F1 atajos`. Siempre falso si no se ve.
 pub fn Chrome.hit_help(c: Chrome, x: f32, y: f32) -> bool {
     let hint = c.label(.Help)

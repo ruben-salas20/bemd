@@ -123,16 +123,17 @@ priv fn errno_of(kind: std.sys.IoKind) -> i32 {
 @derive(Copy, Eq, Show)
 pub enum FileState {
     Synced
-    /// Otro programa cambió el archivo y aquí hay ediciones. Lo resuelve la persona.
+    /// Otro programa cambió el archivo y no dice lo mismo que aquí. Lo resuelve la persona.
     Conflict
     /// El archivo ya no está. Guardar lo vuelve a crear.
     Missing
 }
 
+@derive(Copy)
 pub enum DiskAction {
     Keep
-    /// Cambió por fuera y aquí no hay ediciones: hay que mostrar estos bytes.
-    Reload { bytes: Vec<u8> }
+    /// El disco dice byte a byte lo mismo que el búfer: lo de aquí está guardado.
+    Agrees
 }
 
 /// Lo que cambia siempre que cambia el archivo. Si coincide, no hace falta leerlo.
@@ -156,13 +157,15 @@ pub struct FileTracker {
     priv stamp: Option<Stamp>
     /// Última pulsación con cambios sin guardar.
     priv typed_at: Option<u64>
+    /// El disco cambió por fuera y la persona aún no ha decidido. Sobrevive a que el archivo se borre y vuelva.
+    priv unreviewed: bool
 }
 
 /// `bytes` es lo que se leyó de `path`, vacío si no existía.
 pub fn FileTracker.new(path: str, bytes: [u8]) -> FileTracker {
     FileTracker {
         path: path.clone(), state: .Synced, autosave_enabled: false, autosave_delay_ns: AUTOSAVE_DELAY_NS
-        digest: std.hash.blake3(bytes), stamp: .None, typed_at: .None
+        digest: std.hash.blake3(bytes), stamp: .None, typed_at: .None, unreviewed: false
     }
 }
 
@@ -186,18 +189,25 @@ pub fn FileTracker.saved(mut t: FileTracker, buffer: bemd_core.Buffer) {
     // no coincidirá con el resumen y se verá el cambio.
     t.stamp = .None
     t.state = .Synced
+    t.unreviewed = false
     t.typed_at = .None
+}
+
+priv fn FileTracker.conflict(mut t: FileTracker) {
+    t.state = .Conflict
+    t.unreviewed = true
 }
 
 /// Mira el disco y aplica la política de cambios externos. Llamarla de más no hace daño.
 ///
-/// Con ediciones locales nunca elige: deja `state` en `.Conflict`.
-pub fn FileTracker.check(mut t: FileTracker, buffer: bemd_core.Buffer, unsaved: bool) -> DiskAction needs { std.sys.Fs } {
+/// Nunca carga nada solo, haya o no ediciones: si el disco cambió y no coincide con `buffer`, deja `state`
+/// en `.Conflict`.
+pub fn FileTracker.check(mut t: FileTracker, buffer: bemd_core.Buffer) -> DiskAction needs { std.sys.Fs } {
     let stamp = try { stamp_of(t.path)? } catch {
         std.sys.IoError { kind, .. } => {
             t.stamp = .None
             if !(kind is .NotFound) {
-                t.state = .Conflict
+                t.conflict()
             } else if t.digest != std.hash.blake3("") {
                 t.state = .Missing
             }
@@ -210,27 +220,25 @@ pub fn FileTracker.check(mut t: FileTracker, buffer: bemd_core.Buffer, unsaved: 
         // decisión de la persona.
         OpenError.NotText { .. } | OpenError.Io { .. } => {
             t.stamp = .Some(stamp)
-            t.state = .Conflict
+            t.conflict()
             return .Keep
         }
     }
     t.stamp = .Some(stamp)
     let digest = std.hash.blake3(bytes)
+    if digest == digest_of(buffer) {
+        t.digest = digest
+        t.state = .Synced
+        t.unreviewed = false
+        return .Agrees
+    }
     if digest == t.digest {
-        if t.state is .Missing { t.state = .Synced }
+        if t.state is .Missing { t.state = if t.unreviewed { .Conflict } else { .Synced } }
         return .Keep
     }
     t.digest = digest
-    if digest == digest_of(buffer) {
-        t.state = .Synced
-        return .Keep
-    }
-    if unsaved {
-        t.state = .Conflict
-        return .Keep
-    }
-    t.state = .Synced
-    .Reload { bytes }
+    t.conflict()
+    .Keep
 }
 
 priv fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -242,6 +250,7 @@ priv fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoErro
 /// No escribe nada.
 pub fn FileTracker.keep_mine(mut t: FileTracker) {
     if t.state is .Conflict { t.state = .Synced }
+    t.unreviewed = false
 }
 
 /// «Cargar lo del disco»: devuelve lo que hay ahora. Si no se puede leer, el conflicto sigue.
@@ -253,6 +262,7 @@ pub fn FileTracker.load_disk(mut t: FileTracker) -> Vec<u8> needs { std.sys.Fs }
     t.stamp = .Some(stamp)
     t.digest = std.hash.blake3(bytes)
     t.state = .Synced
+    t.unreviewed = false
     t.typed_at = .None
     bytes
 }
@@ -280,7 +290,7 @@ pub struct Difference {
 }
 
 /// El menor trozo seguido que convierte `buffer` en `bytes`, en fronteras de carácter.
-/// Recargar solo ese trozo mantiene el cursor, el desplazamiento y el historial.
+/// Cambiar solo ese trozo mantiene el cursor, el desplazamiento y el historial.
 pub fn difference(buffer: bemd_core.Buffer, bytes: [u8]) -> Difference {
     let old = buffer.len()
     let new = bytes.len()

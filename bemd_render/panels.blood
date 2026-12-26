@@ -430,6 +430,9 @@ pub fn View.fold_files(mut v: View) {
 /// un clic fuera de ella.
 pub fn View.toolbar_at(v: View, x: f32, y: f32) -> ChromeAction { if has_palette(v) { .None } else { v.chrome.hit_action(x, y) } }
 
+/// El punto está sobre un aviso de error de la barra superior.
+pub fn View.hit_error(v: View, x: f32, y: f32) -> bool { !has_palette(v) && v.chrome.hit_error(x, y) }
+
 /// El punto está sobre la pista `F1 atajos` de la barra inferior.
 pub fn View.hit_help(v: View, x: f32, y: f32) -> bool { v.chrome.hit_help(x, y) }
 

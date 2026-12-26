@@ -258,13 +258,17 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
 
 - **Byte a byte:** abrir y guardar sin editar deja el archivo idéntico. Se conservan `\r\n`, espacios finales y la falta de salto de línea al final.
 - **Guardar:** escribe un temporal, lo asegura en disco y lo renombra. Conserva los permisos y, si la ruta es un enlace simbólico, escribe en su destino.
-- **Cambios sin guardar:** los hay si el texto difiere del último guardado o leído. Escribir algo y borrarlo no cuenta. Se comparan la longitud y una huella de 64 bits (FNV-1a).
+- **Cambios sin guardar:** los hay si el texto difiere del último guardado o leído, o del disco tras conservar lo tuyo. Escribir algo y borrarlo no cuenta. Se comparan la longitud y una huella de 64 bits (FNV-1a).
 - **Archivo que no es UTF-8:** muestra un error y no lo abre, para no dañarlo.
 - **Archivo de solo lectura:** se abre, pero guardar avisa y no lo sustituye. `Ctrl+Shift+S` lo guarda en otro sitio.
 - **Autoguardado:** desactivado. Al activarlo, guarda tras 800 ms sin teclear, o lo que diga `autosave_ms`.
-- **Cambio externo sin ediciones tuyas:** se recarga y conserva la posición.
-- **Cambio externo con ediciones tuyas:** la barra ofrece `Alt+V` (revisar), `Alt+M` (conservar lo mío) y `Alt+D` (cargar lo del disco). Nunca decide solo.
-- **Revisar cambios externos:** `Alt+V`, o «Revisar cambios externos» en `Ctrl+T`, compara el texto con el del disco y enseña cada diferencia.
+- **Cambio externo:** nunca se carga solo, tengas ediciones o no. La barra ofrece `Alt+V` (revisar), `Alt+M` (conservar lo mío) y `Alt+D` (cargar lo del disco).
+  - Hasta que decidas, `Ctrl+S` y el autoguardado no escriben.
+  - Si el disco dice byte a byte lo mismo que el texto, como tras un `touch`, no avisa.
+  - `Alt+D` carga el disco en una edición que se deshace, conserva la posición y deja el documento guardado.
+  - `Alt+M` conserva el texto. Como difiere del disco, queda sin guardar: `Ctrl+S` lo sobrescribe, y cerrar avisa.
+  - Con un cambio pendiente y sin ediciones tuyas, cerrar o abrir otro no pregunta: en el disco queda la versión nueva.
+- **Revisar cambios externos:** `Alt+V`, un clic en el aviso o «Revisar cambios externos» en `Ctrl+T` compara el texto con el del disco y enseña cada diferencia.
   - Aceptar una la aplica como una edición que se deshace. Rechazarla la quita de la lista.
   - «Aceptar todo» deja el texto del disco en una sola edición, incluido lo que se rechazó antes. «Rechazar todo» equivale a `Alt+M`.
   - Si el resultado es igual que el disco, el archivo queda como guardado.

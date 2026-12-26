@@ -72,6 +72,9 @@ pub fn History.mark_saved(mut h: History) {
     h.open = false
 }
 
+/// Ningún estado del historial es ya el del disco.
+pub fn History.forget_saved(mut h: History) { h.saved_at = .None }
+
 pub fn History.is_saved(h: History) -> bool { h.saved_at is .Some(n) && n == h.state() }
 
 /// Deshace el último cambio en `d`. `.None` si no queda nada.

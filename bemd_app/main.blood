@@ -225,7 +225,7 @@ priv fn Session.follow_file(mut s: Session) needs { Platform, std.sys.Fs } {
         s.editor.view.set_notice("No puedo avisar si otro programa cambia este archivo: ${last_error()}")
     }
     // Pudo cambiar entre la lectura y la vigilancia.
-    let _ = s.sync_disk()
+    s.sync_disk()
 }
 
 /// La ruta y la marca de «sin guardar» de la barra superior.
@@ -238,7 +238,7 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
     if is_held_confirmation(ev) { return }
     match ev.kind {
         EV_FILE_CHANGED => {
-            let _ = s.sync_disk()
+            s.sync_disk()
             s.follow_review()
         }
         EV_DIR_CHANGED => { s.rescan() }
@@ -264,7 +264,7 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             if ev.kind == EV_KEY && !s.editor.view.help.open && !s.editor.view.diff_open() && s.shortcut(ev) { return }
             if (ev.kind == EV_TEXT || ev.kind == EV_KEY) && s.pending.is_some() { s.cancel() }
             // El aviso de que el archivo se borró pudo perderse: se mira antes de cerrar.
-            if ev.kind == EV_QUIT || ev.kind == EV_KEY && ev.key == 'q' && (ev.mods & MOD_CTRL) != 0 { let _ = s.sync_disk() }
+            if ev.kind == EV_QUIT || ev.kind == EV_KEY && ev.key == 'q' && (ev.mods & MOD_CTRL) != 0 { s.sync_disk() }
             let hinted = s.editor.hinting
             let edits = s.editor.edits
             let size = s.editor.view.font_size()
@@ -387,6 +387,7 @@ priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bem
         .Run { id } => { s.run_command(id) }
         .FollowLink { path, anchor } => { s.follow_link(path, anchor) }
         .Review { action } => { s.answer_review(action) }
+        .ErrorNotice => { if s.tracker.state is .Conflict { s.review_disk() } }
     }
 }
 
@@ -736,23 +737,19 @@ priv fn Session.show_state(mut s: Session) {
     }
 }
 
-/// Compara con el disco y recarga si procede. Verdadero si recargó.
-priv fn Session.sync_disk(mut s: Session) -> bool needs { std.sys.Fs } {
-    if s.editor.path.is_none() { return false }
+/// Compara con el disco. Un cambio ajeno nunca entra solo: deja el aviso de revisión.
+priv fn Session.sync_disk(mut s: Session) needs { std.sys.Fs } {
+    if s.editor.path.is_none() { return }
     let before = s.tracker.state
-    let action = s.tracker.check(s.editor.doc.buffer, s.editor.unsaved())
-    if s.tracker.state != before { s.show_state() }
-    match action {
-        .Keep => false
-        .Reload { bytes } => {
-            s.adopt(bytes)
-            true
-        }
+    if s.tracker.check(s.editor.doc.buffer) is .Agrees {
+        s.editor.mark_saved()
+        s.refresh_bar()
     }
+    if s.tracker.state != before { s.show_state() }
 }
 
-/// Muestra `bytes`, que es lo que hay en el disco. Entra como una edición normal: conserva la
-/// posición y se puede deshacer.
+/// Muestra `bytes`, que es lo que hay en el disco y se ha pedido cargar. Entra como una edición normal:
+/// conserva la posición y se puede deshacer.
 priv fn Session.adopt(mut s: Session, bytes: [u8]) {
     let d = difference(s.editor.doc.buffer, bytes)
     if d.removed > 0 || d.added > 0 { s.patch(d, bytes[d.at..d.at + d.added]) }
@@ -777,7 +774,7 @@ priv fn Session.patch(mut s: Session, d: Difference, text: [u8]) {
     s.editor.view.scroll_by(0.0)
 }
 
-/// Dónde queda `at` en el texto recargado.
+/// Dónde queda `at` en el texto cargado.
 priv fn Session.after(s: Session, d: Difference, at: u64) -> u64 { bemd_core.floor_boundary(s.editor.doc.buffer, d.map(at)) }
 
 priv fn Session.load_disk(mut s: Session) needs { std.sys.Fs } {
@@ -815,7 +812,7 @@ priv fn Session.read_disk(mut s: Session) -> Option<Vec<u8>> needs { std.sys.Fs 
 /// `Alt+V`: enseña bloque a bloque en qué se diferencia el disco de lo que hay aquí.
 priv fn Session.review_disk(mut s: Session) needs { std.sys.Fs } {
     if s.editor.path.is_none() { return s.editor.hint("Este documento aún no tiene archivo. Ctrl+S lo guarda.") }
-    let _ = s.sync_disk()
+    s.sync_disk()
     let .Some(disk) = s.read_disk() else { return }
     let hunks = bemd_core.compute_diff(s.editor.text(), disk)
     if hunks.is_empty() {
@@ -841,10 +838,14 @@ priv fn Session.close_review(mut s: Session) {
     s.editor.view.close_diff()
 }
 
-/// Se conserva lo de aquí: el próximo guardado sustituye lo del disco.
-priv fn Session.keep_mine(mut s: Session) {
+/// Se conserva lo de aquí: el próximo guardado sustituye lo del disco. Si difieren, queda sin guardar.
+priv fn Session.keep_mine(mut s: Session) needs { std.sys.Fs } {
     s.tracker.keep_mine()
     s.show_state()
+    let .Some(path) = s.editor.path else { return }
+    // En crudo: lo que haya puede no ser texto. Si no se puede leer, se compara con un archivo vacío.
+    let disk: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    s.editor.keep_over(disk)
 }
 
 priv fn Session.answer_review(mut s: Session, action: bemd_render.DiffAction) needs { std.sys.Fs } {
@@ -876,7 +877,7 @@ priv fn Session.answer_review(mut s: Session, action: bemd_render.DiffAction) ne
 }
 
 /// Vuelve a comparar. Sin bloques pendientes, se cierra: o ya es todo lo del disco, o lo rechazado se conserva.
-priv fn Session.refresh_review(mut s: Session) {
+priv fn Session.refresh_review(mut s: Session) needs { std.sys.Fs } {
     if !s.editor.view.diff_open() { return }
     let .Some(r) = s.review else { return }
     let local = s.editor.text()
@@ -903,7 +904,7 @@ priv fn Session.ask_save_as(mut s: Session) needs { Platform, std.sys.Fs } {
 
 priv fn Session.save(mut s: Session) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     let .Some(path) = s.editor.path.clone() else { return s.ask_save_as() }
-    if s.sync_disk() { return }
+    s.sync_disk()
     if s.tracker.state is .Conflict {
         s.pending = .None
         s.show_state()
@@ -958,7 +959,7 @@ priv fn Session.request(mut s: Session, move next: Next) needs { Platform, std.s
     // El velo taparía la pregunta.
     s.editor.view.help.close()
     s.close_review()
-    let _ = s.sync_disk()
+    s.sync_disk()
     if !s.editor.at_risk() { return s.go(next) }
     let action = match next {
         .Open { path, .. } => "abrir ${display_path(path, s.home)}"

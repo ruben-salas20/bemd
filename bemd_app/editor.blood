@@ -77,6 +77,8 @@ pub enum SideRequest {
     FollowLink { path: str, anchor: Option<str> }
     /// Lo pulsado en la revisión de cambios externos.
     Review { action: bemd_render.DiffAction }
+    /// Un clic en un aviso de error de la barra superior.
+    ErrorNotice
 }
 
 /// Lo que abarca cada paso de un arrastre: depende de si empezó con uno, dos o tres clics.
@@ -169,6 +171,15 @@ pub fn Editor.mark_saved(mut e: Editor) {
     e.saved_len = e.doc.buffer.len()
     e.saved_hash = e.doc.buffer.content_hash()
     e.as_saved = true
+}
+
+/// El disco tiene `disk` y aquí se conserva lo que haya. Si no coinciden, cuenta como sin guardar.
+pub fn Editor.keep_over(mut e: Editor, disk: [u8]) {
+    e.history.forget_saved()
+    e.saved_len = disk.len()
+    e.saved_hash = std.hash.fnv1a(disk)
+    e.compare_saved()
+    e.refresh_title()
 }
 
 /// Descartar el documento perdería texto que no está en ningún otro sitio.
@@ -698,7 +709,12 @@ priv fn Editor.replace_all(mut e: Editor) {
 /// Un clic en un botón de las barras. Falso si ahí no hay ninguno.
 priv fn Editor.press_toolbar(mut e: Editor, ev: Event) -> bool {
     let action = e.view.toolbar_at(ev.x, ev.y)
-    if action is .None { return false }
+    if action is .None {
+        if !e.view.hit_error(ev.x, ev.y) { return false }
+        e.on_panel = true
+        if ev.clicks < 2 { e.asked = .ErrorNotice }
+        return true
+    }
     e.on_panel = true
     // Pulsar deprisa cambia de modo, de panel o de tamaño cada vez; en los demás, un doble clic cuenta una vez.
     if ev.clicks >= 2 && !(action is .CycleMode | .ToggleSidebar | .ZoomOut | .ZoomIn) { return true }

@@ -51,8 +51,8 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 - **Imágenes locales** en PNG, JPEG, WebP y SVG.
 - **Tres modos y Zen.** Viva, Lectura, Doble y pantalla limpia.
 - **Enlaces que llevan a su sitio,** con `Ctrl`+clic. Una web se abre en tu navegador; `references/guia.md`, en `bemd`; `#titulo` salta a ese título.
-- **Tu archivo es sagrado.** Abrir y guardar sin editar lo deja idéntico, byte a byte. Si otro programa lo cambia, `bemd` lo detecta.
-- **Revisa lo que cambió un agente.** `Alt+V` compara tu texto con el del disco, y aceptas o rechazas cada cambio por separado.
+- **Tu archivo es sagrado.** Abrir y guardar sin editar lo deja idéntico, byte a byte. Si otro programa lo cambia, `bemd` avisa y no recarga nada por su cuenta.
+- **Revisa lo que cambió un agente.** Aunque no hayas editado nada, sus cambios esperan tu decisión. `Alt+V` los enseña para aceptar o rechazar cada uno, `Alt+D` los carga todos y `Alt+M` conserva lo tuyo.
 - **Sigue donde lo dejaste.** Recuerda el último archivo, la última carpeta y el tamaño de letra.
 
 **Límites:** solo abre texto UTF-8 y solo enseña imágenes locales. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
@@ -197,6 +197,7 @@ Un enlace a un archivo nunca lo ejecuta: si no es texto, `bemd` avisa y no lo ab
 | `Alt+D` | Descartar tus cambios, si ibas a abrir otro documento |
 | `Esc` | Cancelar y seguir en este documento |
 
+Un clic en el aviso de cambios externos también abre la revisión.
 Al revisar cambios, `↑` y `↓` van de uno a otro. `a` o `Enter` acepta el elegido y `r` lo rechaza.
 `Ctrl+Z` deshace lo aceptado, y `Esc` cierra la revisión.
 

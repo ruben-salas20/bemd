@@ -2751,6 +2751,8 @@ test "crear, renombrar y tirar a la papelera desde el panel de archivos" {
             // Y se vigila con su nombre nuevo.
             drain(mut s)
             outside(mut s, moved, "ajeno")?
+            assert s.tracker.state == .Conflict && content(s) == "texto"
+            push(mut s, EV_KEY, 'd', MOD_ALT, "")
             assert content(s) == "ajeno"
 
             // Renombrar la carpeta que lo contiene se lo lleva detrás.
@@ -2957,6 +2959,78 @@ test "al acabar la revisión, el archivo queda como el disco o se conserva lo re
         push(mut s, EV_KEY, 'v', MOD_ALT, "")
         click_diff(mut s, "Rechazar todo", 1)
         assert !s.editor.view.diff_open() && s.tracker.state == .Synced && content(s) == mine && s.editor.unsaved()
+        Platform.close()
+    }
+}
+
+test "sin ediciones propias, lo que cambia un agente espera revisión: se acepta un bloque y se rechaza otro" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("agente", 1200, 800, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, REVIEWED)?
+        let s = Session.new(REVIEWED, .Some(file.clone()), .None)
+        s.editor.render()
+        let disk = REVIEWED.replace("uno", "UNO").replace("cinco", "CINCO")
+
+        // Reescribir lo mismo no molesta.
+        outside(mut s, file, REVIEWED)?
+        assert s.tracker.state == .Synced && s.editor.view.chrome.notice.is_empty()
+
+        outside(mut s, file, disk)?
+        assert content(s) == REVIEWED && s.tracker.state == .Conflict && !s.editor.unsaved()
+        assert s.editor.view.chrome.notice == "Cambios externos: Alt+V revisar · Alt+M mío · Alt+D disco"
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert holds(file, disk)?
+
+        push(mut s, EV_KEY, 'v', MOD_ALT, "")
+        s.editor.render()
+        assert s.editor.view.diff_open() && s.editor.view.hunks.len() == 2 && content(s) == REVIEWED
+        press_letter(mut s, 'a', "a", 0)
+        press_letter(mut s, 'r', "r", 0)
+        let result = REVIEWED.replace("uno", "UNO")
+        assert !s.editor.view.diff_open() && content(s) == result
+        assert s.tracker.state == .Synced && s.editor.unsaved() && holds(file, disk)?
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert holds(file, result)? && !s.editor.unsaved()
+        Platform.close()
+    }
+}
+
+test "conservar lo de aquí sin haber editado lo deja sin guardar, y el aviso se puede pulsar" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("conservar", 1200, 800, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let disk = REVIEWED.replace("uno", "UNO")
+
+        for reject_all in [false, true] {
+            put(file, REVIEWED)?
+            let s = Session.new(REVIEWED, .Some(file.clone()), .None)
+            s.editor.render()
+            outside(mut s, file, disk)?
+            if reject_all {
+                // Un clic en el aviso abre la revisión.
+                s.editor.render()
+                let band = s.editor.view.chrome.label(.Notice).band
+                s.handle(Event { kind: EV_MOUSE_DOWN, x: band.x + 4.0, y: band.y + band.h / 2.0, clicks: 1 })
+                assert s.editor.view.diff_open() && s.editor.view.hunks.len() == 1
+                click_diff(mut s, "Rechazar todo", 1)
+            } else {
+                push(mut s, EV_KEY, 'm', MOD_ALT, "")
+            }
+            assert content(s) == REVIEWED && s.tracker.state == .Synced && s.editor.unsaved() && holds(file, disk)?
+            // Cerrar avisa; escribir y borrar no lo da por guardado.
+            push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+            assert !s.editor.quit
+            push(mut s, EV_TEXT, 0, 0, "x")
+            push(mut s, EV_KEY, KEY_BACKSPACE, 0, "")
+            assert s.editor.unsaved()
+            push(mut s, EV_KEY, 's', MOD_CTRL, "")
+            assert holds(file, REVIEWED)? && !s.editor.unsaved()
+        }
         Platform.close()
     }
 }

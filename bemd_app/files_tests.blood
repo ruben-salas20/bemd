@@ -206,15 +206,13 @@ test "no se abre lo que no es UTF-8" {
     }
 }
 
-/// `check` como texto: lo recargado, o el estado en que queda.
-priv fn look(mut t: FileTracker, text: str, unsaved: bool) -> str needs { std.sys.Fs } {
-    match t.check(bemd_core.Buffer.from_bytes(text), unsaved) {
-        .Reload { bytes } => std.text.from_utf8_lossy(bytes)
-        .Keep => match t.state {
-            .Synced => "="
-            .Conflict => "conflicto"
-            .Missing => "falta"
-        }
+/// El estado en que deja `check` el archivo, con `text` en el búfer.
+priv fn look(mut t: FileTracker, text: str) -> str needs { std.sys.Fs } {
+    let _ = t.check(bemd_core.Buffer.from_bytes(text))
+    match t.state {
+        .Synced => "="
+        .Conflict => "conflicto"
+        .Missing => "falta"
     }
 }
 
@@ -225,27 +223,27 @@ test "los guardados propios no son cambios externos" {
         let file = dir.join("a.md")?
         put(file, "uno")?
         let t = FileTracker.new(file, "uno")
-        assert look(mut t, "uno", false) == "="
-        assert look(mut t, "uno y más", true) == "="
+        assert look(mut t, "uno") == "="
+        assert look(mut t, "uno y más") == "="
 
         // Guardar y seguir tecleando antes de que llegue el aviso.
         assert save_code(file, "dos") == 0
         t.saved(bemd_core.Buffer.from_bytes("dos"))
-        assert look(mut t, "dos y pico", true) == "="
+        assert look(mut t, "dos y pico") == "="
 
         // Reescribir lo mismo, por ejemplo con `touch`, tampoco cuenta.
         put(file, "dos")?
-        assert look(mut t, "dos y pico", true) == "="
+        assert look(mut t, "dos y pico") == "="
 
         // Alguien escribe entre nuestro guardado y el aviso: eso sí es ajeno.
         assert save_code(file, "tres") == 0
         t.saved(bemd_core.Buffer.from_bytes("tres"))
         put(file, "ajeno")?
-        assert look(mut t, "tres y pico", true) == "conflicto"
+        assert look(mut t, "tres y pico") == "conflicto"
     }
 }
 
-test "un cambio externo se recarga sin ediciones y espera decisión con ellas" {
+test "un cambio externo nunca entra solo: espera decisión, con ediciones o sin ellas" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("bemd")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -253,34 +251,34 @@ test "un cambio externo se recarga sin ediciones y espera decisión con ellas" {
         put(file, "uno")?
         let t = FileTracker.new(file, "uno")
 
-        // Mismo tamaño: el tamaño solo no basta para verlo.
+        // Sin ediciones y con el mismo tamaño: también se ve, y no se va solo aunque lleguen más avisos.
         put(file, "dos")?
-        assert look(mut t, "uno", false) == "dos"
-        assert look(mut t, "dos", false) == "="
-
-        // Con ediciones: conflicto, y no se va solo aunque lleguen más avisos.
-        put(file, "tres")?
-        assert look(mut t, "dos mío", true) == "conflicto"
-        assert look(mut t, "dos mío", true) == "conflicto"
+        assert look(mut t, "uno") == "conflicto"
+        assert look(mut t, "uno") == "conflicto"
+        // Si el disco vuelve a decir lo mismo que aquí, no hay nada que decidir.
+        put(file, "uno")?
+        assert t.check(bemd_core.Buffer.from_bytes("uno")) is .Agrees && t.state == .Synced
 
         // «Conservar lo mío»: se acepta esa versión, no las siguientes.
+        put(file, "tres")?
+        assert look(mut t, "dos mío") == "conflicto"
         t.keep_mine()
-        assert look(mut t, "dos mío", true) == "="
+        assert look(mut t, "dos mío") == "="
         put(file, "cuatro")?
-        assert look(mut t, "dos mío", true) == "conflicto"
+        assert look(mut t, "dos mío") == "conflicto"
 
         // «Cargar lo del disco».
         assert std.text.from_utf8_lossy(t.load_disk()?) == "cuatro"
-        assert look(mut t, "cuatro", false) == "="
+        assert look(mut t, "cuatro") == "="
 
         // Si ya es igual a lo que se edita, no hay nada que decidir.
         put(file, "cinco")?
-        assert look(mut t, "cinco", true) == "="
+        assert look(mut t, "cinco") == "="
 
         // Un cambio a algo que no es texto nunca se carga ni se pisa sin preguntar.
         let bad: Vec<u8> = [0xff]
         std.sys.Fs.write(file, bad)?
-        assert look(mut t, "cinco", false) == "conflicto"
+        assert look(mut t, "cinco") == "conflicto"
         let loaded = try {
             t.load_disk()?
             true
@@ -296,18 +294,24 @@ test "un archivo borrado se avisa y no vacía el documento" {
         let file = dir.join("a.md")?
         // Uno que aún no se ha creado no falta.
         let t = FileTracker.new(file, "")
-        assert look(mut t, "", false) == "="
+        assert look(mut t, "") == "="
         put(file, "uno")?
-        assert look(mut t, "", false) == "uno"
+        assert look(mut t, "") == "conflicto"
+        assert look(mut t, "uno") == "conflicto"
+        t.keep_mine()
         std.sys.Fs.remove(file)?
-        assert look(mut t, "uno", false) == "falta"
+        assert look(mut t, "uno") == "falta"
         put(file, "uno")?
-        assert look(mut t, "uno", false) == "="
+        assert look(mut t, "uno") == "="
         std.sys.Fs.remove(file)?
-        assert look(mut t, "uno", false) == "falta"
+        assert look(mut t, "uno") == "falta"
         put(file, "otro")?
-        assert look(mut t, "uno", false) == "otro"
-        assert t.state == .Synced
+        assert look(mut t, "uno") == "conflicto"
+        // Borrar y volver a crear no da por revisado lo que estaba pendiente.
+        std.sys.Fs.remove(file)?
+        assert look(mut t, "uno") == "falta"
+        put(file, "otro")?
+        assert look(mut t, "uno") == "conflicto"
     }
 }
 
@@ -508,9 +512,11 @@ test "abrir, guardar y resolver conflictos de principio a fin" {
         let s = Session.new(read_document(file)?, .Some(file.clone()), .None)
         s.editor.render()
 
-        // Sin ediciones: recarga, y el cursor sigue junto al mismo texto.
+        // Sin ediciones tampoco entra solo. `Alt+D` lo carga, y el cursor sigue junto al mismo texto.
         s.editor.selection = bemd_core.Selection.at(5)
         outside(mut s, file, "cabecera\n\nuno\n\ndos\n\ntres")?
+        assert content(s) == "uno\n\ndos\n\ntres" && s.tracker.state == .Conflict && !s.editor.unsaved()
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
         s.editor.render()
         assert content(s) == "cabecera\n\nuno\n\ndos\n\ntres"
         assert s.editor.selection.head == 15 && !s.editor.unsaved()
@@ -578,7 +584,9 @@ test "abrir, guardar y resolver conflictos de principio a fin" {
         assert s.editor.path == .Some(third.clone()) && holds(third, content(s))?
         drain(mut s)
         outside(mut s, third, "cambiado")?
-        assert content(s) == "cambiado"
+        assert s.tracker.state == .Conflict && content(s) != "cambiado"
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
+        assert content(s) == "cambiado" && !s.editor.unsaved()
         // Si no se puede guardar ahí, el documento conserva su archivo.
         push(mut s, EV_DIALOG_SAVE, 0, 0, dir.join("no/existe.md")?)
         assert s.editor.path == .Some(third.clone())
@@ -776,7 +784,7 @@ test "si no se puede guardar, cerrar vuelve a preguntar" {
     }
 }
 
-test "recargar con un arrastre a medias suelta el ratón y ajusta lo que apuntaba al texto" {
+test "cargar lo del disco con un arrastre a medias suelta el ratón y ajusta lo que apuntaba al texto" {
     provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
         assert Platform.open("arrastre", 1000, 600, 1.0, HIDDEN | OFFSCREEN) == 0
         let dir = std.r#test.TempDir.with_prefix("bemd")?
@@ -794,6 +802,8 @@ test "recargar con un arrastre a medias suelta el ratón y ajusta lo que apuntab
         assert s.editor.selection.head == 54 && s.editor.drag.is_some()
 
         outside(mut s, file, "a")?
+        assert content(s) == text && s.editor.drag.is_some()
+        push(mut s, EV_KEY, 'd', MOD_ALT, "")
         assert content(s) == "a" && s.editor.drag.is_none()
         assert s.editor.selection.anchor <= 1 && s.editor.selection.head <= 1
         assert s.editor.clicked.0 <= 1 && s.editor.clicked.1 <= 1 && s.editor.origin <= 1
