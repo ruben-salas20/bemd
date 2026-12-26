@@ -3,7 +3,7 @@
 `bemd` (Blood Editor Markdown) es un editor de Markdown que parece una página impresa en tinta sobre obsidiana.
 Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
 
-**Estado:** v1 completa. Las fases 0 a 4 están hechas, incluida la corrección de la revisión independiente.
+**Estado:** v2 completa. A las fases 0 a 4 de la v1 se suman las tres olas de la v2 (sección 6).
 
 | Si buscas | Ve a |
 |---|---|
@@ -27,7 +27,7 @@ Está escrito en Blood 0.0.20, con SDL3, Pango y Cairo.
 | Revisar textos que irán a Linear | Listas, casillas, código y enlaces fieles |
 | Revisar textos que irán a GitHub | GFM: tablas, código, casillas y callouts `> [!NOTE]` |
 
-No es un gestor de notas: no hay bóvedas ni enlaces entre notas.
+No es un gestor de notas: no hay bóvedas ni enlaces `[[wiki]]`. Los enlaces son los de Markdown.
 
 ### 1.2 Principios
 
@@ -48,7 +48,7 @@ No es un gestor de notas: no hay bóvedas ni enlaces entre notas.
 | Imágenes | Solo locales: PNG, JPEG, WebP y SVG |
 | Compilador | Blood 0.0.20 |
 
-**Fuera de la v1:** pestañas, fórmulas, Mermaid, exportar a PDF, corrector y complementos.
+**Fuera del alcance:** pestañas, fórmulas, Mermaid, exportar a PDF, corrector y complementos.
 
 ## 2. Sistema visual
 
@@ -90,7 +90,10 @@ El error lleva siempre texto, para no confundirlo con el acento.
 | `WARNING` | `#d1bc8c` |
 | `CAUTION` | `#ff4258` |
 
-**Código** (tonos de `pkg/syntax`)
+**Código**
+
+`pkg/syntax` reconoce Blood, Rust, JavaScript, TypeScript, Python, shell, JSON, C, SQL y diff.
+`bemd_core/highlight.blood` añade YAML, Go, HTML y XML, CSS y SCSS, y TOML. Otro lenguaje se queda sin color.
 
 | Tono | Color |
 |---|---|
@@ -143,7 +146,9 @@ Tampoco cambian los márgenes de la página.
 | Barra superior | 36 px | Botones `☰`, `Abrir`, `Carpeta` y `Guardar` (con gota si hay cambios sin guardar), ruta, y botones del modo, `Buscar` y `?` |
 | Lienzo | 720 px, centrado | Margen de 64 px a la izquierda para marcadores |
 | Barra inferior | 28 px | Línea y columna, tamaño de letra (`−  18 px  +`), palabras, minutos de lectura y la pista `F1 atajos`. El tamaño y la pista se pueden pulsar, y se esconden si no caben |
-| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos» y «Archivos», y fila con el nombre de la carpeta y «Cambiar». Las subcarpetas empiezan plegadas; un clic las despliega |
+| Panel lateral | 248 px, oculto al abrir | Pestañas «Títulos», «Archivos» y «Buscar». En «Archivos»: el nombre de la carpeta con «Cambiar», las acciones `+ Arch`, `+ Carp`, `Renom` y `Papelera`, y el árbol. Las subcarpetas empiezan plegadas |
+| Paleta (`Ctrl+T`) | Centrada | Archivos de la carpeta y recientes; con `>`, comandos; con `#`, títulos |
+| Revisión de cambios (`Alt+V`) | El ancho de la columna | Cada bloque distinto, con «Aceptar» y «Rechazar» |
 | Botones de tabla | 22 px, 4 px por encima de la tabla | `+ Fila`, `− Fila`, `+ Col`, `− Col`. Solo en la tabla del cursor, en la vista viva |
 | Ayuda (`F1`) | 720 px, centrada | Todos los atajos, sobre un velo que oscurece la ventana |
 | Filo de sangre | 1 px, 3 de resplandor e hilos cortos en los extremos | Fijo, bajo la barra superior. En zen no se ve |
@@ -284,14 +289,28 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
 ### 4.1 Paquetes
 
 ```text
-bemd_core/     Blood puro. Búfer, historial, selección, bloques y marcadores
-bemd_render/   Blood puro. Paleta, estilos, hojas, atlas y lista de dibujo
-bemd_app/      Ventana, teclado, archivos y medidor
-  c/           El único C del proyecto: SDL3, Pango y Cairo
+bemd_core/     Blood puro. Texto, historial, bloques, enlaces, búsqueda, diferencias y colores de código
+bemd_render/   Blood puro. Paleta, estilos, hojas, paneles, plegado y lista de dibujo
+bemd_app/      Ventana, teclado, archivos, configuración y medidor
+  c/           El único C del proyecto: ventana, texto, imágenes y vigilancia del disco
 bench/         Percentiles e informe de latencias (paquete `bemd_bench`)
 ```
 
-Las dependencias van en un solo sentido: `bemd_app` → `bemd_render` → `bemd_core` → `md`.
+Las dependencias van en un solo sentido: `bemd_app` → `bemd_render` → `bemd_core` → `md` y `syntax`.
+
+Las piezas de la v2 se reparten así:
+
+| Función | Lógica (`bemd_core`) | Dibujo (`bemd_render`) | Sistema (`bemd_app`) |
+|---|---|---|---|
+| Revisar cambios externos | `diff.blood` | `diff_panel.blood` | – |
+| Plegar `<details>` y callouts | `fold.blood` | `folds.blood`, `fold_ui.blood` | – |
+| Buscar en la carpeta | `folder_search.blood` | `sidebar_search.blood` | `folder_search_io.blood` |
+| Gestionar archivos | – | `sidebar_files.blood` | `file_ops.blood`, `folder.blood` |
+| Paleta `Ctrl+T` | `outline.blood` | `unified_palette.blood` | `state.blood` (recientes) |
+| Enlaces y reemplazar | `links.blood`, `search.blood` | `overlay.blood` | `editor.blood`, `main.blood` |
+
+- **Imágenes:** Cairo lee PNG; libjpeg, JPEG; libwebp, WebP; y librsvg, SVG.
+- **Vigilancia:** un hilo en C usa inotify (el aviso de Linux cuando cambian archivos) para el archivo y la carpeta.
 
 - **`bemd_core` y `bemd_render` no tocan el sistema** (`caps: []`). Se prueban sin ventana.
 - **`bemd_render` no llama a C.** Pide medir y pintar a dos servicios, `Shaper` y `Painter`. La app los cumple con Pango y Cairo; los tests, con versiones falsas.
@@ -372,9 +391,9 @@ La fase 0 encontró dos casos en los que tres bloques no bastan. Ambos están re
 | Repintar las líneas cambiadas = repintar todo, píxel a píxel | El recorte de pintado no deja restos | Hecha |
 | Abrir y guardar sin editar deja bytes idénticos | No se altera el archivo | Hecha |
 | Teclear en el búfer no pide memoria | Sin pausas en caliente | Hecha en el búfer |
-| Marcadores propios frente a `md` | El analizador propio interpreta igual | Fase 1, agente B |
-| Búfer propio frente a `ui.doc` | Editar y deshacer son correctos | Fase 1, agente A |
-| Imágenes de referencia por elemento | El aspecto no cambia sin querer | Fase 1, agente C |
+| Marcadores propios frente a `md` | El analizador propio interpreta igual | Hecha |
+| Búfer propio frente a `ui.doc` | Editar y deshacer son correctos | Hecha |
+| Imágenes de referencia por elemento | El aspecto no cambia sin querer | Hecha |
 
 ## 5. Contrato entre paquetes
 
@@ -483,7 +502,7 @@ Reutiliza 16 textos: hay que leer los eventos antes de encolar otros 16.
 
 ### 5.5 Reparto de archivos en la fase 1
 
-Cada archivo tiene un solo dueño.
+Es historia: la fase 1 ya terminó. Entonces cada archivo tenía un solo dueño.
 
 | Agente | Archivos |
 |---|---|
@@ -517,6 +536,9 @@ El agente A es el único que añade dependencias, porque necesita `ui.doc` para 
 | **4 A** (hecha) | Ajuste de rendimiento | `bemd --bench` es prueba obligatoria |
 | **4 B** (hecha) | Lanzador, icono, asociación con `.md`, configuración TOML | – |
 | **4 C** (hecha) | Revisión independiente | Sin pérdida de datos con archivos corruptos o extremos |
+| **v2, ola 1** (hecha) | Enlaces relativos y anclas, `Ctrl+H`, `Ctrl+T`, búsqueda en carpeta, gestión de archivos y panel de 3 pestañas | – |
+| **v2, ola 2** (hecha) | Revisión de cambios externos, plegado, imágenes JPEG, WebP y SVG, y Go, HTML, CSS y TOML | – |
+| **v2, ola 3** (hecha) | Cierre: captura, documentos e instalación | La puerta de calidad pasa |
 
 Al terminar la fase 2 ya se puede escribir a diario con `bemd`.
 
@@ -551,6 +573,15 @@ Una ejecución anterior dio 0.189 / 0.297 ms en la puerta: la mediana es estable
 Entre teclas, el procesador baja su frecuencia y cada una cuesta entre cuatro y seis veces más.
 Aun así es menos del 7 % de un fotograma de 60 Hz.
 Con otros programas cargando la máquina, alguna ronda suelta superó el límite.
+
+**Cierre de la v2** (26 de diciembre de 2026, mismo portátil, 569 tests, programa de 2.2 MiB):
+
+| Medida | Resultado | Límite |
+|---|---|---|
+| Tecla, mediana / percentil 99 | 0.205 / 0.260 ms | 0.25 / 0.60 ms |
+| Scroll en 1.46 MB con ratos libres, percentil 99 | 0.091 ms | 1 ms |
+| Arranque hasta el primer fotograma | 80 ms (±10) | 120 ms (objetivo) |
+| Fotogramas en reposo | 0, tras uno que quita la barra de scroll | 0 |
 
 ### 7.3 Límites conocidos
 

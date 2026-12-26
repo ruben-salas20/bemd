@@ -4,17 +4,17 @@
 
 # bemd — Blood Editor Markdown
 
-**Tinta sobre obsidiana. Un editor de Markdown nativo que responde en 0.18 ms por tecla.**
+**Tinta sobre obsidiana. Un editor de Markdown nativo que responde en 0.20 ms por tecla.**
 
 [![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-dc1f3a?style=flat-square&labelColor=0a0a0a)](https://github.com/anomalyco/blood)
 [![SDL3 + Pango + Cairo](https://img.shields.io/badge/SDL3_+_Pango_+_Cairo-nativo-7a1020?style=flat-square&labelColor=0a0a0a)](#arquitectura)
-[![Latencia: 0.18 ms por tecla](https://img.shields.io/badge/latencia-0.18_ms-ff4258?style=flat-square&labelColor=0a0a0a)](#rendimiento-real)
-[![Más de 410 tests](https://img.shields.io/badge/tests-410+-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
+[![Latencia: 0.20 ms por tecla](https://img.shields.io/badge/latencia-0.20_ms-ff4258?style=flat-square&labelColor=0a0a0a)](#rendimiento-real)
+[![569 tests](https://img.shields.io/badge/tests-569-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-d1bc8c?style=flat-square&labelColor=0a0a0a)](LICENSE)
 
 [Instalación](#instalación) · [Atajos](#atajos-de-teclado) · [Configuración](#configuración) · [Arquitectura](#arquitectura) · [Contribuir](CONTRIBUTING.md)
 
-<img src="assets/screenshots/hero-live.png" alt="bemd en modo Viva con un SKILL.md abierto: frontmatter, título con gota carmesí, aviso, código coloreado, tabla y casillas">
+<img src="assets/screenshots/hero-live.png" alt="bemd en modo Viva con skills/bemd/SKILL.md abierto: frontmatter, título con gota carmesí, enlace relativo, aviso plegable, bloque details plegado, código Go coloreado, tabla y casillas">
 
 </div>
 
@@ -25,17 +25,17 @@ Escribes sobre el documento ya compuesto, y la sintaxis aparece solo donde está
 
 | Qué se mide | Resultado | Límite obligatorio |
 |---|---:|---:|
-| Tecla, de la pulsación al dibujo (mediana) | **0.18 ms** | 0.25 ms |
-| Tecla (p99: 99 de cada 100 tardan menos) | **0.24 ms** | 0.60 ms |
-| Desplazarse por un archivo de 1.46 MB (p99) | **0.05 ms** | 1 ms |
-| Abrir, hasta el primer fotograma | **64 ms** | – |
-| CPU en reposo | **0 %** | 0 fotogramas |
-| Tamaño del programa | **1.9 MiB** | – |
+| Tecla, de la pulsación al dibujo (mediana) | **0.20 ms** | 0.25 ms |
+| Tecla (p99: 99 de cada 100 tardan menos) | **0.26 ms** | 0.60 ms |
+| Desplazarse por un archivo de 1.46 MB (p99) | **0.09 ms** | 1 ms |
+| Abrir, hasta el primer fotograma, en caliente | **80 ms** | – |
+| CPU en reposo | **0 %**, sin dibujar | 0 fotogramas |
+| Tamaño del programa | **2.2 MiB** | – |
 
 Son cifras de un portátil a 1920×1200, con teclas seguidas y la máquina libre. No incluyen la espera a la pantalla.
 
-- **Con otros programas abiertos,** la misma prueba dio 0.20 ms de mediana, 0.26 ms de p99 y 0.09 ms al desplazarse.
-- **Al ritmo de una persona,** el procesador baja su frecuencia y cada tecla cuesta más: entre 0.5 y 1 ms.
+- **Con la máquina muy cargada,** por ejemplo compilando otro proyecto, la prueba no pasa: la mediana subió a 0.53 ms.
+- **Al ritmo de una persona,** el procesador baja su frecuencia y cada tecla cuesta más: cerca de 1.5 ms.
 
 Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple un límite.
 
@@ -46,15 +46,31 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 - **Tablas siempre dibujadas.** Se editan celda a celda, como en Obsidian, sin ver las barras del Markdown. Cuatro botones añaden y quitan filas y columnas.
 - **Avisos como tarjetas.** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` y `[!CAUTION]`, cada uno con su color y su icono.
 - **Lo largo se pliega.** Los avisos y los `<details>` se abren y se cierran con un clic en su cabecera. `> [!NOTE]-` empieza plegado.
-- **Hecho para `SKILL.md`, GitHub y Linear.** Frontmatter visible y editable, casillas que se marcan con un clic, notas al pie y código coloreado.
-- **Explorador de carpetas plegable.** Abre una carpeta y muévete entre sus archivos `.md`.
+- **Hecho para `SKILL.md`, GitHub y Linear.** Frontmatter visible y editable, casillas que se marcan con un clic y notas al pie.
+- **Código coloreado.** Blood, Rust, JavaScript, TypeScript, Python, shell, JSON, C, SQL, diff, YAML, Go, HTML, CSS y TOML.
+- **Imágenes locales** en PNG, JPEG, WebP y SVG.
 - **Tres modos y Zen.** Viva, Lectura, Doble y pantalla limpia.
-- **Enlaces en tu navegador predeterminado,** con `Ctrl`+clic.
+- **Enlaces que llevan a su sitio,** con `Ctrl`+clic. Una web se abre en tu navegador; `references/guia.md`, en `bemd`; `#titulo` salta a ese título.
 - **Tu archivo es sagrado.** Abrir y guardar sin editar lo deja idéntico, byte a byte. Si otro programa lo cambia, `bemd` lo detecta.
 - **Revisa lo que cambió un agente.** `Alt+V` compara tu texto con el del disco, y aceptas o rechazas cada cambio por separado.
 - **Sigue donde lo dejaste.** Recuerda el último archivo, la última carpeta y el tamaño de letra.
 
-**Límites:** solo abre texto UTF-8 y solo enseña imágenes locales, en PNG, JPEG, WebP o SVG. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
+**Límites:** solo abre texto UTF-8 y solo enseña imágenes locales. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
+
+## Moverte por una carpeta
+
+| Para | Cómo |
+|---|---|
+| Ir a un archivo de la carpeta o a uno reciente | `Ctrl+T` y parte del nombre |
+| Ejecutar un comando o saltar a un título | En la misma caja, empieza con `>` o con `#` |
+| Buscar en todos los `.md` | `Ctrl+Shift+F` |
+| Buscar y reemplazar en el archivo | `Ctrl+H` |
+| Ver el panel lateral | `Ctrl+Shift+O`. Tiene tres pestañas: **Títulos**, **Archivos** y **Buscar** |
+| Crear un archivo o una carpeta | `+ Arch` y `+ Carp`, en la pestaña **Archivos** |
+| Renombrar | `F2` o `Renom` |
+| Tirar | `Papelera`. Va a la papelera del escritorio, así que se puede recuperar |
+
+La lista de archivos se actualiza sola cuando otro programa crea, borra o renombra algo.
 
 ## Instalación
 
@@ -224,7 +240,14 @@ blood_fx = true
 - `bemd` ignora sin avisar las claves que no conoce.
 - Si cambias la letra con `Ctrl++` o `Ctrl+-`, ese tamaño manda hasta que pulses `Ctrl+0`.
 
-`bemd` recuerda las rutas de los 12 últimos archivos y de la última carpeta, y el tamaño de letra, en `~/.local/state/bemd/state.toml`. Nunca guarda ahí texto de tus documentos.
+`bemd` recuerda tu sesión en `~/.local/state/bemd/state.toml`. Nunca guarda ahí texto de tus documentos.
+
+| Clave | Qué recuerda |
+|---|---|
+| `last_file` | El último archivo |
+| `last_folder` | La última carpeta |
+| `recent_files` | Los 12 últimos archivos, el más reciente primero. `Ctrl+T` los ofrece |
+| `font_size` | El tamaño de letra que elegiste |
 
 ## Arquitectura
 

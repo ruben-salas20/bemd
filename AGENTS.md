@@ -16,10 +16,10 @@ Blood cambia entre versiones sin mantener compatibilidad. Trabaja con la 0.0.20,
 
 | Carpeta | Qué contiene | Qué puede tocar |
 |---|---|---|
-| `bemd_core/` | Búfer, historial, selección, bloques, marcadores, búsqueda | Nada del sistema: `caps: []` |
-| `bemd_render/` | Colores, estilos, composición, barras, paneles, efectos | Nada del sistema: `caps: []` |
-| `bemd_app/` | Ventana, teclado, ratón, archivos, configuración, `--bench` | Archivos, terminal y entorno |
-| `bemd_app/c/` | El único C: SDL3, Pango y Cairo | Las bibliotecas nativas |
+| `bemd_core/` | Búfer, historial, selección, bloques, marcadores, enlaces, búsqueda, diferencias, plegado, colores de código | Nada del sistema: `caps: []` |
+| `bemd_render/` | Colores, estilos, composición, barras, panel lateral de 3 pestañas, paleta, revisión de cambios, efectos | Nada del sistema: `caps: []` |
+| `bemd_app/` | Ventana, teclado, ratón, archivos, papelera, estado, configuración, `--bench` | Archivos, terminal y entorno |
+| `bemd_app/c/` | El único C: SDL3, Pango, Cairo, librsvg, libjpeg, libwebp e inotify (el aviso de Linux cuando cambian archivos) | Las bibliotecas nativas |
 | `bemd_app/reference/` | Imágenes de referencia, una por elemento | – |
 | `bench/` | Percentiles e informe (paquete `bemd_bench`) | Nada: `caps: []` |
 | `docs/DESIGN.md` | Medidas, decisiones, contrato entre paquetes, límites conocidos | – |
@@ -29,6 +29,12 @@ Blood cambia entre versiones sin mantener compatibilidad. Trabaja con la 0.0.20,
 | Vas a cambiar | Empieza por |
 |---|---|
 | Cómo se lee el Markdown | `bemd_core/blocks.blood`, `bemd_core/inline.blood` |
+| Colores del código o un lenguaje nuevo | `bemd_core/highlight.blood` |
+| La revisión de cambios externos | `bemd_core/diff.blood`, `bemd_render/diff_panel.blood` |
+| El plegado | `bemd_core/fold.blood`, `bemd_render/folds.blood`, `bemd_render/fold_ui.blood` |
+| Buscar en la carpeta | `bemd_core/folder_search.blood`, `bemd_app/folder_search_io.blood`, `bemd_render/sidebar_search.blood` |
+| Crear, renombrar o tirar | `bemd_app/file_ops.blood`, `bemd_render/sidebar_files.blood` |
+| La paleta `Ctrl+T` | `bemd_render/unified_palette.blood` |
 | Un color | `bemd_render/theme.blood`, el único sitio con colores |
 | Un tamaño o un margen | `bemd_render/style.blood` |
 | Lo que hace una tecla o un clic | `bemd_app/editor.blood` |
