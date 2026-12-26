@@ -9,7 +9,7 @@
 [![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-dc1f3a?style=flat-square&labelColor=0a0a0a)](https://github.com/anomalyco/blood)
 [![SDL3 + Pango + Cairo](https://img.shields.io/badge/SDL3_+_Pango_+_Cairo-nativo-7a1020?style=flat-square&labelColor=0a0a0a)](#arquitectura)
 [![Latencia: 0.20 ms por tecla](https://img.shields.io/badge/latencia-0.20_ms-ff4258?style=flat-square&labelColor=0a0a0a)](#rendimiento-real)
-[![675 tests](https://img.shields.io/badge/tests-675-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
+[![676 tests](https://img.shields.io/badge/tests-676-8fb573?style=flat-square&labelColor=0a0a0a)](CONTRIBUTING.md#pruebas)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-d1bc8c?style=flat-square&labelColor=0a0a0a)](LICENSE)
 
 [Instalación](#instalación) · [Atajos](#atajos-de-teclado) · [Configuración](#configuración) · [Arquitectura](#arquitectura) · [Contribuir](CONTRIBUTING.md)
@@ -18,7 +18,7 @@
 
 <table>
 <tr>
-<td width="50%"><img src="assets/screenshots/hero-light.png" alt="El mismo documento en modo claro: tinta oscura sobre papel hueso, con el botón Copiar en la esquina del bloque de código Go"></td>
+<td width="50%"><img src="assets/screenshots/hero-light.png" alt="El mismo documento en modo claro: tinta oscura sobre papel hueso, con el icono de copiar en la esquina del bloque de código Go"></td>
 <td width="50%"><img src="assets/screenshots/hero-split.png" alt="El mismo documento en modo Doble: el Markdown crudo a la izquierda y el resultado compuesto a la derecha"></td>
 </tr>
 <tr>
@@ -60,7 +60,7 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 - **Lo largo se pliega.** Los avisos y los `<details>` se abren y se cierran con un clic en su cabecera. `> [!NOTE]-` empieza plegado.
 - **Hecho para `SKILL.md`, GitHub y Linear.** Frontmatter visible y editable, casillas que se marcan con un clic y notas al pie.
 - **Código coloreado.** Blood, Rust, JavaScript, TypeScript, Python, shell, JSON, C, SQL, diff, YAML, Go, HTML, CSS y TOML. También dentro de una lista.
-- **Botón `Copiar` en cada bloque de código,** junto al nombre de su lenguaje. Copia solo el código, sin las vallas ni la sangría de la lista.
+- **Botón de copiar en cada bloque de código,** un icono junto al nombre de su lenguaje. Copia solo el código, sin las vallas ni la sangría de la lista.
 - **Menú `/` para insertar bloques.** Tabla, código, avisos, desplegable, tareas, regla y frontmatter, sin recordar su sintaxis. [Cómo usarlo](#insertar-un-bloque-con-).
 - **Imágenes locales** en PNG, JPEG, WebP y SVG.
 - **Tres modos y Zen.** Viva, Lectura, Doble y pantalla limpia.
@@ -269,7 +269,7 @@ No crees archivos temporales para esto. Si el código de salida no es 0, no des 
 | `Ctrl`+clic en un enlace | Abrirlo: una dirección, en el navegador; otro archivo, en `bemd`; `#título`, saltando a él |
 | Clic en un enlace, en Lectura o a la derecha en Doble | Lo mismo |
 | Clic en una casilla | Marcarla o desmarcarla |
-| Clic en `Copiar`, en un bloque de código | Copiar su código |
+| Clic en el icono de copiar de un bloque de código | Copiar su código |
 | Clic en la cabecera de un aviso o de un `<details>` | Plegarlo o desplegarlo. El archivo no cambia |
 | Doble clic / triple clic | Seleccionar la palabra / el bloque |
 

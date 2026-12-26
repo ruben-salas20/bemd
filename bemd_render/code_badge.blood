@@ -1,21 +1,26 @@
-/// La pastilla de la esquina de un bloque de código, con su lenguaje y el botón «Copiar», y lo que ese botón
-/// deja en el portapapeles.
+/// La esquina de un bloque de código, con su lenguaje y el botón de copiar, y lo que ese botón deja en el
+/// portapapeles.
 namespace bemd_render
 
 const BADGE_INSET: f32 = 6.0
 const BADGE_HEIGHT: f32 = 24.0
-const BADGE_PAD: f32 = 8.0
-/// Cabe «Copiado», que es más ancho que «Copiar»: así el botón no salta al pulsarlo.
-const COPY_WIDTH: f32 = 60.0
+/// El aire entre el lenguaje y el botón.
+const BADGE_GAP: f32 = 6.0
+const COPY_WIDTH: f32 = 24.0
+/// El margen del icono dentro del botón, y lo que la segunda hoja asoma por arriba y por la derecha.
+const ICON_INSET: f32 = 6.0
+const ICON_OFFSET: f32 = 3.0
+/// La marca de «copiado» es algo más estrecha que las hojas, y más gruesa para que la diagonal no se deshaga.
+const CHECK_INSET: f32 = 1.0
+const CHECK_STROKE: f32 = 1.75
 const BADGE_TEXT: f32 = 11.0
 /// Sin `Shaper` a mano, el ancho del lenguaje se calcula por letras, tirando a lo alto.
 const LANG_LETTER: f32 = 7.0
 const LANG_SLACK: f32 = 4.0
 /// Un lenguaje más largo se corta con «…».
 const LANG_MAX: f32 = 96.0
-const SEPARATOR_INSET: f32 = 6.0
 
-/// Dónde quedó un botón «Copiar» y de qué bloque es.
+/// Dónde quedó un botón de copiar y de qué bloque es.
 @derive(Copy, Eq)
 pub struct CodeCopySpot {
     pub block_from: u64
@@ -83,40 +88,73 @@ pub fn code_copy_text(block_text: [u8], margin: u64) -> Vec<u8> {
     code
 }
 
-/// Pone la pastilla arriba a la derecha de la caja de código que empieza en `(box_x, box_y)` y mide `box_w`,
-/// en píxeles físicos, y devuelve dónde se pulsa «Copiar». `scale` es la de los textos: la misma con la que se
-/// pintan `labels`. En una caja estrecha desaparece primero el lenguaje; si ni el botón cabe, no dibuja nada y
-/// devuelve `Rect {}`.
+/// Pone arriba a la derecha de la caja de código que empieza en `(box_x, box_y)` y mide `box_w`, en píxeles
+/// físicos, el botón de copiar y, a su izquierda, el lenguaje; devuelve dónde se pulsa. `scale` es la de los
+/// textos: la misma con la que se pintan `labels`. En una caja estrecha desaparece primero el lenguaje; si ni el
+/// botón cabe, no dibuja nada y devuelve `Rect {}`.
 pub fn emit_code_badge(box_x: f32, box_y: f32, box_w: f32, scale: f32, lang: str, copied: bool, pal: Palette, mut draws: Vec<Draw>, mut labels: Vec<OverlayLabel>) -> Rect {
     let inset = std.f32.round(BADGE_INSET * scale)
     let height = std.f32.round(BADGE_HEIGHT * scale)
-    let pad = std.f32.round(BADGE_PAD * scale)
+    let gap = std.f32.round(BADGE_GAP * scale)
     let copy_w = std.f32.round(COPY_WIDTH * scale)
     let b = hairline(scale)
     let room = box_w - 2.0 * inset
     if copy_w > room { return Rect {} }
 
     let lang_w = std.f32.round(std.num.min(lang_letters(lang).to_f32() * LANG_LETTER + LANG_SLACK, LANG_MAX) * scale)
-    let before = pad + lang_w + pad + b
-    let named = !lang.is_empty() && before + copy_w <= room
-
     let button = Rect { x: std.f32.round(box_x + box_w) - inset - copy_w, y: std.f32.round(box_y) + inset, w: copy_w, h: height }
-    let pill = if named { Rect { x: button.x - before, w: before + copy_w, ..button } } else { button }
-    draws.push(Draw { color: pal.linea, x: pill.x, y: pill.y, w: pill.w, h: pill.h })
-    draws.push(Draw { color: pal.superficie_alta, x: pill.x + b, y: pill.y + b, w: pill.w - 2.0 * b, h: pill.h - 2.0 * b })
 
-    if named {
-        let gap = std.f32.round(SEPARATOR_INSET * scale)
-        draws.push(Draw { color: pal.coagulo, x: button.x - b, y: button.y + gap, w: b, h: button.h - 2.0 * gap })
-        let band = Rect { x: pill.x + pad, w: lang_w, ..pill }
+    if !lang.is_empty() && gap + lang_w + gap + copy_w <= room {
+        let band = Rect { x: button.x - gap - lang_w, w: lang_w, ..button }
+        // El lenguaje no lleva marco, solo el fondo de la caja: una línea larga de código no se mezcla con él.
+        let back = Rect { x: band.x - gap, w: button.x - band.x + gap, ..button }
+        draws.push(Draw { color: pal.superficie, x: back.x, y: back.y, w: back.w, h: back.h })
         // El ancho va en píxeles físicos: ver `Para.scaled`.
         let para = Para { flags: ELLIPSIZE, width: lang_w, ..ui_para(BADGE_TEXT, pal.ceniza) }
-        labels.push(badge_label(lang, para, band, pill))
+        labels.push(badge_label(lang, para, band, back))
     }
-    let text = if copied { "Copiado" } else { "Copiar" }
-    let color = if copied { pal.correcto } else { pal.hueso }
-    labels.push(badge_label(text, ui_para(BADGE_TEXT, color), button, pill))
+
+    let border = if copied { pal.correcto } else { pal.linea }
+    draws.push(Draw { color: border, x: button.x, y: button.y, w: button.w, h: button.h })
+    draws.push(Draw { color: pal.superficie_alta, x: button.x + b, y: button.y + b, w: button.w - 2.0 * b, h: button.h - 2.0 * b })
+    if copied { emit_check(button, scale, pal.correcto, mut draws) } else { emit_sheets(button, scale, pal.ceniza, mut draws) }
     button
+}
+
+/// Dos hojas: la de delante abajo a la izquierda y, de la de atrás, solo lo que asoma.
+priv fn emit_sheets(button: Rect, scale: f32, color: u32, mut draws: Vec<Draw>) {
+    let t = hairline(scale)
+    let margin = std.f32.round(ICON_INSET * scale)
+    let off = std.f32.round(ICON_OFFSET * scale)
+    // El lado sale de lo que sobra del botón: así el icono queda centrado a cualquier escala.
+    let side = button.w - 2.0 * margin - off
+    let x = button.x + margin
+    let y = button.y + margin
+    let front = y + off
+    // La de delante, hueca.
+    draws.push(Draw { color, x, y: front, w: side, h: t })
+    draws.push(Draw { color, x, y: front + side - t, w: side, h: t })
+    draws.push(Draw { color, x, y: front + t, w: t, h: side - 2.0 * t })
+    draws.push(Draw { color, x: x + side - t, y: front + t, w: t, h: side - 2.0 * t })
+    // La de atrás: arriba, a la derecha y los dos tramos cortos que llegan a la de delante.
+    draws.push(Draw { color, x: x + off, y, w: side, h: t })
+    draws.push(Draw { color, x: x + off + side - t, y: y + t, w: t, h: side - t })
+    draws.push(Draw { color, x: x + side, y: y + side - t, w: off - t, h: t })
+    draws.push(Draw { color, x: x + off, y: y + t, w: t, h: off - t })
+}
+
+/// La marca de «copiado»: como la de las casillas, una columna por píxel, que baja hasta un punto y sube.
+priv fn emit_check(button: Rect, scale: f32, color: u32, mut draws: Vec<Draw>) {
+    let thick = std.num.max(std.f32.round(CHECK_STROKE * scale), 1.0)
+    let edge = std.f32.round(ICON_INSET * scale) + std.f32.round(CHECK_INSET * scale)
+    let columns = (button.w - 2.0 * edge).to_u32()
+    let low = columns * 3 / 10
+    let rise = (columns - 1 - low).to_f32()
+    let top = button.y + std.f32.floor((button.h - rise - thick) / 2.0)
+    for i in 0..columns {
+        let up = if i < low { low - i } else { i - low }
+        draws.push(Draw { color, x: button.x + edge + i.to_f32(), y: top + rise - up.to_f32(), w: 1.0, h: thick })
+    }
 }
 
 priv fn badge_label(text: str, para: Para, band: Rect, clip: Rect) -> OverlayLabel {
@@ -194,7 +232,7 @@ priv fn trim_badges(mut v: View) {
     v.badges.clear()
 }
 
-/// La pastilla del bloque de código que tiene `leaf`, encima de su caja, y su sitio en `code_spots`. `start` es
+/// El botón y el lenguaje del bloque de código que tiene `leaf`, encima de su caja, y su sitio en `code_spots`. `start` es
 /// donde empieza el bloque de `bemd_core`. El panel crudo no lleva. Falso si faltó sitio en el atlas.
 priv fn emit_code_button(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, start: u64) -> bool needs { Shaper, Painter } {
     if v.raw { return true }
@@ -247,12 +285,12 @@ priv fn kept_badge(mut v: View, n: u64) -> u64 {
     v.badges.len() - 1
 }
 
-/// El botón «Copiar» que hay bajo un punto. `.None` si lo tapa una barra o un panel.
+/// El botón de copiar que hay bajo un punto. `.None` si lo tapa una barra o un panel.
 pub fn View.code_copy_at(v: View, x: f32, y: f32) -> Option<CodeCopySpot> {
     if !contains(frame_of(v).body, x, y) || has_palette(v) || v.search_bar.open && contains(v.search_bar.area, x, y) { return .None }
     for s in v.code_spots { if contains(s.rect, x, y) { return .Some(s) } }
     .None
 }
 
-/// El bloque que empieza en `from` dice «Copiado», hasta que se edite el texto o se llame con `.None`.
+/// El botón del bloque que empieza en `from` enseña la marca de copiado, hasta que se edite el texto o se llame con `.None`.
 pub fn View.mark_copied(mut v: View, from: Option<u64>) { v.copied = from }

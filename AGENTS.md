@@ -36,7 +36,7 @@ Blood cambia entre versiones sin mantener compatibilidad. Trabaja con la 0.0.20,
 | Crear, renombrar o tirar | `bemd_app/file_ops.blood`, `bemd_render/file_menu.blood` (el menú de clic derecho) |
 | La paleta `Ctrl+T` | `bemd_render/unified_palette.blood` |
 | El menú `/` | `bemd_render/slash_menu.blood`. Cuándo se abre y cómo inserta, en `bemd_app/editor.blood` |
-| El botón `Copiar` del código | `bemd_render/code_badge.blood` |
+| El botón de copiar del código | `bemd_render/code_badge.blood` |
 | Un color | `bemd_render/theme.blood`, el único sitio con colores. Cambia `DARK` y `LIGHT`, y pinta siempre con la `Palette` que recibes |
 | Qué tema se usa y cuándo cambia | `Session.follow_theme` en `bemd_app/main.blood` y `bp_system_theme` en `bemd_app/c/bemd_platform.c` |
 | Un tamaño o un margen | `bemd_render/style.blood` |

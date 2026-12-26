@@ -320,14 +320,21 @@ priv fn badge_says(v: View) -> str {
     std.text.join(out, " · ")
 }
 
-test "cada bloque de código a la vista tiene su botón Copiar, y el panel crudo no" {
+/// Si el botón que está en `rect` lleva el marco verde de «copiado».
+priv fn badge_marked(v: View, rect: Rect) -> bool {
+    for d in v.draws { if d.color == v.pal.correcto && d.x == rect.x && d.y == rect.y && d.w == rect.w { return true } }
+    false
+}
+
+test "cada bloque de código a la vista tiene su botón de copiar, y el panel crudo no" {
     let desk = Mutex.new(new_desk())
     provide { Book(desk), CountPaints(desk) } {
         let text = "- a\n\n  ```go\n  x\n  ```\n\n```sh\nls\n```\n\nFin"
         let d = bemd_core.Document.from_bytes(text)
         for mode in [ViewMode.Live, .Read, .Split] {
             let v = in_mode(d, text.len(), 1400.0, 900.0, mode)
-            assert v.code_spots.len() == 2 && badge_says(v) == "sh · Copiar"
+            // El único texto es el lenguaje: el botón es un icono.
+            assert v.code_spots.len() == 2 && badge_says(v) == "sh"
             let (one, two) = (v.code_spots[0], v.code_spots[1])
             assert one.block_from == 5 && one.margin == 2 && text[one.block_from..one.block_from + one.block_len] == "  ```go\n  x\n  ```"
             assert two.margin == 0 && text[two.block_from..two.block_from + two.block_len] == "```sh\nls\n```"
@@ -336,12 +343,13 @@ test "cada bloque de código a la vista tiene su botón Copiar, y el panel crudo
             assert two.rect.y > leaf_y(v, 1, 0) - 16.0 || mode == .Split
             for s in [one, two] { assert v.code_copy_at(s.rect.x + 1.0, s.rect.y + 1.0) == .Some(s) && v.code_copy_at(s.rect.x - 1.0, s.rect.y).is_none() }
 
+            assert !badge_marked(v, one.rect) && !badge_marked(v, two.rect)
             v.mark_copied(.Some(two.block_from))
             v.render(d, text.len(), "")
-            assert badge_says(v) == "sh · Copiado"
+            assert !badge_marked(v, one.rect) && badge_marked(v, two.rect) && badge_says(v) == "sh"
             v.mark_copied(.None)
             v.render(d, text.len(), "")
-            assert badge_says(v) == "sh · Copiar"
+            assert !badge_marked(v, two.rect)
             // Dibujar otra vez lo mismo no pinta nada.
             let painted = desk.with { k => k.paints }
             v.render(d, text.len(), "")
@@ -356,7 +364,7 @@ test "cada bloque de código a la vista tiene su botón Copiar, y el panel crudo
     let _ = desk.into_inner()
 }
 
-test "el botón Copiar no tapa el código con sangría que llega hasta él" {
+test "el botón de copiar no tapa el código con sangría que llega hasta él" {
     let desk = Mutex.new(new_desk())
     provide { Book(desk), CountPaints(desk) } {
         for (code, shown) in [("ls", 1u64), (std.text.repeat("x", 90), 0)] {

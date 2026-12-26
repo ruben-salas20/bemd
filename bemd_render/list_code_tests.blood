@@ -32,6 +32,13 @@ test "un bloque de código con sangría va en sus propias hojas, sin repetir la 
     }
 }
 
+/// Las cajas de código. Detrás del nombre del lenguaje hay otro fondo del mismo color, de 24 px de alto.
+priv fn code_panels(v: View) -> Vec<Draw> {
+    let out: Vec<Draw> = []
+    for d in boxes(v, SUPERFICIE) { if d.h > 24.0 { out.push(d) } }
+    out
+}
+
 test "el código de una lista se dibuja en una caja a la altura de su texto, y no como código en línea" {
     let desk = Mutex.new(new_desk())
     provide { Book(desk), CountPaints(desk) } {
@@ -39,9 +46,9 @@ test "el código de una lista se dibuja en una caja a la altura de su texto, y n
             let d = bemd_core.Document.from_bytes(INTERVIEW)
             let v = in_mode(d, INTERVIEW.len(), 920.0, 1200.0, mode)
             assert v.groups[0].tables.len() == 0
-            let panels = boxes(v, SUPERFICIE)
+            let panels = code_panels(v)
             assert panels.len() == 2
-            // Ese color es el del código en línea y el de la pastilla «Copiar»: solo están las dos pastillas.
+            // Ese color es el del código en línea y el del botón de copiar: solo están los dos botones.
             let pills = boxes(v, SUPERFICIE_ALTA)
             assert pills.len() == 2
             for i in 0..2u64 { assert pills[i].x + pills[i].w == 820.0 - 7.0 && pills[i].y == panels[i].y + 7.0 && pills[i].h == 22.0 }
@@ -109,7 +116,7 @@ test "un bloque largo de una lista se parte cada 64 líneas, en una sola caja y 
         assert leaves.len() == 7
         for (n, lines) in [(1u64, 64u32), (2, 64), (3, 64), (4, 9)] { assert leaves[n].part.lines == lines && leaves[n].height == lines * 22 }
         for n in 1..4u64 { assert leaf_y(v, 0, n + 1) == leaf_y(v, 0, n) + 64.0 * 22.0 }
-        let panels = boxes(v, SUPERFICIE)
+        let panels = code_panels(v)
         assert panels.len() == 1 && panels[0].h == 201.0 * 22.0 + 32.0
         // El comentario sigue abierto en las hojas siguientes, y se compone la última sin las de antes.
         for n in 2..5u64 { assert ink_of(mut v, d, desk, n, "x") is .Some(r) && r.color == DARK.tono_comentario }
@@ -118,7 +125,7 @@ test "un bloque largo de una lista se parte cada 64 líneas, en una sola caja y 
         let w = in_mode(d, text.len(), 920.0, 600.0, .Live)
         w.scroll_by(-2000.0)
         w.render(d, text.len(), "")
-        let part = boxes(w, SUPERFICIE)
+        let part = code_panels(w)
         assert part.len() == 1 && part[0].y <= 0.0 && part[0].y + part[0].h >= 600.0
 
         // Teclear solo recompone su hoja; cerrar el comentario, también las de detrás, pero no el texto.
@@ -149,7 +156,7 @@ test "las vallas de una lista aparecen al entrar en su bloque, y nada se mueve" 
             compose(mut v, SLOT_LEAF, d, 0, leaf, v.groups[0].leaves[leaf].part.from, 0, "")
             let marks: u64 = 0
             for r in v.runs { if r.color == DARK.marcador { marks += 1 } }
-            assert marks == 2 && v.groups[0].height == height && boxes(v, SUPERFICIE).len() == 2
+            assert marks == 2 && v.groups[0].height == height && code_panels(v).len() == 2
             // El otro bloque las sigue ocultando.
             let other = 4 - leaf
             compose(mut v, SLOT_LEAF, d, 0, other, v.groups[0].leaves[other].part.from, 0, "")

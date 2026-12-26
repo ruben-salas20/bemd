@@ -77,42 +77,120 @@ test "el código con sangría no tiene vallas que quitar" {
     assert copied_text("      uno\n", 2) == "uno"
 }
 
-test "la pastilla va arriba a la derecha, con el lenguaje, una raya y «Copiar»" {
+/// Los rectángulos del icono: lo que va después del respaldo del lenguaje, si lo hay, y del marco del botón.
+priv fn icon(b: Badge) -> Vec<Draw> {
+    let out: Vec<Draw> = []
+    for i in (if b.labels.len() == 0 { 2u64 } else { 3 })..b.draws.len() {
+        if b.draws.get_cloned(i) is .Some(d) { out.push(d) }
+    }
+    out
+}
+
+/// La caja que ocupan unos rectángulos.
+priv fn icon_box(draws: Vec<Draw>) -> Rect {
+    let (left, top, right, bottom) = (std.f32.MAX, std.f32.MAX, 0.0f32, 0.0f32)
+    for d in draws {
+        left = std.num.min(left, d.x)
+        top = std.num.min(top, d.y)
+        right = std.num.max(right, d.x + d.w)
+        bottom = std.num.max(bottom, d.y + d.h)
+    }
+    Rect { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+/// Si algún rectángulo cubre el píxel `(x, y)`.
+priv fn icon_inked(draws: Vec<Draw>, x: f32, y: f32) -> bool {
+    for d in draws { if x >= d.x && x < d.x + d.w && y >= d.y && y < d.y + d.h { return true } }
+    false
+}
+
+/// El icono como texto, una fila por línea de píxeles.
+priv fn icon_rows(draws: Vec<Draw>) -> str {
+    let box = icon_box(draws)
+    let rows: Vec<str> = []
+    for row in 0..box.h.to_u32() {
+        let line = std.bytes.Bytes.new()
+        for column in 0..box.w.to_u32() {
+            line.push_str(if icon_inked(draws, box.x + column.to_f32(), box.y + row.to_f32()) { "#" } else { "." })
+        }
+        rows.push(line.to_str() ?? "")
+    }
+    std.text.join(rows, "\n")
+}
+
+test "el botón es un cuadrado arriba a la derecha, y el lenguaje va a su lado sin marco" {
     for pal in [DARK, LIGHT] {
         let b = badge(600.0, 1.0, "go", false, pal)
-        assert b.button == Rect { x: 634.0, y: 206.0, w: 60.0, h: 24.0 }
-        assert b.draws.len() == 3
-        assert ov_is_box(b.draws[0], pal.linea, 599.0, 206.0, 95.0, 24.0)
-        assert ov_is_box(b.draws[1], pal.superficie_alta, 600.0, 207.0, 93.0, 22.0)
-        assert ov_is_box(b.draws[2], pal.coagulo, 633.0, 212.0, 1.0, 12.0)
-        assert b.labels.len() == 2
+        assert b.button == Rect { x: 670.0, y: 206.0, w: 24.0, h: 24.0 }
+        assert b.draws.len() == 11
+        assert ov_is_box(b.draws[0], pal.superficie, 640.0, 206.0, 30.0, 24.0)
+        assert ov_is_box(b.draws[1], pal.linea, 670.0, 206.0, 24.0, 24.0)
+        assert ov_is_box(b.draws[2], pal.superficie_alta, 671.0, 207.0, 22.0, 22.0)
+        assert b.labels.len() == 1
         assert badge_text(b.labels[0]) == "go" && b.labels[0].para.color == pal.ceniza && b.labels[0].para.size == 11.0
-        assert badge_text(b.labels[1]) == "Copiar" && b.labels[1].para.color == pal.hueso && b.labels[1].band == b.button
-        // El lenguaje no pisa la raya.
-        assert b.labels[0].band.x + b.labels[0].band.w <= b.draws[2].x
-        for l in b.labels { assert l.para.font == SANS && l.align == .Center }
+        assert b.labels[0].para.font == SANS && b.labels[0].align == .Center
+        // Entre el lenguaje y el botón quedan 6 px limpios.
+        assert b.labels[0].band.x + b.labels[0].band.w == b.button.x - 6.0
     }
 }
 
-test "tras copiar dice «Copiado» en verde y el botón no se mueve" {
+test "el icono de copiar son dos hojas, la de atrás sin cruzar la de delante" {
+    for pal in [DARK, LIGHT] {
+        let sheets = icon(badge(600.0, 1.0, "go", false, pal))
+        assert sheets.len() == 8
+        for d in sheets { assert d.color == pal.ceniza }
+        assert icon_box(sheets) == Rect { x: 676.0, y: 212.0, w: 12.0, h: 12.0 }
+        assert icon_rows(sheets) == std.text.join([
+            "...#########"
+            "...#.......#"
+            "...#.......#"
+            "#########..#"
+            "#.......#..#"
+            "#.......#..#"
+            "#.......#..#"
+            "#.......#..#"
+            "#.......####"
+            "#.......#..."
+            "#.......#..."
+            "#########..."
+        ], "\n")
+    }
+}
+
+test "tras copiar sale una marca verde y el botón no se mueve" {
     for pal in [DARK, LIGHT] {
         let before = badge(600.0, 1.0, "go", false, pal)
         let after = badge(600.0, 1.0, "go", true, pal)
         assert after.button == before.button
-        assert badge_text(after.labels[1]) == "Copiado" && after.labels[1].para.color == pal.correcto
+        assert ov_is_box(after.draws[1], pal.correcto, 670.0, 206.0, 24.0, 24.0)
+        assert after.labels.len() == 1 && after.labels[0].para.color == pal.ceniza
+        let check = icon(after)
+        for d in check { assert d.color == pal.correcto }
+        assert icon_box(check) == Rect { x: 677.0, y: 214.0, w: 10.0, h: 8.0 }
+        assert icon_rows(check) == std.text.join([
+            ".........#"
+            "........##"
+            ".......##."
+            "#.....##.."
+            "##...##..."
+            ".##.##...."
+            "..###....."
+            "...#......"
+        ], "\n")
     }
 }
 
 test "las tintas de la pastilla se leen sobre su fondo en los dos temas" {
     for pal in [DARK, LIGHT] {
-        for ink in [pal.ceniza, pal.hueso, pal.correcto] { assert contrast(ink, pal.superficie_alta) >= 4.5 }
+        for ink in [pal.ceniza, pal.correcto] { assert contrast(ink, pal.superficie_alta) >= 4.5 }
+        assert contrast(pal.ceniza, pal.superficie) >= 4.5
     }
 }
 
-test "sin lenguaje solo queda el botón" {
+test "sin lenguaje solo queda el botón, y no pide ningún texto" {
     let b = badge(600.0, 1.0, "", false, DARK)
-    assert b.draws.len() == 2 && b.labels.len() == 1
-    assert ov_is_box(b.draws[0], DARK.linea, 634.0, 206.0, 60.0, 24.0)
+    assert b.draws.len() == 10 && b.labels.len() == 0
+    assert ov_is_box(b.draws[0], DARK.linea, 670.0, 206.0, 24.0, 24.0)
 }
 
 test "un lenguaje largo se corta con «…» dentro de su sitio" {
@@ -124,21 +202,32 @@ test "un lenguaje largo se corta con «…» dentro de su sitio" {
 }
 
 test "en una caja estrecha se va primero el lenguaje, y luego todo" {
-    // Con «go», la pastilla mide 95 y necesita 6 de margen a cada lado.
-    assert badge(107.0, 1.0, "go", false, DARK).labels.len() == 2
-    let alone = badge(106.0, 1.0, "go", false, DARK)
-    assert alone.labels.len() == 1 && alone.button.w == 60.0
-    assert badge(72.0, 1.0, "go", false, DARK).button.w == 60.0
-    for w in [71.0f32, 10.0, 0.0] {
+    // Con «go» hacen falta 54, y 6 de margen a cada lado.
+    assert badge(66.0, 1.0, "go", false, DARK).labels.len() == 1
+    let alone = badge(65.0, 1.0, "go", false, DARK)
+    assert alone.labels.len() == 0 && alone.button.w == 24.0 && alone.draws.len() == 10
+    assert badge(36.0, 1.0, "go", false, DARK).button.w == 24.0
+    for w in [35.0f32, 10.0, 0.0] {
         let none = badge(w, 1.0, "go", false, DARK)
         assert none.button == Rect {} && none.draws.len() == 0 && none.labels.len() == 0
     }
 }
 
-test "a escala 1.25 la pastilla cae en píxeles enteros y dentro de la caja" {
-    let draws: Vec<Draw> = []
-    let labels: Vec<OverlayLabel> = []
-    let button = emit_code_badge(100.4, 200.6, 500.3, 1.25, "rust", false, LIGHT, mut draws, mut labels)
-    for d in draws { assert whole_pixels(d) && d.x >= 100.4 && d.x + d.w <= 600.7 && d.y >= 200.6 }
-    assert button.x == std.f32.round(button.x) && button.y == std.f32.round(button.y) && button.w == 75.0 && button.h == 30.0
+test "a escalas 1.0 y 1.25 todo cae en píxeles enteros, con el icono centrado en el botón" {
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        for copied in [false, true] {
+            let draws: Vec<Draw> = []
+            let labels: Vec<OverlayLabel> = []
+            let button = emit_code_badge(100.4, 200.6, 500.3, scale, "rust", copied, LIGHT, mut draws, mut labels)
+            assert whole_pixels(Draw { color: 0, x: button.x, y: button.y, w: button.w, h: button.h })
+            assert button.w == std.f32.round(24.0 * scale) && button.h == button.w
+            for d in draws { assert whole_pixels(d) && d.w > 0.0 && d.h > 0.0 && d.x >= 100.4 && d.x + d.w <= 600.7 && d.y >= 200.6 }
+            let ink = icon(Badge { button, draws, labels })
+            let box = icon_box(ink)
+            assert box.x > button.x && box.y > button.y && box.x + box.w < button.x + button.w && box.y + box.h < button.y + button.h
+            // Mismo aire a los lados; arriba y abajo, como mucho un píxel de diferencia.
+            assert box.x - button.x == button.x + button.w - box.x - box.w
+            assert std.f32.abs((box.y - button.y) - (button.y + button.h - box.y - box.h)) <= 1.0
+        }
+    }
 }

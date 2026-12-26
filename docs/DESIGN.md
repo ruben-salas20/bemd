@@ -202,7 +202,7 @@ Tampoco cambian los márgenes de la página.
 | Filas del panel lateral | 32 px, sangría de 16 | La activa es una tarjeta `seleccion` con barra `arterial` de 2 px, a 6 px de los bordes. En «Buscar», 30 px la cabecera de cada archivo y 28 px sus líneas |
 | Menú de clic derecho | 228 px, en el puntero | Solo en «Archivos»: `Nuevo archivo`, `Nueva carpeta`, `Renombrar` y, aparte, `Enviar a la papelera`. En el espacio vacío, solo los dos primeros |
 | Menú `/` | 268 px, a 4 px del cursor | Filas de 30 px con el nombre del bloque y su sintaxis. Se abre hacia arriba si debajo no cabe |
-| Pastilla de código | 24 px de alto, a 6 px de la esquina | Lenguaje y `Copiar`, arriba a la derecha de la caja. Si falta ancho, se va primero el lenguaje. No crece con la letra grande |
+| Botón de copiar código | 24×24 px, a 6 px de la esquina | Un icono de dos hojas, arriba a la derecha de la caja. A 6 px, el lenguaje, sin marco y en `ceniza` a 11 px. Si falta ancho, se va primero el lenguaje. No crece con la letra grande |
 | Paleta (`Ctrl+T`) | Centrada | Archivos de la carpeta y recientes; con `>`, comandos; con `#`, títulos |
 | Revisión de cambios (`Alt+V`) | El ancho de la columna | Cada bloque distinto, con «Aceptar» y «Rechazar» |
 | Botones de tabla | 22 px, 4 px por encima de la tabla | `+ Fila`, `− Fila`, `+ Col`, `− Col`. Solo en la tabla del cursor, en la vista viva |
@@ -257,9 +257,10 @@ En Doble, la izquierda enseña todos los bytes del archivo en letra monoespaciad
   - `#título` salta a ese título, con los nombres que genera GitHub.
   - Una ruta relativa parte de la carpeta del documento y se abre en `bemd`, con la pregunta por los cambios sin guardar. Nunca se ejecuta ni se pasa al sistema.
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
-- **Botón `Copiar`:** sale en cada bloque de código, también dentro de una lista, en Viva, en Lectura y a la derecha en Doble. En el Markdown crudo, no.
+- **Botón de copiar:** un icono que sale en cada bloque de código, también dentro de una lista, en Viva, en Lectura y a la derecha en Doble. En el Markdown crudo, no.
   - Copia el código sin las vallas, sin la sangría de su elemento y con saltos `\n`.
-  - Dice «Copiado» en verde durante 1200 ms. Después hay un fotograma que lo quita, y el bucle duerme.
+  - Al copiar, el icono pasa a ser una marca verde, con el marco del mismo color, durante 1200 ms. Después hay un fotograma que la quita, y el bucle duerme.
+  - El icono se dibuja con rectángulos: el botón no pide ningún texto. El único texto es el lenguaje, si lo hay.
   - El código con sangría y sin vallas no tiene una línea libre arriba. Si su texto llega hasta el botón, va sin él.
 - **Código dentro de una lista:** se ve igual, en una caja que empieza donde el texto de su elemento y acaba con la columna. Hay 12 px entre la caja y el texto del elemento.
   - Lo que hay entre las vallas es literal: una tabla o una lista escritas ahí no se dibujan.
@@ -415,7 +416,7 @@ Las piezas de la v2 se reparten así:
 | Paleta `Ctrl+T` | `outline.blood` | `unified_palette.blood` | `state.blood` (recientes) |
 | Enlaces y reemplazar | `links.blood`, `search.blood` | `overlay.blood` | `editor.blood`, `main.blood` |
 | Menú `/` | – | `slash_menu.blood`, `panels.blood` | `editor.blood` |
-| Botón `Copiar` del código | – | `code_badge.blood` | `editor.blood` |
+| Botón de copiar código | – | `code_badge.blood` | `editor.blood` |
 | Tema claro y oscuro | – | `theme.blood`, `View.set_light` en `scene.blood` | `main.blood`, `config.blood`, `c/bemd_platform.c` |
 
 - **Imágenes:** Cairo lee PNG; libjpeg, JPEG; libwebp, WebP; y librsvg, SVG.
