@@ -1,0 +1,331 @@
+/// La paleta de `Ctrl+T`: archivos, comandos y títulos en una sola caja. El primer signo de lo escrito
+/// elige qué se busca: nada, archivos; `>`, comandos; `#`, títulos.
+///
+/// No abre ni ejecuta nada: dice qué se ha elegido con un `UnifiedAction`.
+namespace bemd_render
+
+/// Sitio de la etiqueta «reciente» y del atajo de un comando.
+const RECENT_TAG: f32 = 56.0
+const SHORTCUT_COLUMN: f32 = 104.0
+/// Con una paleta más estrecha, la pista de los prefijos pisaría lo escrito.
+const HINT_FROM: f32 = 360.0
+
+@derive(Copy, Eq, Show)
+pub enum CommandId {
+    OpenFile
+    OpenFolder
+    NewFile
+    Save
+    SaveAs
+    FindReplace
+    FindInFolder
+    ModeLive
+    ModeRead
+    ModeSplit
+    ToggleZen
+    ToggleSidebar
+    ToggleHelp
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    ToggleBloodFx
+}
+
+@derive(Eq, Show)
+pub enum PaletteEntry {
+    File { label: str, path: str, recent: bool }
+    Command { label: str, shortcut: str, id: CommandId }
+    /// `byte_offset` es el principio del bloque del título, como en `bemd_core.Heading`.
+    Heading { label: str, level: u8, byte_offset: u64 }
+}
+
+@derive(Eq, Show)
+pub enum UnifiedAction {
+    Stay
+    Close
+    OpenFile { path: str }
+    RunCommand { id: CommandId }
+    JumpHeading { byte_offset: u64 }
+}
+
+/// Un archivo de la carpeta abierta.
+pub struct PaletteFile {
+    /// Lo que se ve y se busca: la ruta desde la raíz de la carpeta.
+    pub label: str
+    /// Con la que se abre. Tiene que escribirse como las de los recientes para no salir dos veces.
+    pub path: str
+}
+
+priv struct CommandSpec {
+    label: str
+    shortcut: str
+    id: CommandId
+}
+
+const COMMANDS: [CommandSpec; 17] = [
+    CommandSpec { label: "Abrir archivo", shortcut: "Ctrl+P", id: CommandId.OpenFile }
+    CommandSpec { label: "Abrir carpeta", shortcut: "Ctrl+Shift+P", id: CommandId.OpenFolder }
+    CommandSpec { label: "Nuevo archivo", shortcut: "Ctrl+N", id: CommandId.NewFile }
+    CommandSpec { label: "Guardar", shortcut: "Ctrl+S", id: CommandId.Save }
+    CommandSpec { label: "Guardar como", shortcut: "Ctrl+Shift+S", id: CommandId.SaveAs }
+    CommandSpec { label: "Buscar y reemplazar", shortcut: "Ctrl+F", id: CommandId.FindReplace }
+    CommandSpec { label: "Buscar en carpeta", shortcut: "Ctrl+Shift+F", id: CommandId.FindInFolder }
+    CommandSpec { label: "Modo Vista Viva", shortcut: "", id: CommandId.ModeLive }
+    CommandSpec { label: "Modo Lectura", shortcut: "Ctrl+E", id: CommandId.ModeRead }
+    CommandSpec { label: "Modo Doble", shortcut: "Ctrl+Shift+E", id: CommandId.ModeSplit }
+    CommandSpec { label: "Modo Zen", shortcut: "F11", id: CommandId.ToggleZen }
+    CommandSpec { label: "Panel lateral", shortcut: "Ctrl+Shift+O", id: CommandId.ToggleSidebar }
+    CommandSpec { label: "Atajos", shortcut: "F1", id: CommandId.ToggleHelp }
+    CommandSpec { label: "Aumentar letra", shortcut: "Ctrl++", id: CommandId.ZoomIn }
+    CommandSpec { label: "Reducir letra", shortcut: "Ctrl+−", id: CommandId.ZoomOut }
+    CommandSpec { label: "Restablecer letra", shortcut: "Ctrl+0", id: CommandId.ZoomReset }
+    CommandSpec { label: "Activar/Desactivar efectos de sangre", shortcut: "", id: CommandId.ToggleBloodFx }
+]
+
+/// Lo que se puede elegir en un modo. `titles` es la misma lista en la forma que entiende
+/// `bemd_core.fuzzy_filter_headings`, para filtrar aquí igual que en la paleta de títulos.
+priv struct PaletteSource {
+    entries: Vec<PaletteEntry>
+    titles: Vec<bemd_core.Heading>
+}
+
+priv fn PaletteSource.new() -> PaletteSource { PaletteSource { entries: [], titles: [] } }
+
+priv fn PaletteSource.push(mut s: PaletteSource, label: str, move entry: PaletteEntry) {
+    s.titles.push(bemd_core.Heading { level: 1, byte_offset: 0, block_index: 0, title: label.clone() })
+    s.entries.push(entry)
+}
+
+priv fn PaletteSource.clear(mut s: PaletteSource) {
+    s.entries.clear()
+    s.titles.clear()
+}
+
+@derive(Copy, Eq)
+priv enum PaletteMode { Files, Commands, Headings }
+
+priv fn palette_mode(query: str) -> PaletteMode {
+    if query.starts_with(">") { .Commands } else if query.starts_with("#") { .Headings } else { .Files }
+}
+
+pub struct UnifiedPalette {
+    pub open: bool
+    /// Posición de la fila activa entre los resultados.
+    pub selected: u64
+    /// `labels()[0]` es lo escrito, prefijo incluido, aunque esté vacío; el resto, la pista y las filas.
+    pub paint: OverlayPaint
+    /// Mide 0 si está cerrada.
+    pub area: Rect
+    priv query: str
+    priv files: PaletteSource
+    priv commands: PaletteSource
+    priv headings: PaletteSource
+    /// Posiciones, en la lista del modo, de lo que pasa el filtro.
+    priv hits: Vec<u64>
+    /// Primera fila que se ve.
+    priv first: u64
+    /// Las filas de resultados que se ven. Mide 0 si no hay ninguna.
+    priv list: Rect
+    priv row: f32
+}
+
+pub fn UnifiedPalette.new() -> UnifiedPalette {
+    let commands = PaletteSource.new()
+    for c in COMMANDS { commands.push(c.label, PaletteEntry.Command { label: c.label.clone(), shortcut: c.shortcut.clone(), id: c.id }) }
+    UnifiedPalette {
+        open: false, selected: 0, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, query: ""
+        files: PaletteSource.new(), commands, headings: PaletteSource.new(), hits: [], first: 0, list: Rect {}, row: 0.0
+    }
+}
+
+/// Da lo que hay que buscar. `recent` va del más reciente al más antiguo, como `AppState.recent_files`: sale
+/// primero, con su etiqueta, y no se repite entre los de `folder`. Vuelve a filtrar lo escrito.
+pub fn UnifiedPalette.set_sources(mut p: UnifiedPalette, folder: [PaletteFile], recent: [str], headings: [bemd_core.Heading]) {
+    p.files.clear()
+    let seen: Set<str> = Set.new()
+    for path in recent {
+        if !seen.insert(path.clone()) { continue }
+        // Uno de la carpeta se llama como en ella; uno de fuera, por su ruta entera.
+        let label = path.clone()
+        for i in 0..folder.len() {
+            if folder[i].path == path {
+                label = folder[i].label.clone()
+                break
+            }
+        }
+        p.files.push(label, PaletteEntry.File { label: label.clone(), path: path.clone(), recent: true })
+    }
+    for i in 0..folder.len() {
+        if !seen.insert(folder[i].path.clone()) { continue }
+        p.files.push(folder[i].label, PaletteEntry.File { label: folder[i].label.clone(), path: folder[i].path.clone(), recent: false })
+    }
+    p.headings.clear()
+    for h in headings {
+        let label = if h.title.is_empty() { "sin título" } else { h.title.clone() }
+        p.headings.push(label, PaletteEntry.Heading { label: label.clone(), level: h.level, byte_offset: h.byte_offset })
+    }
+    let query = p.query.clone()
+    p.set_query(query)
+}
+
+pub fn UnifiedPalette.open_files(mut p: UnifiedPalette) { p.show("") }
+
+pub fn UnifiedPalette.open_commands(mut p: UnifiedPalette) { p.show(">") }
+
+pub fn UnifiedPalette.open_headings(mut p: UnifiedPalette) { p.show("#") }
+
+priv fn UnifiedPalette.show(mut p: UnifiedPalette, query: str) {
+    p.open = true
+    p.set_query(query)
+}
+
+pub fn UnifiedPalette.query(p: UnifiedPalette) -> view str { p.query }
+
+/// Todo lo escrito, prefijo incluido. Filtra y activa el mejor resultado.
+pub fn UnifiedPalette.set_query(mut p: UnifiedPalette, query: str) {
+    p.query = query.clone()
+    p.selected = 0
+    p.first = 0
+    let mode = palette_mode(query)
+    let skip: u64 = if mode == .Files { 0 } else { 1 }
+    let found = match mode {
+        .Files => bemd_core.fuzzy_filter_headings(p.files.titles, query)
+        .Commands => bemd_core.fuzzy_filter_headings(p.commands.titles, query[skip..query.len()])
+        .Headings => bemd_core.fuzzy_filter_headings(p.headings.titles, query[skip..query.len()])
+    }
+    p.hits.clear()
+    for hit in found { p.hits.push(hit.index) }
+}
+
+/// Cuántos resultados hay.
+pub fn UnifiedPalette.len(p: UnifiedPalette) -> u64 { p.hits.len() }
+
+/// El resultado `i`, del mejor al peor.
+pub fn UnifiedPalette.entry(p: UnifiedPalette, i: u64) -> Option<PaletteEntry> {
+    if i >= p.hits.len() { return .None }
+    let at = p.hits[i]
+    match palette_mode(p.query) {
+        .Files => p.files.entries.get_cloned(at)
+        .Commands => p.commands.entries.get_cloned(at)
+        .Headings => p.headings.entries.get_cloned(at)
+    }
+}
+
+/// `Up` y `Down` dan la vuelta en los extremos. `Enter` sin resultados no hace nada.
+pub fn UnifiedPalette.key(mut p: UnifiedPalette, key: PaletteKey) -> UnifiedAction {
+    if !p.open { return .Stay }
+    let n = p.hits.len()
+    match key {
+        .Up => { if n > 0 { p.selected = if p.selected > 0 { p.selected - 1 } else { n - 1 } } }
+        .Down => { p.selected = if p.selected + 1 < n { p.selected + 1 } else { 0 } }
+        .Enter => return p.choose()
+        .Esc => {
+            p.open = false
+            return .Close
+        }
+    }
+    .Stay
+}
+
+priv fn UnifiedPalette.choose(mut p: UnifiedPalette) -> UnifiedAction {
+    let .Some(entry) = p.entry(p.selected) else { return .Stay }
+    p.open = false
+    match entry {
+        .File { path, .. } => .OpenFile(path)
+        .Command { id, .. } => .RunCommand(id)
+        .Heading { byte_offset, .. } => .JumpHeading(byte_offset)
+    }
+}
+
+/// Un clic en una fila la elige; fuera de la paleta, la cierra. Usa las medidas del último `update`.
+pub fn UnifiedPalette.hit_click(mut p: UnifiedPalette, x: f32, y: f32) -> UnifiedAction {
+    if !p.open { return .Stay }
+    if !contains(p.area, x, y) {
+        p.open = false
+        return .Close
+    }
+    if !contains(p.list, x, y) { return .Stay }
+    let i = p.first + ((y - p.list.y) / p.row).to_u64()
+    if i >= p.hits.len() { return .Stay }
+    p.selected = i
+    p.choose()
+}
+
+pub fn UnifiedPalette.update(mut p: UnifiedPalette, frame: ChromeLayout) {
+    p.paint.draws.clear()
+    p.paint.used = 0
+    p.area = Rect {}
+    p.list = Rect {}
+    if !p.open { return }
+    let k = frame.scale
+    let margin = std.f32.round(MARGIN * k)
+    let input = std.f32.round(PALETTE_INPUT * k)
+    let b = hairline(k)
+    p.row = std.f32.round(PALETTE_ROW * k)
+    let w = std.num.max(std.num.min(std.f32.round(PALETTE_WIDTH * k), frame.width - 2.0 * margin), 0.0)
+    let y = frame.body.y + 2.0 * margin
+
+    // En una ventana baja caben menos filas, pero la activa siempre se ve. Sin resultados queda una fila
+    // que lo dice.
+    let room = (std.num.max(frame.height - y - input - margin, 0.0) / p.row).to_u64()
+    let n = p.hits.len()
+    let rows = std.num.min(std.num.min(std.num.max(n, 1), PALETTE_ROWS), room)
+    if p.selected < p.first { p.first = p.selected }
+    if rows > 0 && p.selected >= p.first + rows { p.first = p.selected + 1 - rows }
+    p.first = std.num.min(p.first, n.saturating_sub(rows))
+
+    let below_input = if rows > 0 { p.row * rows.to_f32() + 2.0 * b } else { 0.0 }
+    p.area = Rect { x: std.f32.round((frame.width - w) / 2.0), y, w, h: input + below_input }
+    let area = p.area
+    fill_in(mut p.paint, COAGULO, area, area)
+    fill_in(mut p.paint, SUPERFICIE, Rect { x: area.x + b, y: area.y + b, w: area.w - 2.0 * b, h: area.h - 2.0 * b }, area)
+
+    let inset = std.f32.round(INSET * k)
+    let line = Rect { x: area.x + inset, y, w: std.num.max(w - 2.0 * inset, 0.0), h: input }
+    add_label(mut p.paint, p.query, ui_para(14.0, HUESO), .Tail, line, area)
+    if p.query.is_empty() && w >= std.f32.round(HINT_FROM * k) {
+        add_label(mut p.paint, "> comandos   # títulos", ui_para(11.5, CENIZA_BAJA), .End, line, area)
+    }
+    if rows == 0 { return }
+
+    let top = y + input + b
+    fill_in(mut p.paint, LINEA, Rect { x: area.x + b, y: y + input, w: w - 2.0 * b, h: b }, area)
+    if n == 0 {
+        add_label(mut p.paint, "Sin resultados", ui_para(13.0, CENIZA), .Start, Rect { y: top, h: p.row, ..line }, area)
+        return
+    }
+    let shown = std.num.min(rows, n - p.first)
+    p.list = Rect { x: area.x + b, y: top, w: std.num.max(w - 2.0 * b, 0.0), h: p.row * shown.to_f32() }
+    for i in 0..shown {
+        let at = p.first + i
+        let row = Rect { y: top + i.to_f32() * p.row, h: p.row, ..line }
+        let active = at == p.selected
+        if active {
+            fill_in(mut p.paint, SELECCION, Rect { x: p.list.x, w: p.list.w, ..row }, area)
+            fill_in(mut p.paint, ARTERIAL, Rect { x: p.list.x, w: std.f32.round(2.0 * k), ..row }, area)
+        }
+        let .Some(entry) = p.entry(at) else { continue }
+        p.entry_labels(entry, ui_para(13.0, if active { HUESO_VIVO } else { HUESO_MEDIO }), row, k)
+    }
+}
+
+priv fn UnifiedPalette.entry_labels(mut p: UnifiedPalette, entry: PaletteEntry, para: Para, row: Rect, k: f32) {
+    let area = p.area
+    match entry {
+        .File { label, recent, .. } => {
+            let tag = if recent { std.f32.round(RECENT_TAG * k) } else { 0.0 }
+            // Pierde el principio: el nombre del archivo está al final de la ruta.
+            add_label(mut p.paint, label, para, .Tail, Rect { w: std.num.max(row.w - tag, 0.0), ..row }, area)
+            if recent { add_label(mut p.paint, "reciente", ui_para(11.0, CENIZA_BAJA), .End, Rect { x: row.x + row.w - tag, w: tag, ..row }, area) }
+        }
+        .Command { label, shortcut, .. } => {
+            let keys = if shortcut.is_empty() { 0.0 } else { std.f32.round(SHORTCUT_COLUMN * k) }
+            add_label(mut p.paint, label, para, .Start, Rect { w: std.num.max(row.w - keys, 0.0), ..row }, area)
+            if keys > 0.0 { add_label(mut p.paint, shortcut, ui_para(11.5, CENIZA), .End, Rect { x: row.x + row.w - keys, w: keys, ..row }, area) }
+        }
+        .Heading { label, level, .. } => {
+            let indent = std.f32.round((level.to_u64().saturating_sub(1)).to_f32() * SIDEBAR_STEP * k)
+            add_label(mut p.paint, label, para, .Start, Rect { x: row.x + indent, w: std.num.max(row.w - indent, 0.0), ..row }, area)
+        }
+    }
+}

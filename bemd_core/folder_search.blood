@@ -1,0 +1,133 @@
+/// La búsqueda de `Ctrl+Shift+F`: los bytes de un archivo, línea a línea. Leer la carpeta es cosa de la
+/// aplicación.
+///
+/// No distingue mayúsculas de minúsculas ni los acentos del español: `nandu` encuentra `Ñandú`.
+namespace bemd_core
+
+/// Lo que se enseña de una línea larga, en bytes.
+const SNIPPET: u64 = 60
+/// Lo que se enseña antes de la coincidencia.
+const BEFORE: u64 = 20
+
+pub struct LineHit {
+    /// Desde 1.
+    pub line: u64
+    /// Dónde empieza la coincidencia en el archivo.
+    pub byte_offset: u64
+    /// Bytes que ocupa en el archivo, que pueden ser más que los de la consulta: `ú` son dos.
+    pub match_len: u64
+    /// Un trozo de la línea, sin saltos ni tabuladores, con `…` donde se ha cortado.
+    pub snippet: str
+    /// Dónde empieza la coincidencia dentro de `snippet`, en bytes. Mide lo mismo que en el archivo.
+    pub match_start: u64
+}
+
+/// Las líneas que contienen `query`, en orden y como mucho `max_hits`. De cada línea sale solo la primera
+/// coincidencia. Una consulta vacía no encuentra nada.
+pub fn search_bytes_lines(bytes: [u8], query: [u8], max_hits: u64) -> Vec<LineHit> {
+    let out: Vec<LineHit> = []
+    let needle = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < query.len() {
+        let (letter, size) = plain(query, at)
+        needle.push_byte(letter)
+        at += size
+    }
+    if needle.len() == 0 { return out }
+    let start: u64 = 0
+    let line: u64 = 1
+    while start < bytes.len() && out.len() < max_hits {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        if find_plain(bytes, start, end, needle) is .Some(from) && plain_end(bytes, from, end, needle) is .Some(to) {
+            out.push(line_hit(bytes, start, end, from, to, line))
+        }
+        start = end + 1
+        line += 1
+    }
+    out
+}
+
+/// Dónde empieza la primera coincidencia en `[from, to)`.
+priv fn find_plain(text: [u8], from: u64, to: u64, needle: [u8]) -> Option<u64> {
+    let first = needle[0]
+    let upper: u8 = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    // Estas letras también pueden venir acentuadas, que empiezan por otro byte.
+    let accented = first == 'a' || first == 'e' || first == 'i' || first == 'o' || first == 'u' || first == 'n'
+    for at in from..to {
+        let c = text[at]
+        if c != first && c != upper && !(accented && c == 0xc3) || is_continuation(c) { continue }
+        if plain_end(text, at, to, needle).is_some() { return .Some(at) }
+    }
+    .None
+}
+
+/// Dónde acaba la coincidencia que empieza en `at`, si la hay.
+priv fn plain_end(text: [u8], at: u64, to: u64, needle: [u8]) -> Option<u64> {
+    let p = at
+    for k in 0..needle.len() {
+        if p >= to { return .None }
+        let (letter, size) = plain(text, p)
+        if letter != needle[k] { return .None }
+        p += size
+    }
+    // Una consulta que acaba a media letra no cuenta.
+    if p < to && is_continuation(text[p]) { return .None }
+    .Some(p)
+}
+
+/// La letra que empieza en `i`, sin mayúscula ni acento, y los bytes que ocupa. Lo que no es ASCII ni una
+/// letra acentuada del español sale byte a byte, con las mayúsculas de Latin-1 en minúscula.
+priv fn plain(text: [u8], i: u64) -> (u8, u64) {
+    let c = text[i]
+    if c >= 'A' && c <= 'Z' { return (c + 32, 1) }
+    if c == 0xc3 && i + 1 < text.len() {
+        match latin_lower(text[i + 1]) {
+            0xa1 => return ('a', 2)
+            0xa9 => return ('e', 2)
+            0xad => return ('i', 2)
+            0xb3 => return ('o', 2)
+            0xba | 0xbc => return ('u', 2)
+            0xb1 => return ('n', 2)
+            _ => {}
+        }
+    }
+    if i > 0 && text[i - 1] == 0xc3 { return (latin_lower(c), 1) }
+    (c, 1)
+}
+
+/// El segundo byte de una letra de Latin-1: `c3 80`–`c3 9e` son las mayúsculas, 32 antes que sus
+/// minúsculas, y `c3 97` es el signo `×`.
+priv fn latin_lower(c: u8) -> u8 { if c >= 0x80 && c <= 0x9e && c != 0x97 { c + 32 } else { c } }
+
+priv fn is_margin(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+/// `[start, end)` es la línea y `[from, to)`, la coincidencia.
+priv fn line_hit(text: [u8], start: u64, end: u64, from: u64, to: u64, line: u64) -> LineHit {
+    // Sin los espacios de los lados, salvo que la coincidencia esté en ellos.
+    let first = start
+    while first < from && is_margin(text[first]) { first += 1 }
+    let last = end
+    while last > to && is_margin(text[last - 1]) { last -= 1 }
+    // Algo de contexto antes y el resto después. Cerca del final de la línea, más contexto antes.
+    let left = if last - first <= SNIPPET { first } else { std.num.max(first, std.num.min(from.saturating_sub(BEFORE), last - SNIPPET)) }
+    let right = std.num.max(to, std.num.min(last, left + SNIPPET))
+    while left < from && is_continuation(text[left]) { left += 1 }
+    while right > to && right < last && is_continuation(text[right]) { right -= 1 }
+
+    let snippet = std.bytes.Bytes.new()
+    if left > first { snippet.push_str("…") }
+    let match_start = snippet.len() + from - left
+    push_clean(mut snippet, text[left..right])
+    if right < last { snippet.push_str("…") }
+    LineHit { line, byte_offset: from, match_len: to - from, snippet: snippet.to_str() ?? "", match_start }
+}
+
+/// Copia `text` sin cambiar lo que mide: los caracteres de control salen como espacios y, si no es UTF-8,
+/// lo que no es ASCII sale como `?`.
+priv fn push_clean(mut out: std.bytes.Bytes, text: [u8]) {
+    let valid = (try std.bytes.validate_utf8(text)) is .Ok(_)
+    for i in 0..text.len() {
+        let c = text[i]
+        out.push_byte(if c < ' ' || c == 0x7f { ' ' } else if c >= 0x80 && !valid { '?' } else { c })
+    }
+}

@@ -4,9 +4,18 @@ priv fn state_of(move file: Option<str>, move folder: Option<str>) -> AppState {
     AppState { last_file: file, last_folder: folder, font_size: .None }
 }
 
-priv fn same(a: AppState, b: AppState) -> bool { a.last_file == b.last_file && a.last_folder == b.last_folder && a.font_size == b.font_size }
+priv fn same(a: AppState, b: AppState) -> bool { a.last_file == b.last_file && a.last_folder == b.last_folder && a.font_size == b.font_size && recents(a) == recents(b) }
 
-priv fn is_blank(s: AppState) -> bool { s.last_file.is_none() && s.last_folder.is_none() && s.font_size.is_none() }
+/// Los recientes, uno por línea.
+priv fn recents(s: AppState) -> str { std.text.join(s.recent_files, "\n") }
+
+priv fn with_recents(paths: [str]) -> AppState {
+    let s = AppState.new()
+    for i in 0..paths.len() { s.recent_files.push(paths[i].clone()) }
+    s
+}
+
+priv fn is_blank(s: AppState) -> bool { s.last_file.is_none() && s.last_folder.is_none() && s.font_size.is_none() && s.recent_files.is_empty() }
 
 test "el estado se escribe en TOML, una línea por ruta" {
     assert AppState.format(state_of(.None, .None)) == ""
@@ -148,4 +157,61 @@ test "un estado dañado, enorme o que no es un archivo se lee vacío, y guardar 
             assert is_blank(AppState.load())
         }
     }
+}
+
+test "el último abierto va primero, sin repetidos y con tope" {
+    let s = AppState.new()
+    assert s.recent_files.is_empty()
+    for path in ["/a.md", "/b.md", "/c.md"] { s.push_recent(path) }
+    assert recents(s) == "/c.md\n/b.md\n/a.md"
+    s.push_recent("/a.md")
+    assert recents(s) == "/a.md\n/c.md\n/b.md"
+    s.push_recent("/a.md")
+    assert s.recent_files.len() == 3
+    for bad in ["", "/a\0b"] { s.push_recent(bad) }
+    assert recents(s) == "/a.md\n/c.md\n/b.md"
+    for i in 0..30u64 { s.push_recent("/$i.md") }
+    assert s.recent_files.len() == MAX_RECENT && MAX_RECENT == 12
+    assert s.recent_files[0] == "/29.md" && s.recent_files[11] == "/18.md"
+}
+
+test "los recientes se guardan en orden, como una lista de TOML" {
+    let s = with_recents(["/b.md", "/a \"x\".md"])
+    s.last_file = .Some("/b.md")
+    assert AppState.format(s) == "last_file = \"/b.md\"\nrecent_files = [\"/b.md\", \"/a \\\"x\\\".md\"]\n"
+    assert same(AppState.parse(std.bytes.of_str(AppState.format(s))), s)
+    let odd = with_recents(["/ñandú/año güeño.md", "/a\nrecent_files = [\"x\"]", "/a\\b.md", "/a#b = [c], \"d\".md", " "])
+    assert same(AppState.parse(std.bytes.of_str(AppState.format(odd))), odd)
+}
+
+test "un estado sin recientes se lee como antes, y uno con líneas de más no pasa del tope" {
+    let old = AppState.parse(std.bytes.of_str("last_file = \"/a.md\"\nlast_folder = \"/d\"\nfont_size = 20.0\n"))
+    assert old.last_file == .Some("/a.md") && old.last_folder == .Some("/d") && old.font_size == .Some(20.0) && old.recent_files.is_empty()
+
+    let text = "recent_files = [\"/0.md\", \"/0.md\", \"\""
+    for i in 1..20u64 { text.push(", '/$i.md'") }
+    text.push(",] # sobran\nlast_file = \"/z.md\"\n")
+    let s = AppState.parse(std.bytes.of_str(text))
+    assert s.recent_files.len() == MAX_RECENT && s.recent_files[0] == "/0.md" && s.recent_files[1] == "/1.md" && s.recent_files[11] == "/11.md"
+    assert s.last_file == .Some("/z.md")
+}
+
+test "una lista de recientes dañada se salta sin perder el resto" {
+    for text in ["3", "\"/a\"", "[", "[\"/a\"", "[\"/a\" \"/b\"]", "[3]", "[\"/a\", 3]", "[\"/a\"] x", "[[\"/a\"]]", "{}"] {
+        let s = AppState.parse(std.bytes.of_str("recent_files = $text\nlast_folder = \"/b\"\n"))
+        assert s.recent_files.is_empty()
+    }
+    assert AppState.parse(std.bytes.of_str("recent_files = []\nlast_folder = \"/b\"\n")).last_folder == .Some("/b")
+    assert AppState.parse(std.bytes.of_str("recent_files = 3\nlast_folder = \"/b\"\n")).last_folder == .Some("/b")
+}
+
+test "unos recientes enormes no hacen ilegible el archivo" {
+    let s = state_of(.Some("/a.md"), .Some("/d"))
+    for i in 0..12u64 { s.push_recent("/$i${std.text.repeat("\u{1}", 2000)}") }
+    let text = AppState.format(s)
+    assert text.len() <= STATE_LIMIT
+    let back = AppState.parse(std.bytes.of_str(text))
+    assert back.last_file == .Some("/a.md") && back.last_folder == .Some("/d")
+    // Se pierden las más viejas.
+    assert back.recent_files.len() > 0 && back.recent_files.len() < 12 && back.recent_files[0] == s.recent_files[0]
 }

@@ -1,0 +1,127 @@
+namespace bemd_core
+
+priv fn hits(text: str, query: str) -> Vec<LineHit> { search_bytes_lines(text, query, 100) }
+
+/// Lo que señala `match_start` dentro del trozo de línea.
+priv fn marked_in(h: LineHit) -> str {
+    let snippet: [u8] = h.snippet
+    std.text.from_utf8_lossy(snippet[h.match_start..h.match_start + h.match_len])
+}
+
+priv fn in_file(text: str, h: LineHit) -> str {
+    let bytes: [u8] = text
+    std.text.from_utf8_lossy(bytes[h.byte_offset..h.byte_offset + h.match_len])
+}
+
+test "cada línea con coincidencia sale una vez, con su número y su offset" {
+    let text = "uno gato\r\nnada\n\ngato y gato\nfin gato"
+    let found = hits(text, "gato")
+    assert found.len() == 3
+    assert found[0].line == 1 && found[0].byte_offset == 4 && found[0].snippet == "uno gato" && found[0].match_start == 4
+    assert found[1].line == 4 && found[1].byte_offset == 16 && found[1].snippet == "gato y gato" && found[1].match_start == 0
+    assert found[2].line == 5 && found[2].snippet == "fin gato"
+    for h in found { assert h.match_len == 4 && in_file(text, h) == "gato" && marked_in(h) == "gato" }
+}
+
+test "no distingue mayúsculas ni acentos, en los dos sentidos" {
+    let text = "Búsqueda\nÑANDÚ\npingüino\nnino"
+    for (query, line, found) in [
+        ("busqueda", 1u64, "Búsqueda"), ("BÚSQUEDA", 1, "Búsqueda"), ("nandu", 2, "ÑANDÚ"), ("ñandú", 2, "ÑANDÚ"),
+        ("pinguino", 3, "pingüino"), ("niño", 4, "nino"),
+    ] {
+        let all = hits(text, query)
+        assert all.len() == 1 && all[0].line == line
+        assert in_file(text, all[0]) == found && marked_in(all[0]) == found
+    }
+    // `á` son dos bytes: la coincidencia mide lo que ocupa en el archivo.
+    assert hits("más", "mas")[0].match_len == 4
+    assert hits("mas", "MÁS")[0].match_len == 3
+    // Las demás letras de Latin-1 solo pierden la mayúscula.
+    assert hits("Ça va", "ça").len() == 1
+    assert hits("Ça va", "ca").is_empty()
+    // `×` y `÷` no son mayúscula y minúscula la una de la otra.
+    assert hits("3 × 4", "÷").is_empty()
+}
+
+test "sin consulta, sin texto o sin sitio no hay nada" {
+    assert hits("gato", "").is_empty()
+    assert hits("", "gato").is_empty()
+    assert hits("gat", "gato").is_empty()
+    assert hits("ga\nto", "gato").is_empty()
+    assert search_bytes_lines("gato\ngato\ngato", "gato", 0).is_empty()
+    let two = search_bytes_lines("gato\ngato\ngato", "gato", 2)
+    assert two.len() == 2 && two[1].line == 2
+}
+
+test "el trozo quita la sangría y los caracteres de control sin mover la coincidencia" {
+    let h = hits("\t   - [ ]\tcomprar\u{1}pan   \r\n", "pan")[0]
+    assert h.snippet == "- [ ] comprar pan" && marked_in(h) == "pan"
+    // Si la coincidencia son los espacios, se quedan.
+    let blank = hits("  x", "  ")[0]
+    assert blank.match_start == 0 && marked_in(blank) == "  "
+    let tail = hits("x  ", "  ")[0]
+    assert tail.match_start == 1 && marked_in(tail) == "  "
+}
+
+test "una línea larga se corta alrededor de la coincidencia, con … en lo cortado" {
+    let before = std.text.repeat("a", 200)
+    let after = std.text.repeat("b", 200)
+    let middle = hits("${before}AGUJA$after", "aguja")[0]
+    assert middle.snippet == "…${std.text.repeat("a", 20)}AGUJA${std.text.repeat("b", 35)}…"
+    assert middle.byte_offset == 200 && marked_in(middle) == "AGUJA"
+
+    let start = hits("AGUJA$after", "aguja")[0]
+    assert start.snippet == "AGUJA${std.text.repeat("b", 55)}…" && start.match_start == 0
+
+    // Cerca del final, el sitio que sobra va delante.
+    let end = hits("${before}AGUJA", "aguja")[0]
+    assert end.snippet == "…${std.text.repeat("a", 55)}AGUJA"
+
+    // Una consulta más larga que el trozo sale entera.
+    let long = std.text.repeat("z", 90)
+    let whole = hits("$before$long$after", long)[0]
+    assert whole.match_len == 90 && marked_in(whole) == long
+}
+
+test "el trozo nunca parte una letra" {
+    for filler in ["ñ", "€", "🩸", "e\u{301}", "日"] {
+        for lead in 0..8u64 {
+            for tail in [0u64, 1, 2, 30, 61] {
+                let text = "${std.text.repeat("x", lead)}${std.text.repeat(filler, 25)}AGUJA${std.text.repeat(filler, tail)}"
+                let h = hits(text, "aguja")[0]
+                // Un corte a media letra dejaría `?` en el trozo.
+                assert !h.snippet.contains("?") && !h.snippet.is_empty()
+                assert marked_in(h) == "AGUJA" && h.snippet.len() <= 60 + 6
+            }
+        }
+    }
+}
+
+test "cualquier trozo del texto se encuentra, y no más tarde de donde está" {
+    let text = "Año güeño: ¿Ça va? 🩸 ÁÉÍÓÚ × ÷ fin"
+    let bytes: [u8] = text
+    for from in 0..bytes.len() {
+        if !text.is_char_boundary(from) { continue }
+        for to in from + 1..=bytes.len() {
+            if !text.is_char_boundary(to) { continue }
+            let found = search_bytes_lines(bytes, bytes[from..to], 1)
+            assert found.len() == 1 && found[0].byte_offset <= from
+            assert text.is_char_boundary(found[0].byte_offset) && text.is_char_boundary(found[0].byte_offset + found[0].match_len)
+        }
+    }
+}
+
+test "bytes que no son UTF-8 no rompen la búsqueda" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0xc3)
+    bytes.push_str("gato")
+    bytes.push_byte(0xff)
+    bytes.push_byte(0x80)
+    bytes.push_byte(0xc3)
+    let found = search_bytes_lines(bytes, "gato", 10)
+    assert found.len() == 1 && found[0].byte_offset == 1
+    assert found[0].snippet == "?gato???"
+    let query = std.bytes.Bytes.new()
+    query.push_byte(0x80)
+    assert search_bytes_lines(bytes, query, 10).is_empty()
+}
