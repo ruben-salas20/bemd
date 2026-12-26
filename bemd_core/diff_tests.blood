@@ -24,6 +24,14 @@ priv fn check_diff(local: [u8], disk: [u8]) -> u64 needs { std.test.Asserts } {
             assert rest[j].replacement == hunks[old].replacement && rest[j].new_line == hunks[old].new_line
             assert rest[j].old_to - rest[j].old_from == hunks[old].old_to - hunks[old].old_from
         }
+        // Al rechazarlo también, y el texto local no cambia.
+        let left = compute_diff(local, reject_hunk(local, disk, hunks[i]))
+        assert left.len() + 1 == hunks.len()
+        for j in 0..left.len() {
+            let old = if j < i { j } else { j + 1 }
+            assert left[j].replacement == hunks[old].replacement
+            assert left[j].old_from == hunks[old].old_from && left[j].old_to == hunks[old].old_to
+        }
     }
     hunks.len()
 }

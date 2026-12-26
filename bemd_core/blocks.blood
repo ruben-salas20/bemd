@@ -434,7 +434,8 @@ const TONES: [(str, CalloutTone); 5] = [
     ("[!CAUTION]", .Caution),
 ]
 
-/// Los callouts de GitHub: `> [!NOTE]` solo, en la primera línea de una cita sin anidar.
+/// Los callouts de GitHub: `> [!NOTE]` solo, en la primera línea de una cita sin anidar. Detrás puede llevar el
+/// `-` o el `+` con el que Obsidian dice si empieza plegado: ver `callout_fold_marker`.
 priv fn callout_tone(source: [u8]) -> Option<CalloutTone> {
     let i: u64 = 0
     while i < source.len() && source[i] == ' ' { i += 1 }
@@ -454,6 +455,7 @@ priv fn callout_tone(source: [u8]) -> Option<CalloutTone> {
             if upper != name[k] { hit = false }
         }
         let rest = i + name.len()
+        if rest < source.len() && (source[rest] == '-' || source[rest] == '+') { rest += 1 }
         while rest < source.len() && (source[rest] == ' ' || source[rest] == '\t') { rest += 1 }
         if hit && (rest == source.len() || source[rest] == '\n' || source[rest] == '\r') { return .Some(t.1) }
     }

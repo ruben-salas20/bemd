@@ -1,6 +1,6 @@
-/// La búsqueda, la paleta de títulos, el panel lateral y la ayuda dentro de `View`: cuándo están abiertos,
-/// qué contienen y cómo se dibujan sobre el documento. Sus medidas están en `overlay.blood`,
-/// `sidebar_files.blood` y `help.blood`.
+/// La búsqueda, la paleta de títulos, el panel lateral, la revisión de cambios externos y la ayuda dentro de
+/// `View`: cuándo están abiertos, qué contienen y cómo se dibujan sobre el documento. Sus medidas están en
+/// `overlay.blood`, `sidebar_files.blood`, `diff_panel.blood` y `help.blood`.
 namespace bemd_render
 
 /// Quién recibe lo que se teclea.
@@ -69,6 +69,7 @@ priv struct Panels {
     index: Vec<Label>
     files: Vec<Label>
     found: Vec<Label>
+    diff: Vec<Label>
     help: Vec<Label>
     table: Vec<Label>
 }
@@ -338,6 +339,40 @@ pub fn View.found_at(v: View, index: u64) -> Option<(u64, u64)> {
     .Some((row.file_index, row.byte_offset))
 }
 
+// ---- Cambios externos ----
+
+/// Abre la revisión con los bloques que da `bemd_core.compute_diff`.
+pub fn View.open_diff(mut v: View, move hunks: Vec<bemd_core.DiffHunk>) {
+    v.type_in_document()
+    v.hunks = hunks
+    v.diff.open()
+}
+
+/// Cambia los bloques sin perder el sitio en la lista.
+pub fn View.set_diff(mut v: View, move hunks: Vec<bemd_core.DiffHunk>) {
+    v.hunks = hunks
+    // Hasta el próximo fotograma, los botones que se ven son de los bloques de antes.
+    v.diff.buttons.clear()
+}
+
+pub fn View.close_diff(mut v: View) {
+    v.diff.close()
+    v.hunks.clear()
+}
+
+pub fn View.diff_open(v: View) -> bool { v.diff.open }
+
+pub fn View.diff_hunk(v: View, index: u64) -> Option<bemd_core.DiffHunk> { v.hunks.get_cloned(index) }
+
+/// El bloque sobre el que actúa el teclado.
+pub fn View.diff_selected(v: View) -> u64 { std.num.min(v.diff.selected, v.hunks.len().saturating_sub(1)) }
+
+pub fn View.scroll_diff(mut v: View, dy: f32) { v.diff.scroll_by(dy) }
+
+pub fn View.move_diff(mut v: View, delta: i32) { v.diff.move_selection(delta, v.hunks.len()) }
+
+pub fn View.hit_diff(v: View, x: f32, y: f32) -> DiffAction { v.diff.hit(x, y) }
+
 // ---- Archivos ----
 
 /// Lo que enseña la pestaña «Archivos». `folder` es el nombre de la carpeta, vacío si no hay ninguna.
@@ -468,8 +503,8 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
 
 // ---- Dibujo ----
 
-/// Dibuja los paneles abiertos encima de todo: el lateral, búsqueda, paletas y ayuda. Falso si faltó sitio
-/// en el atlas.
+/// Dibuja los paneles abiertos encima de todo: el lateral, búsqueda, paletas, revisión y ayuda. Falso si
+/// faltó sitio en el atlas.
 priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Painter } {
     let k = v.ui_scale
     let typing = v.typing()
@@ -492,6 +527,8 @@ priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Pa
     if !emit_paint(v.palette.paint, mut v.panels.palette, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Palette) { return false }
     v.unified.update(frame)
     if !emit_paint(v.unified.paint, mut v.panels.unified, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Unified) { return false }
+    v.diff.update(frame, v.hunks)
+    if !emit_paint(v.diff.paint, mut v.panels.diff, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
     // La última: su velo tapa todo lo demás.
     v.help.update(frame)
     emit_paint(v.help.paint, mut v.panels.help, mut v.atlas, mut v.cost, mut v.draws, k, false)

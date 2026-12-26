@@ -17,6 +17,7 @@ pub enum CommandId {
     NewFile
     Save
     SaveAs
+    ReviewChanges
     FindReplace
     FindInFolder
     ModeLive
@@ -62,12 +63,13 @@ priv struct CommandSpec {
     id: CommandId
 }
 
-const COMMANDS: [CommandSpec; 17] = [
+const COMMANDS: [CommandSpec; 18] = [
     CommandSpec { label: "Abrir archivo", shortcut: "Ctrl+P", id: CommandId.OpenFile }
     CommandSpec { label: "Abrir carpeta", shortcut: "Ctrl+Shift+P", id: CommandId.OpenFolder }
     CommandSpec { label: "Nuevo archivo", shortcut: "Ctrl+N", id: CommandId.NewFile }
     CommandSpec { label: "Guardar", shortcut: "Ctrl+S", id: CommandId.Save }
     CommandSpec { label: "Guardar como", shortcut: "Ctrl+Shift+S", id: CommandId.SaveAs }
+    CommandSpec { label: "Revisar cambios externos", shortcut: "Alt+V", id: CommandId.ReviewChanges }
     CommandSpec { label: "Buscar y reemplazar", shortcut: "Ctrl+H", id: CommandId.FindReplace }
     CommandSpec { label: "Buscar en carpeta", shortcut: "Ctrl+Shift+F", id: CommandId.FindInFolder }
     CommandSpec { label: "Modo Vista Viva", shortcut: "", id: CommandId.ModeLive }

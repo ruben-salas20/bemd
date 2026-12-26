@@ -53,12 +53,14 @@ pub struct Leaf {
     priv extra: u32
     /// Abre un callout con su `[!NOTE]` oculto: en esa línea va la cabecera dibujada.
     priv header: bool
+    /// Está plegada: ni se ve ni ocupa nada.
+    priv gone: bool
 }
 
 priv fn Leaf.new() -> Leaf {
     Leaf {
         part: Part { len: 0, body: 0 }, height: 0, dirty: true, width: 0, line: 0, strips: [], fills: [], picture: 0, marks: [], marked: (0, 0)
-        found: [], found_at: 0, guess: 0.0, whole: false, pictures: [], extra: 0, header: false
+        found: [], found_at: 0, guess: 0.0, whole: false, pictures: [], extra: 0, header: false, gone: false
     }
 }
 
@@ -124,10 +126,14 @@ pub struct Group {
     priv grid: Vec<Grid>
     /// Es una tabla, pero no se puede dibujar: se ve en Markdown.
     priv flat: bool
+    /// Lo que el plegado enseña de él: ver `folds.blood`.
+    priv cover: Cover
+    /// El `-` o el `+` de un callout.
+    priv sign: Option<bool>
 }
 
 priv fn Group.new() -> Group {
-    Group { kind: .Blank, leaves: [Leaf.new()], stale: true, height: 0, rows: Heights.new(), note: false, tones: [], grid: [], flat: false }
+    Group { kind: .Blank, leaves: [Leaf.new()], stale: true, height: 0, rows: Heights.new(), note: false, tones: [], grid: [], flat: false, cover: .Shown, sign: .None }
 }
 
 /// Hoja que contiene `offset`, contado desde el principio del bloque.
@@ -310,6 +316,27 @@ pub struct View {
     priv folder_found: FolderFound
     /// La ayuda de atajos.
     pub help: HelpModal
+    /// La revisión de cambios externos y sus bloques.
+    priv diff: DiffPanel
+    priv hunks: Vec<bemd_core.DiffHunk>
+    // El plegado: ver `folds.blood`.
+    priv fold: FoldState
+    /// Lo que se puede plegar, en orden, y si hay que volver a buscarlo.
+    priv spots: Vec<FoldSpot>
+    priv spots_stale: bool
+    /// Se plegó o desplegó algo desde el último fotograma, o hay hojas nuevas en un bloque que no se ve entero.
+    priv refold: bool
+    /// Ver `unveiled_at`.
+    priv unveiled: Option<u64>
+    /// El cursor estaba aquí, dentro de lo que se plegó: hasta que se mueva, no lo enseña.
+    priv tucked: Option<u64>
+    /// Se está leyendo el texto para copiarlo, y no para componerlo.
+    priv copying: bool
+    /// Los `<summary>` ya pintados.
+    priv captions: Vec<Label>
+    priv covers: Vec<Cover>
+    priv veils: Vec<Cut>
+    priv cards: Vec<Draw>
     priv headings: Vec<bemd_core.Heading>
     priv outline_stale: bool
     priv panels: Panels
@@ -379,7 +406,9 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         focused: .Document, search: bemd_core.SearchState.new(), search_bar: SearchBar.new(), unsearched: false, found_now: 1
         palette: Palette.new(), unified: UnifiedPalette.new(), index: false, sidebar: Sidebar.new(), headings: [], outline_stale: true
         files: FilesSidebar.new(), files_folder: "", file_items: [], folder_search: SearchSidebar.new(), folder_query: "", folder_found: FolderFound.new(), help: HelpModal.new()
-        panels: Panels { search: [], palette: [], unified: [], index: [], files: [], found: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
+        diff: DiffPanel.new(), hunks: [], fold: FoldState.new(), spots: [], spots_stale: true, refold: false, unveiled: .None, tucked: .None, copying: false
+        captions: [], covers: [], veils: [], cards: []
+        panels: Panels { search: [], palette: [], unified: [], index: [], files: [], found: [], diff: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
     }
 }
 
@@ -468,7 +497,8 @@ priv fn keep_place(mut v: View) {
     // Con una edición sin dibujar, las posiciones aún no valen; al dibujarla se busca el cursor.
     if v.active.is_none() || v.stale || v.restack || v.pin.is_some() { return }
     let caret = v.caret_rect()
-    if caret.y >= 0.0 && caret.y + caret.h <= v.height {
+    let shown = v.active is .Some(a) && !v.groups[a.group].leaves[a.leaf].gone
+    if shown && caret.y >= 0.0 && caret.y + caret.h <= v.height {
         v.pin = .Some(caret.y)
     } else {
         let middle = std.f32.round(v.height / 2.0)
@@ -495,6 +525,7 @@ pub fn View.set_mode(mut v: View, mode: ViewMode) {
         flip(mut v)
     }
     v.view_mode = mode
+    v.refold = true
     // En el modo Doble, el panel compuesto acaba de pasar a `twin`.
     if mode == .Split { flip(mut v) }
     for g in mut v.groups {
@@ -552,8 +583,11 @@ priv fn View.sync_rows(v: View, i: u64) -> SyncRows {
 }
 
 /// El estilo con el que este panel muestra un bloque.
-priv fn View.style(v: View, group: u64) -> BlockStyle {
-    if v.raw { raw_style() } else if v.groups[group].note { footnote_style() } else { block_style(v.groups[group].kind) }
+priv fn View.style(v: View, group: u64) -> BlockStyle { style_of(v, group) }
+
+priv fn style_of(v: View, group: u64) -> BlockStyle {
+    if v.raw { return raw_style() }
+    covered_style(v.groups[group].cover, if v.groups[group].note { footnote_style() } else { block_style(v.groups[group].kind) })
 }
 
 /// Tamaño del texto; 1 es el normal. Mantiene en su sitio la línea del cursor, o el centro de la
@@ -645,6 +679,7 @@ pub fn View.set_error(mut v: View, notice: str) { v.chrome.set_notice(notice, tr
 pub fn View.splice(mut v: View, mut d: bemd_core.Document, at: u64, removed: u64, text: [u8], caret: u64) {
     let counted = !v.recount
     if counted { v.stats.before_edit(d.buffer, at, removed) }
+    v.fold.shift_after_edit(at, removed, text.len())
     v.apply(d.splice(at, removed, text))
     if counted {
         v.stats.after_edit(d.buffer, at, text.len(), caret)
@@ -662,6 +697,7 @@ pub fn View.apply(mut v: View, change: bemd_core.Change) {
     v.edited = true
     v.unsearched = true
     v.outline_stale = true
+    v.tucked = .None
     v.regroup(change)
     if v.view_mode != .Split { return }
     flip(mut v)
@@ -678,6 +714,7 @@ priv fn View.regroup(mut v: View, change: bemd_core.Change) {
     }
     v.release_focus()
     v.restack = true
+    v.spots_stale = true
     let tail: Vec<Group> = []
     while v.groups.len() > change.first + change.removed {
         if v.groups.try_pop() is .Some(g) { tail.push(g) }
@@ -794,8 +831,8 @@ priv fn leaf_above(v: View, y: f32) -> (u64, u64) {
     let group = v.blocks.find(std.f32.floor(down - TOP * v.ui_scale).to_i64() + first)
     let inside = down - v.group_top(group)
     // En el margen de encima de un bloque aún manda el anterior.
-    if inside < 0.0 && group > 0 { return (group - 1, v.groups[group - 1].leaves.len() - 1) }
-    (group, v.groups[group].rows.find(std.f32.floor(inside).to_i64()))
+    if inside < 0.0 && group > 0 { return shown_from(v, group - 1, v.groups[group - 1].leaves.len() - 1) }
+    shown_from(v, group, v.groups[group].rows.find(std.f32.floor(inside).to_i64()))
 }
 
 priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.Block, start: u64) {
@@ -847,6 +884,16 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
     }
     // `body` cuenta bytes del texto de antes: con él, componer la hoja leería más allá de su final.
     if v.focus is .Some(f) && f.group == index { v.focus = .Some(Focus { body: v.parts[f.leaf].body, ..f }) }
+    if !v.raw {
+        let was = v.groups[index].kind
+        let sign: Option<bool> = if b.kind is .Callout { .. } { bemd_core.callout_fold_marker(v.block_text) } else { .None }
+        v.groups[index].kind = b.kind
+        v.groups[index].sign = sign
+        if was != b.kind && (was == .Html || was is .Callout { .. }) || b.kind == .Html && touches_details(v, index, v.block_text) { v.spots_stale = true }
+        if b.kind is .Callout { .. } && !v.spots_stale && !retouch_callout(mut v, index, sign, v.block_text) { v.spots_stale = true }
+        // Sus hojas nuevas aún no saben si se ven.
+        if v.groups[index].cover != .Shown { v.refold = true }
+    }
     v.groups[index].kind = b.kind
     v.groups[index].note = note
     v.groups[index].stale = false
@@ -928,7 +975,8 @@ priv fn column(width: f32, scale: f32) -> f32 {
     std.f32.round(std.num.clamp(width / scale - 2.0 * GUTTER, 200.0, COLUMN) * scale)
 }
 
-priv fn View.left(v: View) -> f32 { v.pane_x + std.f32.round((v.pane_width - v.column) / 2.0) }
+priv fn View.left(v: View) -> f32 { column_left(v) }
+priv fn column_left(v: View) -> f32 { v.pane_x + std.f32.round((v.pane_width - v.column) / 2.0) }
 
 /// Compone y pinta lo que haga falta y emite el fotograma. `caret` es un offset del archivo;
 /// `preedit`, la composición en curso.
@@ -958,8 +1006,21 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     let leaf = v.groups[pos.index].leaf_at(caret - pos.start)
     let start = pos.start + v.groups[pos.index].leaves[leaf].part.from
     let pin = std.mem.take(mut v.pin)
+    let folded = false
+    let steady_line: Option<f32> = .None
+    if v.view_mode == .Split {
+        flip(mut v)
+        if folds_due(mut v, pos.index, pos.start, caret) { apply_folds(mut v, d, pos.index, pos.start, caret) }
+        flip(mut v)
+    } else if folds_due(mut v, pos.index, pos.start, caret) {
+        // Si lo que se abre o se cierra es por mover el cursor, su línea no se mueve de la pantalla.
+        if !v.edited && !v.refold && !v.spots_stale && v.active.is_some() { steady_line = v.line_on_screen(d, pos.index, leaf, start, caret - start) }
+        apply_folds(mut v, d, pos.index, pos.start, caret)
+        folded = true
+    }
     let composing: [u8] = if v.view_mode == .Read { "" } else { preedit }
     let line = v.refocus(d, pos.index, leaf, start, caret - start, composing)
+    if folded { line = steady_line }
     // Lo que se pidió expresamente manda sobre dejar quieta la línea del cursor.
     if pin.is_some() { line = pin }
     let anchor = v.anchor
@@ -999,6 +1060,11 @@ priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, 
     let edited = std.mem.replace(mut v.edited, false)
     if v.view_mode != .Live { return .None }
     if v.held && !edited && v.focus.is_some() { return .None }
+    if v.tucked.is_some() {
+        // El cursor está plegado: ninguna hoja se ve en Markdown.
+        if v.focus.is_some() { v.release_focus() }
+        return .None
+    }
     let line = v.refocus_leaf(d, group, leaf, start, offset, edited)
     focus_grid(mut v, d, group, start - v.groups[group].leaves[leaf].part.from, start + offset, preedit)
     line
@@ -1050,6 +1116,7 @@ priv fn View.reveals_more(v: View, f: Focus) -> bool {
 
 /// Altura en pantalla de un punto de una hoja, tal como se ve ahora. `.None` si no se ve.
 priv fn View.line_on_screen(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, start: u64, offset: u64) -> Option<f32> needs { Shaper } {
+    if v.groups[group].leaves[leaf].gone { return .None }
     let part = v.groups[group].leaves[leaf].part
     let body = if v.focus is .Some(f) && is_focus(v, group, leaf) { f.body } else { part.body }
     if v.groups[group].leaves[leaf].dirty || offset > body { return .None }
@@ -1260,7 +1327,8 @@ priv fn View.visible_text(mut v: View, d: bemd_core.Document, group: u64, index:
             std.mem.swap(mut v.hide, mut v.joined)
         }
     }
-    if bare {
+    if kind == .Html && !open && (v.copying || rewrites(v.groups[group].cover)) { hide_tags(mut v, group, index, v.copying) }
+    if bare || !open && !v.copying && v.groups[group].cover is .Folded {
         v.hide.clear()
         v.hide.push(Cut { at: 0, len: v.text.len(), inline: true })
     }
@@ -1284,6 +1352,8 @@ pub fn View.plain_text(mut v: View, d: bemd_core.Document, from: u64, to: u64) -
     let out: Vec<u8> = []
     if from >= to { return out }
     sync_leaves(mut v, d)
+    // Lo plegado también se copia.
+    v.copying = true
     let pos = d.blocks.find(from)
     let group = pos.index
     let block = pos.start
@@ -1292,6 +1362,10 @@ pub fn View.plain_text(mut v: View, d: bemd_core.Document, from: u64, to: u64) -
         let kind = v.groups[group].kind
         let style = v.style(group)
         let grid = is_grid(v, group) && load_grid(mut v, d, group)
+        if spot_at(v, group) is .Some(s) && v.spots[s].details && from <= block {
+            if out.len() > 0 { out.push_bytes("\n\n") }
+            out.push_str(v.spots[s].summary)
+        }
         for n in 0..v.groups[group].leaves.len() {
             let part = v.groups[group].leaves[n].part
             let start = block + part.from
@@ -1332,6 +1406,7 @@ pub fn View.plain_text(mut v: View, d: bemd_core.Document, from: u64, to: u64) -
         block += d.blocks.get(group).len
         group += 1
     }
+    v.copying = false
     out
 }
 
@@ -1402,6 +1477,7 @@ priv fn wants_strip(mut v: View, group: u64, index: u64, n: u64, y: f32, reach: 
 
 /// Altura compuesta de una hoja, o una estimación a partir de su texto.
 priv fn leaf_height(v: View, leaf: Leaf, style: BlockStyle) -> i64 {
+    if leaf.gone { return 0 }
     if leaf.height > 0 { return (leaf.height + leaf.extra).to_i64() }
     if leaf.guess > 0.0 { return v.pixels(leaf.guess) }
     // Con el texto a su tamaño normal caben unas 80 letras por línea.
@@ -1524,8 +1600,16 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
         skip = leaf
     }
     let start = d.blocks.start_of(i)
+    let base = v.draws.len()
+    let top = i
     while i < v.groups.len() {
         if leaf_y(v, i, skip) > far { break }
+        if v.groups[i].cover is .Hidden | .Tail {
+            start += d.blocks.get(i).len
+            i += 1
+            skip = 0
+            continue
+        }
         let _ = ready_grid(mut v, d, i)
         let grid = is_grid(v, i)
         let y = leaf_y(v, i, skip)
@@ -1540,6 +1624,7 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
         }
         let bottom = far
         for n in skip..v.groups[i].leaves.len() {
+            if v.groups[i].leaves[n].gone { continue }
             if y > far {
                 bottom = far
                 break
@@ -1577,7 +1662,7 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
         i += 1
         skip = 0
     }
-    true
+    emit_details(mut v, base, top, i)
 }
 
 /// Compone y pinta una hoja cercana que aún no se ve, para que desplazarse la encuentre hecha.
@@ -1601,10 +1686,19 @@ priv fn View.prepare_pane(mut v: View, d: bemd_core.Document) -> bool needs { Sh
     while group < v.groups.len() {
         let y = leaf_y(v, group, leaf)
         if y >= v.height + reach { break }
+        if v.groups[group].cover is .Hidden | .Tail {
+            group += 1
+            leaf = 0
+            continue
+        }
         if ready_grid(mut v, d, group) { return true }
         let style = v.style(group)
         let gap = v.pixels(style.gap).to_f32()
         while leaf < v.groups[group].leaves.len() && y < v.height + reach {
+            if v.groups[group].leaves[leaf].gone {
+                leaf += 1
+                continue
+            }
             let height = leaf_height(v, v.groups[group].leaves[leaf], style).to_f32()
             let ready = !v.groups[group].leaves[leaf].dirty
             // De paso las marca como vistas, y así preparar una no desaloja a otra.
@@ -1731,9 +1825,9 @@ priv fn View.emit_decor(mut v: View, i: u64, decor: Decor, bottom: f32, panel: u
     }
 }
 
-/// El icono y el nombre de un callout, en su primera línea. `x` es donde empieza su texto. Falso si faltó
+/// El icono, el nombre y la flecha de un callout, en su primera línea. `x` es donde empieza su texto. Falso si faltó
 /// sitio en el atlas.
-priv fn View.emit_callout_header(mut v: View, tone: bemd_core.CalloutTone, x: f32, y: f32) -> bool needs { Shaper, Painter } {
+priv fn View.emit_callout_header(mut v: View, group: u64, tone: bemd_core.CalloutTone, x: f32, y: f32) -> bool needs { Shaper, Painter } {
     let k = v.scale
     let color = callout_color(tone)
     let name = callout_title(tone)
@@ -1747,7 +1841,11 @@ priv fn View.emit_callout_header(mut v: View, tone: bemd_core.CalloutTone, x: f3
     let line = std.f32.round(block_style(.Callout { tone }).para.line * k)
     let side = std.f32.round(16.0 * k)
     emit_callout_icon(tone, x - 26.0 * k, y + (line - side) / 2.0, side, color, mut v.draws)
-    if v.titles[at].strip is .Some(s) { v.push_strip(s, x - std.f32.round(PAD * k), y + std.f32.round((line - s.h.to_f32()) / 2.0)) }
+    if v.titles[at].strip is .Some(s) {
+        let pad = std.f32.round(PAD * k)
+        v.push_strip(s, x - pad, y + std.f32.round((line - s.h.to_f32()) / 2.0))
+        emit_callout_chevron(mut v, group, x + s.w.to_f32() - 2.0 * pad, y + std.f32.round(line / 2.0), color)
+    }
     true
 }
 
@@ -1773,7 +1871,7 @@ priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32) -> bool needs { 
         v.fill(x + r.x, y + r.y, r.w, r.h, SELECCION)
     }
     emit_matches(v.groups[i].leaves[index].found, x, y, v.height, k, mut v.draws)
-    if v.groups[i].leaves[index].header && v.groups[i].kind is .Callout { tone } && !v.emit_callout_header(tone, x, y) { return false }
+    if v.groups[i].leaves[index].header && v.groups[i].kind is .Callout { tone } && !v.emit_callout_header(i, tone, x, y) { return false }
     let pad = std.f32.round(PAD * k)
     let step = strip_step(v.groups[i].leaves[index]).to_f32()
     for n in 0..v.groups[i].leaves[index].strips.len() {
@@ -1783,7 +1881,7 @@ priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32) -> bool needs { 
     }
     emit_pictures(mut v, i, index, x, y)
     // Con el teclado en un panel, el cursor que se ve es el suyo.
-    if v.view_mode != .Read && v.focused == .Document && v.active is .Some(a) && a.group == i && a.leaf == index {
+    if v.view_mode != .Read && v.focused == .Document && v.tucked.is_none() && v.active is .Some(a) && a.group == i && a.leaf == index {
         v.fill(x + a.caret.x - k, y + a.caret.y, 2.0 * k, a.caret.h, ARTERIAL)
     }
     true
@@ -1854,7 +1952,7 @@ priv fn View.push_strip(mut v: View, s: Strip, x: f32, y: f32) {
 
 priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
     let left = v.left()
-    let hanging = v.view_mode == .Live
+    let hanging = v.view_mode == .Live && v.tucked.is_none()
     // El margen no crece con el texto: con letra grande, el marcador se queda en su tamaño normal.
     let k = std.num.min(v.scale, v.ui_scale)
     if hanging && !paint_label(mut v.gutter, mut v.atlas, mut v.cost, k) { return false }
@@ -2041,9 +2139,8 @@ priv fn View.locate_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> 
     sync_leaves(mut v, d)
     let (group, leaf) = leaf_above(v, y)
     // El hueco entre dos hojas se reparte a medias.
-    let last = leaf + 1 == v.groups[group].leaves.len()
-    if !last || group + 1 < v.groups.len() {
-        let (g, n) = if last { (group + 1, 0u64) } else { (group, leaf + 1) }
+    if shown_after(v, group, leaf) is .Some(next) {
+        let (g, n) = next
         let bottom = leaf_y(v, group, leaf) + leaf_height(v, v.groups[group].leaves[leaf], v.style(group)).to_f32()
         if y >= (bottom + leaf_y(v, g, n)) / 2.0 {
             group = g
@@ -2074,6 +2171,7 @@ priv fn View.link_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Op
     let block = d.blocks.start_of(group)
     let px = x - v.left() - v.indent(group, leaf)
     let py = y - leaf_y(v, group, leaf)
+    if on_header(v, group, leaf, py) { return .None }
     // Deja compuesta la hoja en la ranura que usa `is_over`.
     let (before, after) = v.hit_leaf(d, group, leaf, block, px, py)
     // Lo que hay bajo el puntero acaba en `before` o empieza en uno de los dos.
@@ -2136,6 +2234,8 @@ priv fn View.hit_leaf(mut v: View, d: bemd_core.Document, group: u64, leaf: u64,
         let (a, b) = grid_hit(mut v.groups[group].grid[0], leaf, x, y)
         return (block + a, block + b)
     }
+    // En el sitio de lo que se dibujó encima no hay letras que pulsar.
+    if on_header(v, group, leaf, y) { return (start + v.groups[group].leaves[leaf].part.prefix, start + v.groups[group].leaves[leaf].part.prefix) }
     let active = v.active is .Some(a) && a.group == group && a.leaf == leaf
     if active && v.groups[group].leaves[leaf].dirty {
         // Se editó y aún no se ha dibujado: lo que hay en su ranura es el texto de antes.
@@ -2188,6 +2288,7 @@ priv fn View.spot(mut v: View, d: bemd_core.Document, caret: u64) -> Spot needs 
     if v.edited && !ready {
         v.lit_from = caret
         v.lit_to = caret
+        if v.view_mode != .Split && folds_due(mut v, group, pos.start, caret) { apply_folds(mut v, d, group, pos.start, caret) }
         let _ = v.refocus(d, group, leaf, start, offset, "")
         // Sigue siendo una edición sin dibujar: lo que decide `render` por eso no cambia.
         v.edited = true
@@ -2238,27 +2339,19 @@ pub fn View.vertical(mut v: View, d: bemd_core.Document, caret: u64, down: bool)
         }
         y = if down { 1.0e6 } else { -1.0 }
     }
+    // Una cabecera plegable es una sola línea, más alta que las del texto.
+    if on_header(v, group, leaf, a.caret.y) { y = if !down { -1.0 } else if v.groups[group].cover is .Folded { 1.0e6 } else { fold_header(v) } }
     if y < 0.0 {
-        if leaf > 0 {
-            leaf -= 1
-        } else if group > 0 {
-            group -= 1
-            block -= d.blocks.get(group).len
-            leaf = v.groups[group].leaves.len() - 1
-        } else {
-            return 0
-        }
+        let .Some(up) = shown_before(v, group, leaf) else { return 0 }
+        group = up.0
+        leaf = up.1
+        block = d.blocks.start_of(group)
         y = 1.0e6
     } else if y >= v.groups[group].leaves[leaf].height.to_f32() {
-        if leaf + 1 < v.groups[group].leaves.len() {
-            leaf += 1
-        } else if group + 1 < v.groups.len() {
-            block += d.blocks.get(group).len
-            group += 1
-            leaf = 0
-        } else {
-            return d.buffer.len()
-        }
+        let .Some(next) = shown_after(v, group, leaf) else { return d.buffer.len() }
+        group = next.0
+        leaf = next.1
+        block = d.blocks.start_of(group)
         y = 0.0
     }
     let at = v.hit_leaf(d, group, leaf, block, goal - v.indent(group, leaf), y).1

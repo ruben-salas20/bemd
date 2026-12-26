@@ -374,6 +374,9 @@ static void translate_app_event(const SDL_UserEvent *e, BpEvent *out) {
     g_free(e->data1);
 }
 
+/* La última tecla pulsada llegó por mantenerla. SDL no lo dice en el texto que escribe, que va justo detrás. */
+static bool key_held;
+
 static bool translate(const SDL_Event *e, BpEvent *out) {
     float d = g.window ? SDL_GetWindowPixelDensity(g.window) : 1.0f;
     if (d <= 0) d = 1.0f;
@@ -388,7 +391,9 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
     case SDL_EVENT_WINDOW_EXPOSED: out->kind = BP_EV_WINDOW; return true;
+    case SDL_EVENT_KEY_UP: key_held = false; return false;
     case SDL_EVENT_KEY_DOWN:
+        key_held = e->key.repeat;
         out->key = key_from_sdl(e->key.key);
         out->mods = mods_from_sdl(e->key.mod);
         out->repeat = e->key.repeat;
@@ -396,7 +401,11 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
         if (!out->key || (out->key < 0x100 && !(out->mods & (BP_CTRL | BP_ALT)))) return false;
         out->kind = BP_EV_KEY;
         return true;
-    case SDL_EVENT_TEXT_INPUT: out->kind = BP_EV_TEXT; set_text(out, e->text.text); return true;
+    case SDL_EVENT_TEXT_INPUT:
+        out->kind = BP_EV_TEXT;
+        out->repeat = key_held;
+        set_text(out, e->text.text);
+        return true;
     case SDL_EVENT_TEXT_EDITING:
         out->kind = BP_EV_PREEDIT;
         out->cursor = e->edit.start;

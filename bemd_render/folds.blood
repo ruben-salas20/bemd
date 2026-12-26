@@ -1,0 +1,496 @@
+/// El plegado dentro de `View`: qué bloques se ven, cómo se componen los de un `<details>` y qué cabecera hay
+/// bajo un clic. Lo abierto y lo cerrado lo recuerda `FoldState`; las medidas están en `fold_ui.blood`.
+///
+/// Los bloques del documento se leen al cambiar los que se pueden plegar, y lo que se ve de cada uno se decide
+/// al entrar o salir de ellos el cursor. Teclear en un párrafo no pasa por aquí.
+namespace bemd_render
+
+/// Lo que el plegado enseña de un bloque.
+@derive(Copy, Eq)
+priv enum Cover {
+    Shown
+    /// Está dentro de algo plegado: no ocupa nada.
+    Hidden
+    /// El bloque de `</details>`, sin nada más que enseñar: queda el hueco que separa la tarjeta de lo siguiente.
+    Tail
+    /// Un callout plegado: solo su cabecera.
+    Folded
+    /// `<details>`: en el sitio de las etiquetas va la cabecera, y detrás lo que quede del bloque.
+    Head
+    /// Lo mismo, con el resto del cuerpo en los bloques siguientes.
+    Lead
+    /// Sin las etiquetas del `<details>` que empieza o acaba en otro bloque.
+    Trim
+}
+
+/// Un callout o un `<details>`, por la posición de sus bloques: así sigue valiendo aunque se edite delante.
+priv struct FoldSpot {
+    first: u64
+    last: u64
+    details: bool
+    default_open: bool
+    summary: str
+    /// El bloque donde acaba la cabecera, y a cuántos bytes de su principio sigue el cuerpo.
+    head: u64
+    body: u64
+    /// Desde el principio de `last`: el salto que precede a `</details>`, dónde acaba la etiqueta y dónde empieza
+    /// la línea siguiente.
+    close: u64
+    rest: u64
+    after: u64
+    /// Lo que dice `FoldState`.
+    open: bool
+    /// Cómo quedó: dentro de otro plegado, plegado, o con las etiquetas a la vista por tener el cursor.
+    buried: bool
+    shut: bool
+    raw_head: bool
+    raw_tail: bool
+}
+
+/// Alto de la cabecera de un `<details>`, en líneas de su bloque: son líneas vacías de su propio texto.
+const FOLD_HEADER_LINES: f32 = 2.0
+/// De la cabecera de un `<details>` abierto a su cuerpo, y del cuerpo al borde de la tarjeta.
+const FOLD_BODY_GAP: f32 = 14.0
+const FOLD_BOTTOM: f32 = 12.0
+const FOLD_AFTER: f32 = 26.0
+
+/// El estilo de un bloque según lo que se enseña de él.
+priv fn covered_style(cover: Cover, base: BlockStyle) -> BlockStyle {
+    match cover {
+        .Hidden => BlockStyle { before: 0.0, after: 0.0, gap: 0.0, ..base }
+        .Tail => BlockStyle { before: 0.0, after: FOLD_AFTER, gap: 0.0, ..base }
+        .Lead => BlockStyle { after: FOLD_BODY_GAP, ..base }
+        _ => base
+    }
+}
+
+/// Tras deshacer o rehacer: `removed` bytes en `at` son ahora `added`. Va antes de `apply`.
+pub fn View.shift_folds(mut v: View, at: u64, removed: u64, added: u64) { v.fold.shift_after_edit(at, removed, added) }
+
+/// Un callout plegable cambió por dentro. Falso si hay que volver a leer lo que se puede plegar.
+priv fn retouch_callout(mut v: View, group: u64, sign: Option<bool>, text: [u8]) -> bool {
+    let .Some(n) = spot_at(v, group) else { return !has_body(v, group) }
+    if v.spots[n].details || v.spots[n].default_open != (sign ?? true) || !has_body(v, group) { return false }
+    v.spots[n].body = std.bytes.find_byte(text, 0, text.len(), '\n') + 1
+    true
+}
+
+/// Un callout que es solo su cabecera no tiene nada que plegar.
+priv fn has_body(v: View, group: u64) -> bool { v.groups[group].leaves.len() > 1 || v.groups[group].leaves[0].part.lines > 1 }
+
+/// Un bloque HTML cambió: puede que ya no abra o cierre lo mismo.
+priv fn touches_details(v: View, group: u64, text: [u8]) -> bool {
+    for s in v.spots {
+        if s.first > group { break }
+        if s.details && (s.first == group || s.head == group || s.last == group) { return true }
+    }
+    for i in 0..text.len() {
+        if text[i] != '<' { continue }
+        for name in ["<details", "</details", "<summary"] {
+            if text.len() - i >= name.len() && std.bytes.eq_ignore_ascii_case(text, i, i + name.len(), name) { return true }
+        }
+    }
+    false
+}
+
+/// El callout o el `<details>` que empieza en ese bloque.
+priv fn spot_at(v: View, group: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = v.spots.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v.spots[mid].first < group { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < v.spots.len() && v.spots[lo].first == group { .Some(lo) } else { .None }
+}
+
+/// Busca todo lo que se puede plegar.
+priv fn read_spots(mut v: View, d: bemd_core.Document) {
+    v.spots.clear()
+    for i in 0..v.groups.len() {
+        if v.groups[i].kind is .Callout { .. } && has_body(v, i) {
+            let part = v.groups[i].leaves[0].part
+            let from = d.blocks.start_of(i)
+            let at = from
+            while at < from + part.len && d.buffer.byte(at) != '\n' { at += 1 }
+            v.spots.push(FoldSpot {
+                first: i, last: i, details: false, default_open: v.groups[i].sign ?? true, summary: "", head: i, body: at + 1 - from
+                close: 0, rest: 0, after: 0, open: true, buried: false, shut: false, raw_head: false, raw_tail: false
+            })
+        } else if v.groups[i].kind == .Html && bemd_core.find_details_span(d.buffer, d.blocks, i) is .Some(s) {
+            v.spots.push(details_spot(d, s))
+        }
+    }
+    // Los títulos que ya no están dejan su sitio en el atlas.
+    let kept: Vec<Label> = []
+    while v.captions.try_pop() is .Some(l) {
+        let used = false
+        for s in v.spots { if s.details && s.summary == l.text { used = true } }
+        if used { kept.push(l) } else if l.strip is .Some(strip) { v.atlas.release(strip) }
+    }
+    v.captions = kept
+}
+
+priv fn details_spot(d: bemd_core.Document, s: bemd_core.DetailsSpan) -> FoldSpot {
+    let next = s.start + d.blocks.get(s.first).len
+    let head = if s.body_from > next { s.first + 1 } else { s.first }
+    let last = d.blocks.start_of(s.last)
+    // El salto que sigue a la cabecera y el que precede al cierre se van con sus etiquetas.
+    let from = past_line(d.buffer, s.body_from, s.body_to)
+    let close = s.body_to
+    if close > std.num.max(from, last) && d.buffer.byte(close - 1) == '\n' {
+        close -= 1
+        if close > std.num.max(from, last) && d.buffer.byte(close - 1) == '\r' { close -= 1 }
+    }
+    let rest = s.body_to
+    while rest < s.end && d.buffer.byte(rest) != '>' { rest += 1 }
+    rest = std.num.min(rest + 1, s.end)
+    FoldSpot {
+        first: s.first, last: s.last, details: true, default_open: s.default_open, summary: s.summary.clone()
+        head, body: from - d.blocks.start_of(head), close: close - last, rest: rest - last, after: past_line(d.buffer, rest, s.end) - last
+        open: true, buried: false, shut: false, raw_head: false, raw_tail: false
+    }
+}
+
+/// El principio de la línea siguiente si hasta ella solo hay espacios; si no, `at`.
+priv fn past_line(b: bemd_core.Buffer, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && (is_blank(b.byte(i)) || b.byte(i) == '\r') { i += 1 }
+    if i < end && b.byte(i) == '\n' { i + 1 } else { at }
+}
+
+/// El bloque del cursor, si por tenerlo hay que enseñar lo que está plegado: en la vista viva, cualquiera de los
+/// suyos; donde se lee, solo los que taparían el cursor.
+priv fn unveiled_at(v: View, group: u64, start: u64, caret: u64) -> Option<u64> {
+    if v.tucked.is_some() { return .None }
+    let inside = false
+    for s in v.spots {
+        if s.first > group { break }
+        if s.last < group { continue }
+        if v.view_mode == .Live || group > s.head || group == s.head && caret >= start + s.body { inside = true }
+    }
+    if inside { .Some(group) } else { .None }
+}
+
+/// Hay que decidir otra vez qué se ve. `start` es donde empieza `group`, el bloque del cursor.
+priv fn folds_due(mut v: View, group: u64, start: u64, caret: u64) -> bool {
+    if v.raw { return false }
+    if v.tucked is .Some(at) && at != caret { v.tucked = .None }
+    if v.spots_stale || v.refold { return true }
+    // Con el botón pulsado, el texto no se mueve debajo del puntero.
+    if v.spots.is_empty() || v.held && !v.edited { return false }
+    unveiled_at(v, group, start, caret) != v.unveiled
+}
+
+/// Decide qué se ve de cada bloque y deja listas sus hojas.
+priv fn apply_folds(mut v: View, d: bemd_core.Document, group: u64, start: u64, caret: u64) {
+    let had = !v.spots.is_empty()
+    if v.spots_stale { read_spots(mut v, d) }
+    v.spots_stale = false
+    v.refold = false
+    if !had && v.spots.is_empty() { return }
+    for s in mut v.spots { s.open = v.fold.is_open(d.blocks.start_of(s.first), s.default_open) }
+    v.unveiled = unveiled_at(v, group, start, caret)
+    v.covers.clear()
+    for _ in 0..v.groups.len() { v.covers.push(.Shown) }
+
+    let live = v.view_mode == .Live
+    let here = v.unveiled ?? std.u64.MAX
+    // Hasta dónde llega lo último que se plegó.
+    let covered: Option<u64> = .None
+    for i in 0..v.spots.len() {
+        let first = v.spots[i].first
+        let head = v.spots[i].head
+        let last = v.spots[i].last
+        let buried = covered is .Some(end) && first <= end
+        let shut = !buried && !v.spots[i].open && !(here >= first && here <= last)
+        let raw_head = live && here >= first && here <= head
+        let raw_tail = live && here == last
+        v.spots[i].buried = buried
+        v.spots[i].shut = shut
+        v.spots[i].raw_head = raw_head
+        v.spots[i].raw_tail = raw_tail
+        if buried { continue }
+        if !v.spots[i].details {
+            if shut { v.covers[first] = .Folded }
+            continue
+        }
+        if shut {
+            covered = .Some(last)
+            for g in first + 1..last + 1 { v.covers[g] = .Hidden }
+            if last > first { v.covers[last] = .Trim }
+            v.covers[first] = .Head
+            continue
+        }
+        if !raw_tail && last > first { v.covers[last] = .Trim }
+        if !raw_head {
+            if head > first { v.covers[head] = .Trim }
+            v.covers[first] = if last > first { .Lead } else { .Head }
+        }
+    }
+    for g in 0..v.groups.len() { if v.covers[g] != .Shown || v.groups[g].cover != .Shown { cover_group(mut v, d, g, v.covers[g]) } }
+}
+
+/// Se compone un texto distinto del que hay en el archivo.
+priv fn rewrites(cover: Cover) -> bool { cover is .Folded | .Head | .Lead | .Trim }
+
+priv fn cover_group(mut v: View, d: bemd_core.Document, group: u64, cover: Cover) {
+    let now = cover
+    let start = d.blocks.start_of(group)
+    if cover is .Head | .Lead | .Trim { tag_cuts(mut v, group, false) }
+    if cover is .Trim {
+        let blank = true
+        for n in 0..v.groups[group].leaves.len() { if !is_leaf_blank(v, d, group, n, start) { blank = false } }
+        if blank {
+            now = .Hidden
+            for s in v.spots { if s.details && !s.buried && !s.shut && s.last == group { now = .Tail } }
+        }
+    }
+    let was = v.groups[group].cover
+    v.groups[group].cover = now
+    for n in 0..v.groups[group].leaves.len() {
+        let gone = match now {
+            .Shown => false
+            .Hidden | .Tail => true
+            .Folded => n > 0
+            .Head | .Lead => n > 0 && is_leaf_blank(v, d, group, n, start)
+            .Trim => is_leaf_blank(v, d, group, n, start)
+        }
+        v.groups[group].leaves[n].gone = gone
+        if rewrites(now) || rewrites(was) { v.groups[group].leaves[n].dirty = true }
+    }
+    measure(mut v, group)
+}
+
+/// Deja en `v.veils` lo que ocupan en un bloque las etiquetas que no se ven, en offsets del bloque. Con
+/// `reading`, como si todo estuviera desplegado y sin el cursor: es lo que se copia.
+priv fn tag_cuts(mut v: View, group: u64, reading: bool) {
+    v.veils.clear()
+    let tail = v.groups[group].leaves[v.groups[group].leaves.len() - 1].part
+    let whole = tail.from + tail.len
+    for i in 0..v.spots.len() {
+        let first = v.spots[i].first
+        let last = v.spots[i].last
+        if first > group { break }
+        if !v.spots[i].details || last < group || v.spots[i].buried && !reading { continue }
+        if v.spots[i].shut && !reading {
+            v.veils.push(Cut { at: 0, len: if group == last { v.spots[i].after } else { whole } })
+            continue
+        }
+        if reading || !v.spots[i].raw_head {
+            if group == v.spots[i].head { v.veils.push(Cut { at: 0, len: v.spots[i].body }) } else if group == first { v.veils.push(Cut { at: 0, len: whole }) }
+        }
+        if group == last && (reading || !v.spots[i].raw_tail) {
+            let from = v.spots[i].close
+            v.veils.push(Cut { at: from, len: (if from == 0 { v.spots[i].after } else { v.spots[i].rest }) - from })
+        }
+    }
+    v.veils.sort_by { a, b => a.at.cmp(b.at) }
+    // Un `<details>` dentro de otro puede cerrarse en el mismo bloque: se juntan los que se pisan.
+    let kept: u64 = 0
+    for i in 0..v.veils.len() {
+        let c = v.veils[i]
+        if kept > 0 && c.at <= v.veils[kept - 1].at + v.veils[kept - 1].len {
+            let before = v.veils[kept - 1]
+            v.veils[kept - 1] = Cut { len: std.num.max(before.len, c.at + c.len - before.at), ..before }
+        } else {
+            v.veils[kept] = c
+            kept += 1
+        }
+    }
+    v.veils.truncate(kept)
+}
+
+/// Fuera de `v.veils`, la hoja solo tiene espacios.
+priv fn is_leaf_blank(v: View, d: bemd_core.Document, group: u64, index: u64, start: u64) -> bool {
+    let part = v.groups[group].leaves[index].part
+    let n: u64 = 0
+    let at = part.from
+    while at < part.from + part.body {
+        while n < v.veils.len() && v.veils[n].at + v.veils[n].len <= at { n += 1 }
+        if n < v.veils.len() && at >= v.veils[n].at {
+            at = v.veils[n].at + v.veils[n].len
+            continue
+        }
+        if d.buffer.byte(start + at) > ' ' { return false }
+        at += 1
+    }
+    true
+}
+
+/// Añade a `v.hide` las etiquetas que no se ven de una hoja HTML, que está entera en `v.text`. En la que abre un
+/// `<details>`, sus últimos bytes ocultos pasan a ser los saltos de las líneas vacías donde va la cabecera.
+priv fn hide_tags(mut v: View, group: u64, index: u64, reading: bool) {
+    tag_cuts(mut v, group, reading)
+    let part = v.groups[group].leaves[index].part
+    let from = part.from + part.prefix
+    let end = from + v.text.len()
+    for i in 0..v.veils.len() {
+        let a = std.num.max(v.veils[i].at, from)
+        let b = std.num.min(v.veils[i].at + v.veils[i].len, end)
+        if a < b { v.hide.push(Cut { at: a - from, len: b - a, inline: true }) }
+    }
+    if reading || index > 0 || !(v.groups[group].cover is .Head | .Lead) || v.hide.is_empty() { return }
+    let cut = v.hide[0]
+    let alone = v.hide.len() == 1 && cut.len == v.text.len()
+    let breaks: u64 = if alone { 1 } else { 2 }
+    if cut.at > 0 || cut.len <= breaks { return }
+    v.hide[0] = Cut { len: cut.len - breaks, ..cut }
+    for k in cut.len - breaks..cut.len { v.text.set(k, '\n') }
+}
+
+/// La hoja que se ve en `(group, leaf)` o, si no se ve, la última que se ve antes.
+priv fn shown_from(v: View, group: u64, leaf: u64) -> (u64, u64) {
+    let g = group
+    let n = leaf
+    while v.groups[g].leaves[n].gone {
+        if n > 0 {
+            n -= 1
+        } else if g > 0 {
+            g -= 1
+            n = v.groups[g].leaves.len() - 1
+        } else {
+            return (group, leaf)
+        }
+    }
+    (g, n)
+}
+
+/// La hoja que se ve justo antes.
+priv fn shown_before(v: View, group: u64, leaf: u64) -> Option<(u64, u64)> {
+    if group == 0 && leaf == 0 { return .None }
+    let (g, n) = if leaf > 0 { shown_from(v, group, leaf - 1) } else { shown_from(v, group - 1, v.groups[group - 1].leaves.len() - 1) }
+    if v.groups[g].leaves[n].gone { .None } else { .Some((g, n)) }
+}
+
+/// La hoja que se ve justo después.
+priv fn shown_after(v: View, group: u64, leaf: u64) -> Option<(u64, u64)> {
+    let g = group
+    let n = leaf + 1
+    while g < v.groups.len() {
+        while n < v.groups[g].leaves.len() {
+            if !v.groups[g].leaves[n].gone { return .Some((g, n)) }
+            n += 1
+        }
+        g += 1
+        n = 0
+    }
+    .None
+}
+
+/// El alto de la cabecera de un `<details>`.
+priv fn fold_header(v: View) -> f32 { FOLD_HEADER_LINES * block_style(.Html).para.scaled(v.scale, 0.0).line }
+
+/// `y`, relativa a la hoja, cae en una cabecera que ocupa el sitio de su texto.
+priv fn on_header(v: View, group: u64, leaf: u64, y: f32) -> bool {
+    if leaf > 0 || is_focus(v, group, leaf) { return false }
+    match v.groups[group].cover {
+        .Folded => true
+        .Head | .Lead => y < fold_header(v)
+        _ => false
+    }
+}
+
+/// Dónde está en pantalla la cabecera que se pulsa. `.None` si no se ve.
+priv fn header_rect(v: View, spot: u64) -> Option<Rect> {
+    let s = v.spots[spot]
+    if s.buried { return .None }
+    let side = 20.0 * v.ui_scale
+    let y = leaf_y(v, s.first, 0)
+    if s.details {
+        if s.raw_head && !s.shut { return .None }
+        return .Some(Rect { x: column_left(v) - side, y, w: v.column + 2.0 * side, h: fold_header(v) })
+    }
+    if !v.groups[s.first].leaves[0].header { return .None }
+    // La misma tarjeta que `emit_decor`, hasta el final de su primera línea.
+    let pad = CALLOUT_PAD * v.scale
+    let line = style_of(v, s.first).para.scaled(v.scale, 0.0).line
+    .Some(Rect { x: column_left(v), y: y - pad, w: v.column + side, h: line + if s.shut { 2.0 * pad } else { pad } })
+}
+
+/// Pliega o despliega lo que tiene su cabecera bajo un punto. El cursor no se mueve. Falso si ahí no hay ninguna.
+pub fn View.toggle_fold_at(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> bool {
+    if !contains(frame_of(v).body, x, y) { return false }
+    if !has_twin(v) || x < v.twin.x { return toggle_here(mut v, d, x, y) }
+    flip(mut v)
+    let done = toggle_here(mut v, d, x, y)
+    flip(mut v)
+    done
+}
+
+priv fn toggle_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> bool {
+    // Con una edición sin dibujar, las posiciones aún no valen.
+    if v.raw || v.stale || v.restack || v.spots_stale { return false }
+    for i in 0..v.spots.len() {
+        let .Some(r) = header_rect(v, i) else { continue }
+        if !fold_header_hit(x, y, r.x, r.y, r.w, r.h) { continue }
+        let open = !v.spots[i].shut
+        let first = v.spots[i].first
+        let from = d.blocks.start_of(first)
+        // Puede verse abierto solo por tener el cursor: entonces plegar es dejar de enseñarlo por él.
+        if v.spots[i].open == open { v.fold.toggle(from, v.spots[i].default_open) }
+        let caret = d.blocks.find(std.num.min(v.lit_caret, d.buffer.len())).index
+        if caret >= first && caret <= v.spots[i].last { v.tucked = if open { .Some(v.lit_caret) } else { .None } }
+        v.refold = true
+        if v.view_mode != .Split {
+            // El principio del bloque se queda donde está.
+            let top = leaf_y(v, first, 0) - std.f32.round(style_of(v, first).before * v.scale)
+            v.anchor = .Some((sync_at(v, top + v.placed), top))
+        }
+        return true
+    }
+    false
+}
+
+/// Dibuja las tarjetas de los `<details>` que tocan los bloques `[from, to]`, debajo de lo que hay en `draws` desde
+/// `base`. Falso si faltó sitio en el atlas.
+priv fn emit_details(mut v: View, base: u64, from: u64, to: u64) -> bool needs { Shaper, Painter } {
+    if v.spots.is_empty() { return true }
+    let k = v.scale
+    v.cards.clear()
+    for i in 0..v.spots.len() {
+        if v.spots[i].first > to { break }
+        if !v.spots[i].details || v.spots[i].last < from { continue }
+        let .Some(r) = header_rect(v, i) else { continue }
+        let last = v.spots[i].last
+        let bottom = r.y + r.h
+        if v.groups[last].cover is .Tail {
+            bottom = leaf_y(v, last, 0)
+        } else {
+            let (g, n) = shown_from(v, last, v.groups[last].leaves.len() - 1)
+            let end = leaf_y(v, g, n) + leaf_height(v, v.groups[g].leaves[n], style_of(v, g)).to_f32()
+            // Sin nada detrás de la cabecera, la tarjeta es solo ella.
+            if end > bottom + 1.0 { bottom = end + FOLD_BOTTOM * k }
+        }
+        // Recortada a la pantalla: ver `emit_decor`.
+        let y = std.num.max(r.y, 0.0 - r.h - 100.0 * k)
+        let end = std.num.min(bottom, v.height + 100.0 * k)
+        if end < 0.0 || y > v.height { continue }
+        emit_details_card(r.x, y, r.w, r.h, end - y, !v.spots[i].shut, k, mut v.cards)
+        if y + r.h < 0.0 { continue }
+        let at: u64 = 0
+        while at < v.captions.len() && v.captions[at].text != v.spots[i].summary { at += 1 }
+        if at == v.captions.len() {
+            v.captions.push(new_label(Para { font: SANS, size: 15.0, line: 22.0, color: HUESO_VIVO }))
+            set_label(mut v.captions[at], v.spots[i].summary)
+        }
+        if !paint_label(mut v.captions[at], mut v.atlas, mut v.cost, k) { return false }
+        let .Some(s) = v.captions[at].strip else { continue }
+        let x = std.f32.round(r.x) + std.f32.round(FOLD_TEXT_INDENT * k) - std.f32.round(PAD * k)
+        // Lo que no cabe en la tarjeta no se ve.
+        let w = std.num.min(s.w.to_f32(), r.x + r.w - x)
+        if w > 0.0 { v.cards.push(Draw { page: s.page.to_i32(), sy: s.y.to_f32(), x, y: std.f32.round(y) + std.f32.round((r.h - s.h.to_f32()) / 2.0), w, h: s.h.to_f32() }) }
+    }
+    if v.cards.is_empty() { return true }
+    for i in base..v.draws.len() { v.cards.push(v.draws[i]) }
+    v.draws.truncate(base)
+    v.draws.append_copy(v.cards)
+    true
+}
+
+/// La flecha de un callout, detrás de su nombre, que acaba en `x`. `mid` es el centro de su línea.
+priv fn emit_callout_chevron(mut v: View, group: u64, x: f32, mid: f32, color: u32) {
+    let .Some(n) = spot_at(v, group) else { return }
+    let size = std.f32.round(FOLD_CHEVRON * v.scale)
+    emit_fold_chevron(!v.spots[n].shut, x + std.f32.round(8.0 * v.scale), mid - std.f32.floor(size / 2.0), size, color, mut v.draws)
+}

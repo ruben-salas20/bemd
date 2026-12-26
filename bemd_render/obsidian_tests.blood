@@ -99,6 +99,14 @@ test "todos los tipos de callout, con retornos de carro, espacios o sin cuerpo" 
         }
     }
     for text in ["", "x", "[!NOTE", "[!NOTE] x", "[NOTE]", "x\n[!NOTE]"] { assert callout_tag_len(text) == 0 }
+    // El signo que lo pliega se oculta con el tipo, y se ve con él.
+    for sign in ["-", "+"] {
+        let text = "> [!NOTE]$sign\n> x"
+        let (seen, map, hidden) = composed(text, .None)
+        assert hidden && seen == "\nx" && callout_tag_len("[!NOTE]$sign\nx") == 8
+        check_map(text, seen, map)
+        assert composed(text, .Some(10)).0 == "[!NOTE]$sign\nx"
+    }
     // Una cita normal no tiene cabecera.
     assert !composed("> a\n> b", .None).2
 }

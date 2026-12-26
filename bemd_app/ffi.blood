@@ -21,7 +21,7 @@ pub struct Event {
     pub y: f32 = 0.0
     pub text_len: u32 = 0
     pub cursor: i32 = -1
-    /// En `EV_KEY`: 1 si llega por mantener la tecla pulsada.
+    /// En `EV_KEY` y `EV_TEXT`: 1 si llega por mantener la tecla pulsada.
     pub repeat: u32 = 0
 }
 
@@ -200,7 +200,7 @@ pub struct Image {
     pub height: u32
 }
 
-/// `.None` si no es un PNG local válido, o si pasa de 8192 píxeles de lado; `last_error` dice por
+/// `.None` si no es un PNG, JPEG, WebP o SVG local válido, o si pasa de 8192 píxeles de lado; `last_error` dice por
 /// qué. Una ruta relativa parte de la carpeta del proceso, no de la del documento. Repetir la
 /// llamada solo consulta el archivo, así que hay que pedirla antes de cada fotograma: con muchas
 /// imágenes, la caché pudo descartar esta.

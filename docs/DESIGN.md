@@ -45,7 +45,7 @@ No es un gestor de notas: no hay bóvedas ni enlaces entre notas.
 | Títulos | Noto Serif Display Bold |
 | Interfaz | Adwaita Sans |
 | Código | JetBrainsMono Nerd Font |
-| Imágenes en la v1 | Solo PNG locales |
+| Imágenes | Solo locales: PNG, JPEG, WebP y SVG |
 | Compilador | Blood 0.0.20 |
 
 **Fuera de la v1:** pestañas, fórmulas, Mermaid, exportar a PDF, corrector y complementos.
@@ -198,10 +198,17 @@ Tampoco cambian los márgenes de la página.
   - La cabecera, la única fila de datos y la única columna no se quitan.
 - **Tablas enormes:** con más de 4000 celdas, o una fila de más de 1024 píxeles físicos de alto, se ven siempre en Markdown.
 - **Notas al pie:** la llamada y su definición enseñan `[^1]` solo si el cursor lo toca.
-- **Imágenes:** solo PNG locales, con la ruta contada desde la carpeta del documento. Se ven con el cursor fuera; dentro se ve el Markdown. Si falta el archivo, se ve el texto alternativo.
+- **Imágenes:** solo locales, en PNG, JPEG, WebP o SVG, con la ruta contada desde la carpeta del documento. Se ven con el cursor fuera; dentro se ve el Markdown. Si falta el archivo, se ve el texto alternativo.
 - **Casillas:** un clic alterna `[ ]` y `[x]` como una edición normal que se puede deshacer.
 - **Tareas:** `- [ ] ` no se ve nunca en la vista viva, tampoco con el cursor en su línea. `Retroceso` al principio del texto borra la marca entera.
 - **Callouts:** la línea `[!NOTE]` se ve como icono y etiqueta. Con el cursor en ella se ve el Markdown y se puede editar. Al copiar en Lectura, la etiqueta no se incluye.
+- **Plegar:** un clic en la cabecera de un callout o de un `<details>` lo pliega o lo despliega. No toca el archivo ni mueve el cursor.
+  - Empiezan plegados `> [!NOTE]-` y `<details>` sin `open`. Los demás, desplegados. Un callout sin texto debajo no se pliega.
+  - Lo que se elige se recuerda hasta abrir otro archivo.
+  - Llevar el cursor a algo plegado lo enseña, y sacarlo lo vuelve a plegar. En la vista viva cuenta también la cabecera; en Lectura, solo el cuerpo.
+  - Las etiquetas `<details>`, `<summary>` y `</details>` solo se ven con el cursor en ellas. En Doble, la izquierda enseña siempre el Markdown entero.
+  - Copiar en Lectura incluye lo plegado.
+  - Un `<details>` sin cerrar se ve como texto, para no esconder el resto del documento a medio escribir.
 
 Revelar un marcador en línea puede cambiar el salto de línea del párrafo.
 En ese caso se mantiene fija en pantalla la línea del cursor.
@@ -251,7 +258,12 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
 - **Archivo de solo lectura:** se abre, pero guardar avisa y no lo sustituye. `Ctrl+Shift+S` lo guarda en otro sitio.
 - **Autoguardado:** desactivado. Al activarlo, guarda tras 800 ms sin teclear, o lo que diga `autosave_ms`.
 - **Cambio externo sin ediciones tuyas:** se recarga y conserva la posición.
-- **Cambio externo con ediciones tuyas:** una barra ofrece «Conservar lo mío» o «Cargar lo del disco». Nunca decide solo.
+- **Cambio externo con ediciones tuyas:** la barra ofrece `Alt+V` (revisar), `Alt+M` (conservar lo mío) y `Alt+D` (cargar lo del disco). Nunca decide solo.
+- **Revisar cambios externos:** `Alt+V`, o «Revisar cambios externos» en `Ctrl+T`, compara el texto con el del disco y enseña cada diferencia.
+  - Aceptar una la aplica como una edición que se deshace. Rechazarla la quita de la lista.
+  - «Aceptar todo» deja el texto del disco en una sola edición, incluido lo que se rechazó antes. «Rechazar todo» equivale a `Alt+M`.
+  - Si el resultado es igual que el disco, el archivo queda como guardado.
+  - Con la revisión abierta no hay autoguardado. Otro cambio en el disco la empieza de nuevo.
 - **Arrastrar un `.md`:** lo abre. Si hay cambios sin guardar, pregunta antes.
 - **Carpeta:** al abrir un archivo se leen los `.md` de su carpeta, y se ven en la pestaña «Archivos». Pulsar uno lo abre con la misma pregunta. Abrir un archivo de fuera cambia a su carpeta.
 - **Carpetas plegadas:** una carpeta nueva empieza con sus subcarpetas plegadas, salvo las que llevan al archivo abierto. Abrir otro archivo de la misma carpeta no cambia lo que hayas desplegado.
@@ -395,7 +407,7 @@ prev_boundary(Buffer, u64) -> u64
 next_boundary(Buffer, u64) -> u64
 
 pub struct Edit { at, removed, inserted, before: Selection, after: Selection, time_ns: u64 }
-pub struct Step { pub change: Change, pub selection: Selection }
+pub struct Step { pub change: Change, pub selection: Selection, pub at: u64, pub removed: u64, pub added: u64 }
 History.new() / record(move Edit) / mark_saved() / is_saved()
 History.undo(mut Document) / redo(mut Document) -> Option<Step>
 
@@ -552,6 +564,7 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | Las tablas se ven como texto monoespaciado | Resuelto en la fase 3 |
 | En la cabecera de una tabla, un `` ` `` sin cerrar con otro en una celda posterior deja de verse como tabla hasta cerrarlo. `pkg/md` no separa columnas entre dos `` ` `` | Sin plan: depende de `pkg/md` |
 | Teclear en una tabla mide todas sus celdas: unos 1.3 ms por tecla con 20 filas y 10 ms con 500. `--bench` no lo mide | Sin plan |
+| Editar dentro de un `<details>`, o crear y quitar bloques, vuelve a buscar los `<details>` en todos los bloques HTML. Teclear en un párrafo de fuera no | Sin plan |
 | Cada tecla pide memoria una o dos veces en Blood: el historial guarda lo tecleado. Editar, componer y pintar ya no piden | Sin plan |
 
 ### 7.4 Decisión por confirmar

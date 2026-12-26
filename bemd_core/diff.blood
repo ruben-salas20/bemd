@@ -107,6 +107,23 @@ pub fn apply_hunk(local: [u8], hunk: DiffHunk) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// `disk` con ese bloque como está en `local`: al volver a comparar salen los demás, sin él. El bloque tiene que
+/// venir de `compute_diff` con estos mismos textos; si no cabe en ellos, devuelve `disk` tal cual.
+pub fn reject_hunk(local: [u8], disk: [u8], hunk: DiffHunk) -> Vec<u8> {
+    let starts = line_starts(disk)
+    let from = if hunk.new_line > 0 && hunk.new_line <= starts.len() { starts[hunk.new_line - 1] } else { disk.len() }
+    let to = from + hunk.replacement.len()
+    let out = std.bytes.Bytes.with_capacity(disk.len() + hunk.old_to.saturating_sub(hunk.old_from))
+    if to > disk.len() || hunk.old_from > hunk.old_to || hunk.old_to > local.len() {
+        out.push_bytes(disk)
+    } else {
+        out.push_bytes(disk[0..from])
+        out.push_bytes(local[hunk.old_from..hunk.old_to])
+        out.push_bytes(disk[to..disk.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Dónde empieza cada línea y, al final, lo que mide el texto: con `n` líneas salen `n + 1` números.
 priv fn line_starts(text: [u8]) -> Vec<u64> {
     let out: Vec<u64> = [0]

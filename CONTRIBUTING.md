@@ -15,7 +15,7 @@ Gracias por querer mejorar `bemd`. Aquí está cómo prepararlo, qué se espera 
 | Linux x86-64 | Se desarrolla en Wayland |
 | [Blood](https://github.com/anomalyco/blood) | `0.0.20` exacta |
 | Clang | 16 o posterior |
-| SDL3, Pango y Cairo, con archivos de desarrollo | `sdl3`, `pango`, `cairo` |
+| SDL3, Pango, Cairo, librsvg, libjpeg y libwebp, con archivos de desarrollo | `sdl3`, `pango`, `cairo`, `librsvg`, `libjpeg-turbo`, `libwebp` |
 | Noto Serif y Noto Serif Display | `noto-fonts` |
 | Adwaita Sans | `adwaita-fonts` |
 | JetBrainsMono Nerd Font | `ttf-jetbrains-mono-nerd` |

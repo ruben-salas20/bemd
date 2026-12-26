@@ -24,13 +24,14 @@ priv struct Shortcut {
     action: str
 }
 
-const FILE_SHORTCUTS: [Shortcut; 7] = [
+const FILE_SHORTCUTS: [Shortcut; 8] = [
     Shortcut { keys: "Ctrl+P", action: "Abrir archivo" }
     Shortcut { keys: "Ctrl+Shift+P", action: "Abrir carpeta" }
     Shortcut { keys: "Ctrl+N", action: "Nuevo" }
     Shortcut { keys: "Ctrl+S", action: "Guardar" }
     Shortcut { keys: "Ctrl+Shift+S", action: "Guardar como" }
     Shortcut { keys: "F2", action: "Renombrar" }
+    Shortcut { keys: "Alt+V", action: "Revisar cambios externos" }
     Shortcut { keys: "Ctrl+Q", action: "Cerrar" }
 ]
 

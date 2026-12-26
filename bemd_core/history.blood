@@ -78,7 +78,7 @@ pub fn History.is_saved(h: History) -> bool { h.saved_at is .Some(n) && n == h.s
 pub fn History.undo(mut h: History, mut d: Document) -> Option<Step> {
     let .Some(e) = h.done.pop_back() else { return .None }
     let change = d.splice(e.at, e.inserted.len(), e.removed)
-    let step = Step { change, selection: e.before }
+    let step = Step { change, selection: e.before, at: e.at, removed: e.inserted.len(), added: e.removed.len() }
     h.undone.push(e)
     h.open = false
     .Some(step)
@@ -87,7 +87,7 @@ pub fn History.undo(mut h: History, mut d: Document) -> Option<Step> {
 pub fn History.redo(mut h: History, mut d: Document) -> Option<Step> {
     let .Some(e) = h.undone.try_pop() else { return .None }
     let change = d.splice(e.at, e.removed.len(), e.inserted)
-    let step = Step { change, selection: e.after }
+    let step = Step { change, selection: e.after, at: e.at, removed: e.removed.len(), added: e.inserted.len() }
     h.done.push_back(e)
     h.open = false
     .Some(step)
@@ -97,6 +97,10 @@ pub fn History.redo(mut h: History, mut d: Document) -> Option<Step> {
 pub struct Step {
     pub change: Change
     pub selection: Selection
+    /// Lo que cambió en el texto: `removed` bytes en `at` son ahora `added`.
+    pub at: u64
+    pub removed: u64
+    pub added: u64
 }
 
 priv fn History.state(h: History) -> u64 { h.dropped + h.done.len() }

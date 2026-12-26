@@ -105,6 +105,14 @@ test "los callouts de GitHub van solos en la primera línea" {
         assert shape("> hola\n> [!$tone]\n") == "Q"
         assert shape("> > [!$tone]\n") == "Q"
         assert shape(">     [!$tone]\n") == "Q"
+        // Con un signo detrás, plegable.
+        for sign in ["-", "+"] {
+            assert shape("> [!$tone]$sign\n> ojo\n") == "A"
+            assert shape(">[!$tone]$sign  \r\n> ojo\r\n") == "A"
+            assert shape("> [!$tone]$sign título\n> ojo\n") == "Q"
+            assert shape("> [!$tone] $sign\n> ojo\n") == "Q"
+            assert shape("> [!$tone]$sign$sign\n> ojo\n") == "Q"
+        }
     }
     assert shape("[!NOTE]\n") == "P"
     assert shape("> [!NOTE]: /u\n") != "A"

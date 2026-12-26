@@ -37,6 +37,9 @@ pub struct Editor {
     priv on_panel: bool
     /// Lo que pidió un clic o una tecla y necesita el disco, hasta que `Session` lo atiende.
     pub asked: SideRequest
+    /// La última tecla fue una respuesta de la revisión, que pudo cerrarla: si sigue apretada, lo que repite no es
+    /// para el documento.
+    priv answered: bool
     priv scanner: bemd_core.InlineScanner
     priv fragments: bemd_render.Fragments
     /// Dónde estaba el cursor al empezar a buscar: cada letra nueva busca desde aquí.
@@ -72,6 +75,8 @@ pub enum SideRequest {
     Run { id: bemd_render.CommandId }
     /// Un enlace a otro archivo, tal como está escrito.
     FollowLink { path: str, anchor: Option<str> }
+    /// Lo pulsado en la revisión de cambios externos.
+    Review { action: bemd_render.DiffAction }
 }
 
 /// Lo que abarca cada paso de un arrastre: depende de si empezó con uno, dos o tres clics.
@@ -121,7 +126,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         history: bemd_core.History.new(), saved_len: bytes.len(), saved_hash, as_saved: true
         preedit: std.bytes.Bytes.new(), incoming: std.bytes.Bytes.new()
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
-        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, link_press: .None, clicked: (0, 0), on_panel: false, asked: .None
+        quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, link_press: .None, clicked: (0, 0), on_panel: false, asked: .None, answered: false
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
         origin: 0, pointer: (-1.0, -1.0), wheel_rest: 0.0
     }
@@ -258,6 +263,9 @@ priv fn Editor.bytes(e: Editor, from: u64, to: u64) -> Vec<u8> {
     out.into_vec()
 }
 
+/// El documento entero.
+pub fn Editor.text(e: Editor) -> Vec<u8> { e.bytes(0, e.doc.buffer.len()) }
+
 priv fn Editor.newline(e: Editor) -> str { if e.crlf { "\r\n" } else { "\n" } }
 
 /// Lo seleccionado, para el portapapeles: Markdown tal cual, o el texto sin marcas en el modo
@@ -335,6 +343,7 @@ priv fn Editor.step(mut e: Editor, step: Option<bemd_core.Step>) {
     let .Some(s) = step else { return }
     e.edits += 1
     e.selection = s.selection
+    e.view.shift_folds(s.at, s.removed, s.added)
     e.view.apply(s.change)
     e.compare_saved()
     e.refresh_title()
@@ -349,7 +358,12 @@ priv fn is_held_confirmation(ev: Event) -> bool {
 pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     if is_held_confirmation(ev) { return }
     if ev.kind == EV_TEXT || ev.kind == EV_MOUSE_DOWN || ev.kind == EV_PREEDIT && ev.text_len > 0 { e.disarm() }
+    if e.answered {
+        if (ev.kind == EV_TEXT || ev.kind == EV_KEY) && ev.repeat != 0 { return }
+        if ev.kind == EV_TEXT || ev.kind == EV_KEY { e.answered = false }
+    }
     if e.view.help.open && e.help_takes(ev) { return }
+    if e.view.diff_open() && !e.view.help.open && e.diff_takes(ev) { return }
     match ev.kind {
         EV_TEXT if e.view.typing() != .Document => {
             e.take_text(ev)
@@ -441,6 +455,50 @@ priv fn Editor.help_takes(mut e: Editor, ev: Event) -> bool {
     true
 }
 
+/// Lo mismo con la revisión de cambios externos abierta. Deshacer sigue funcionando: es la vuelta atrás de
+/// «Aceptar».
+priv fn Editor.diff_takes(mut e: Editor, ev: Event) -> bool needs { Platform } {
+    match ev.kind {
+        EV_KEY => {
+            let ctrl = (ev.mods & MOD_CTRL) != 0
+            if ctrl && (ev.key == 'q' || ev.key == 'z') || is_help_key(ev) { return false }
+            e.disarm()
+            match ev.key {
+                KEY_UP => { e.view.move_diff(-1) }
+                KEY_DOWN => { e.view.move_diff(1) }
+                KEY_ESCAPE => { e.asked = .Review(.Close) }
+                KEY_ENTER if ev.repeat == 0 => { e.answer_diff(.AcceptHunk(e.view.diff_selected())) }
+                _ => {}
+            }
+        }
+        // Una letra sola llega como texto, nunca como tecla.
+        EV_TEXT if ev.repeat == 0 => {
+            e.take_text(ev)
+            let typed: [u8] = e.incoming
+            if std.bytes.eq_ignore_ascii_case(typed, 0, typed.len(), "a") {
+                e.answer_diff(.AcceptHunk(e.view.diff_selected()))
+            } else if std.bytes.eq_ignore_ascii_case(typed, 0, typed.len(), "r") {
+                e.answer_diff(.RejectHunk(e.view.diff_selected()))
+            }
+        }
+        EV_TEXT | EV_PREEDIT => {}
+        EV_MOUSE_DOWN => {
+            e.on_panel = true
+            // Al aceptar un bloque, el siguiente sube a su sitio: un doble clic no puede llevarse los dos.
+            if ev.clicks < 2 { e.asked = .Review(e.view.hit_diff(ev.x, ev.y)) }
+        }
+        EV_MOUSE_MOVE => { e.pointer = (ev.x, ev.y) }
+        EV_WHEEL => { e.view.scroll_diff(0.0 - ev.y * 90.0 * e.view.ui_scale) }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn Editor.answer_diff(mut e: Editor, action: bemd_render.DiffAction) {
+    e.asked = .Review(action)
+    e.answered = true
+}
+
 /// `F1` o `Ctrl+/`. En los teclados español y latinoamericano `/` es `Shift+7`, y así llega. Mantener la
 /// tecla no abre y cierra sin parar.
 priv fn is_help_key(ev: Event) -> bool {
@@ -496,6 +554,7 @@ priv fn Editor.ask_quit(mut e: Editor) {
     e.quit_armed = true
     // El velo taparía el aviso.
     e.view.help.close()
+    e.view.close_diff()
     e.hint(if e.orphan {
         "El archivo ya no está en el disco. Ctrl+S lo vuelve a crear; Ctrl+Q otra vez cierra y pierde el texto."
     } else {
@@ -857,6 +916,11 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         e.edit_alone(box.0, 1, [box.1], s)
         e.view.scroll_by(0.0)
         if box.1 == 'x' { e.splash(ev.x, ev.y) }
+        return
+    }
+    if e.view.toggle_fold_at(e.doc, ev.x, ev.y) {
+        // Como la casilla: ni el cursor ni la vista se mueven.
+        e.view.scroll_by(0.0)
         return
     }
     if !e.press_link(ev) { e.press_text(ev) }

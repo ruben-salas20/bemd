@@ -481,7 +481,7 @@ test "un aviso largo gana el sitio de los botones menos útiles, nunca el de Gua
     check_buttons(c, l)
     for a in ALL_BUTTONS { assert c.button(a).w > 0.0 }
     let short = c.label(.Notice).band.w
-    c.set_notice("Otro programa cambió este archivo. Alt+M: conservar lo mío. Alt+D: cargar lo del disco.", true)
+    c.set_notice("El archivo del disco no es texto UTF-8. Alt+M: conservar lo mío. Alt+D: cargar lo del disco.", true)
     c.update(l, DocStats.new())
     check_buttons(c, l)
     assert c.label(.Notice).band.w > short && c.button(.OpenFolder).w == 0.0

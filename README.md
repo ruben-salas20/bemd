@@ -45,27 +45,29 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 - **Sangre que reacciona.** Caen gotas al teclear y un pulso recorre la barra al guardar. Duran menos de un segundo y se apagan con `blood_fx = false`.
 - **Tablas siempre dibujadas.** Se editan celda a celda, como en Obsidian, sin ver las barras del Markdown. Cuatro botones añaden y quitan filas y columnas.
 - **Avisos como tarjetas.** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` y `[!CAUTION]`, cada uno con su color y su icono.
+- **Lo largo se pliega.** Los avisos y los `<details>` se abren y se cierran con un clic en su cabecera. `> [!NOTE]-` empieza plegado.
 - **Hecho para `SKILL.md`, GitHub y Linear.** Frontmatter visible y editable, casillas que se marcan con un clic, notas al pie y código coloreado.
 - **Explorador de carpetas plegable.** Abre una carpeta y muévete entre sus archivos `.md`.
 - **Tres modos y Zen.** Viva, Lectura, Doble y pantalla limpia.
 - **Enlaces en tu navegador predeterminado,** con `Ctrl`+clic.
 - **Tu archivo es sagrado.** Abrir y guardar sin editar lo deja idéntico, byte a byte. Si otro programa lo cambia, `bemd` lo detecta.
+- **Revisa lo que cambió un agente.** `Alt+V` compara tu texto con el del disco, y aceptas o rechazas cada cambio por separado.
 - **Sigue donde lo dejaste.** Recuerda el último archivo, la última carpeta y el tamaño de letra.
 
-**Límites:** solo abre texto UTF-8 y solo enseña imágenes PNG locales. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
+**Límites:** solo abre texto UTF-8 y solo enseña imágenes locales, en PNG, JPEG, WebP o SVG. No tiene pestañas, fórmulas, Mermaid, exportación a PDF ni corrector.
 
 ## Instalación
 
 Necesitas Linux x86-64 y:
 
 - [Blood](https://github.com/anomalyco/blood) 0.0.20 y Clang 16 o posterior;
-- SDL3, Pango y Cairo, con sus archivos de desarrollo;
+- SDL3, Pango, Cairo, librsvg, libjpeg y libwebp, con sus archivos de desarrollo;
 - las fuentes Noto Serif, Noto Serif Display, Adwaita Sans y JetBrainsMono Nerd Font.
 
 En Arch Linux, todo menos Blood:
 
 ```sh
-sudo pacman -S --needed clang sdl3 pango cairo noto-fonts adwaita-fonts ttf-jetbrains-mono-nerd
+sudo pacman -S --needed clang sdl3 pango cairo librsvg libjpeg-turbo libwebp noto-fonts adwaita-fonts ttf-jetbrains-mono-nerd
 ```
 
 Después:
@@ -162,6 +164,7 @@ También puedes arrastrar un `.md` a la ventana.
 | `Ctrl`+clic en un enlace | Abrirlo: una dirección, en el navegador; otro archivo, en `bemd`; `#título`, saltando a él |
 | Clic en un enlace, en Lectura o a la derecha en Doble | Lo mismo |
 | Clic en una casilla | Marcarla o desmarcarla |
+| Clic en la cabecera de un aviso o de un `<details>` | Plegarlo o desplegarlo. El archivo no cambia |
 | Doble clic / triple clic | Seleccionar la palabra / el bloque |
 
 Al navegador solo van las direcciones `https://`, `http://` y `mailto:`, y las que empiezan por `www.`.
@@ -172,10 +175,14 @@ Un enlace a un archivo nunca lo ejecuta: si no es texto, `bemd` avisa y no lo ab
 
 | Atajo | Acción |
 |---|---|
+| `Alt+V` | Revisar los cambios uno a uno, si otro programa cambió el archivo |
 | `Alt+M` | Conservar lo tuyo, si otro programa cambió el archivo |
 | `Alt+D` | Cargar lo del disco, si otro programa cambió el archivo |
 | `Alt+D` | Descartar tus cambios, si ibas a abrir otro documento |
 | `Esc` | Cancelar y seguir en este documento |
+
+Al revisar cambios, `↑` y `↓` van de uno a otro. `a` o `Enter` acepta el elegido y `r` lo rechaza.
+`Ctrl+Z` deshace lo aceptado, y `Esc` cierra la revisión.
 
 En un teclado español o latinoamericano, `Ctrl+/` es `Ctrl+Shift+7`.
 

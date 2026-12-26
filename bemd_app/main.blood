@@ -7,7 +7,7 @@ const TEST_SCALE: f32 = 1.25
 
 const VERSION: str = "bemd 0.1.0 (Blood 0.0.20)\n"
 
-const CONFLICT_NOTICE: str = "Otro programa cambió este archivo. Alt+M: conservar lo mío. Alt+D: cargar lo del disco."
+const CONFLICT_NOTICE: str = "Cambios externos: Alt+V revisar · Alt+M mío · Alt+D disco"
 const NO_SIDE_NOTICE: str = "El panel lateral no se ve en el modo zen ni en una ventana estrecha."
 const NO_FOLDER_NOTICE: str = "No hay ninguna carpeta abierta. Ctrl+Shift+P abre una."
 const MISSING_NOTICE: str = "El archivo ya no está en el disco. Ctrl+S lo vuelve a crear."
@@ -92,6 +92,14 @@ priv enum FileTask {
     Trash { path: str }
 }
 
+/// Los cambios externos que se están revisando.
+priv struct Review {
+    /// Lo que había en el disco.
+    disk: Vec<u8>
+    /// Lo mismo, con los bloques rechazados como están aquí: comparar con esto da los que quedan.
+    goal: Vec<u8>
+}
+
 /// El editor junto con su archivo: abrir, guardar, vigilar y avisar. El teclado y el ratón pasan
 /// de largo hasta `Editor`; aquí se queda lo que toca el disco.
 pub struct Session {
@@ -105,6 +113,8 @@ pub struct Session {
     /// La última carpeta pulsada o creada: sobre ella actúan los botones, en vez de sobre el archivo abierto.
     priv picked: Option<str>
     priv task: Option<FileTask>
+    /// Solo cuenta con el panel de revisión abierto.
+    priv review: Option<Review>
     /// Los archivos de los resultados de la búsqueda en la carpeta.
     priv found: Vec<str>
     /// Lo que retomará la próxima sesión. Aquí solo se apunta: al disco lo lleva `save_state`.
@@ -161,7 +171,7 @@ priv fn Session.start(bytes: [u8], move path: Option<str>, move home: Option<str
 /// Sin vigilar el archivo ni mirar su carpeta.
 priv fn Session.bare(bytes: [u8], move path: Option<str>, move home: Option<str>, move tree: Option<FolderTree>, move state: AppState) -> Session needs { Platform } {
     let tracker = if path is .Some(p) { FileTracker.new(p, bytes) } else { FileTracker.new("", bytes) }
-    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, picked: .None, task: .None, found: [], state, state_changed: false, configured_size: 0.0 }
+    let s = Session { editor: Editor.new(bytes, move path, window_size()), tracker, pending: .None, home, tree, picked: .None, task: .None, review: .None, found: [], state, state_changed: false, configured_size: 0.0 }
     s.configured_size = s.editor.view.font_size()
     if large_file_notice(bytes.len()) is .Some(notice) { s.editor.view.set_notice(notice) }
     s
@@ -227,7 +237,10 @@ priv fn Session.refresh_bar(mut s: Session) {
 pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.sys.Env, std.os.Libc } {
     if is_held_confirmation(ev) { return }
     match ev.kind {
-        EV_FILE_CHANGED => { let _ = s.sync_disk() }
+        EV_FILE_CHANGED => {
+            let _ = s.sync_disk()
+            s.follow_review()
+        }
         EV_DIR_CHANGED => { s.rescan() }
         EV_DROP_FILE => { s.request(.Open { path: event_string(ev), place: .Start }) }
         EV_DIALOG_OPEN | EV_DIALOG_SAVE => {
@@ -247,8 +260,8 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             }
         }
         _ => {
-            // Con la ayuda abierta, los atajos de archivo cambiarían lo que hay debajo sin que se viera.
-            if ev.kind == EV_KEY && !s.editor.view.help.open && s.shortcut(ev) { return }
+            // Con la ayuda o la revisión abiertas, los atajos de archivo cambiarían lo que hay debajo sin que se viera.
+            if ev.kind == EV_KEY && !s.editor.view.help.open && !s.editor.view.diff_open() && s.shortcut(ev) { return }
             if (ev.kind == EV_TEXT || ev.kind == EV_KEY) && s.pending.is_some() { s.cancel() }
             // El aviso de que el archivo se borró pudo perderse: se mira antes de cerrar.
             if ev.kind == EV_QUIT || ev.kind == EV_KEY && ev.key == 'q' && (ev.mods & MOD_CTRL) != 0 { let _ = s.sync_disk() }
@@ -262,6 +275,7 @@ pub fn Session.handle(mut s: Session, ev: Event) needs { Platform, bemd_render.S
             if ev.kind == EV_TEXT || ev.kind == EV_KEY || ev.kind == EV_PREEDIT || s.editor.edits != edits {
                 s.tracker.typed(std.perf.now_ns(), s.editor.unsaved())
             }
+            if s.editor.edits != edits { s.refresh_review() }
             s.answer(std.mem.replace(mut s.editor.asked, .None))
             if s.editor.view.font_size() != size { s.note_font_size() }
         }
@@ -311,11 +325,12 @@ priv fn Session.shortcut(mut s: Session, ev: Event) -> bool needs { Platform, be
             if std.mem.take(mut s.pending) is .Some(next) { s.go(next) }
         }
         KEY_ESCAPE if s.pending.is_some() => { s.cancel() }
-        'm' if alt && conflict => {
-            s.tracker.keep_mine()
-            s.show_state()
-        }
+        'm' if alt && conflict => { s.keep_mine() }
         'd' if alt && conflict => { s.load_disk() }
+        'v' if alt => {
+            s.settle_notice()
+            s.review_disk()
+        }
         _ => { return false }
     }
     true
@@ -371,6 +386,7 @@ priv fn Session.answer(mut s: Session, asked: SideRequest) needs { Platform, bem
         .OpenPath { path } => { s.open_or_go(path, .Start) }
         .Run { id } => { s.run_command(id) }
         .FollowLink { path, anchor } => { s.follow_link(path, anchor) }
+        .Review { action } => { s.answer_review(action) }
     }
 }
 
@@ -420,6 +436,7 @@ priv fn Session.run_command(mut s: Session, id: bemd_render.CommandId) needs { P
         .NewFile => { s.request(.Blank) }
         .Save => { s.save() }
         .SaveAs => { s.ask_save_as() }
+        .ReviewChanges => { s.review_disk() }
         .FindReplace => { s.editor.start_replace() }
         .FindInFolder => { s.open_folder_search() }
         .ModeLive => { s.editor.set_mode(.Live) }
@@ -738,22 +755,26 @@ priv fn Session.sync_disk(mut s: Session) -> bool needs { std.sys.Fs } {
 /// posición y se puede deshacer.
 priv fn Session.adopt(mut s: Session, bytes: [u8]) {
     let d = difference(s.editor.doc.buffer, bytes)
-    if d.removed > 0 || d.added > 0 {
-        // Un arrastre a medias parte de un sitio del texto de antes.
-        s.editor.release()
-        let was = s.editor.selection
-        s.editor.history.break_group()
-        s.editor.replace(d.at, d.removed, bytes[d.at..d.at + d.added])
-        let moved = bemd_core.Selection { anchor: d.map(was.anchor), head: d.map(was.head) }
-        s.editor.selection = moved.normalized(s.editor.doc.buffer)
-        let clicked = s.editor.clicked
-        s.editor.clicked = (s.after(d, clicked.0), s.after(d, clicked.1))
-        s.editor.origin = s.after(d, s.editor.origin)
-        // `replace` pide que se vea el cursor; aquí manda lo que se estaba leyendo.
-        s.editor.view.scroll_by(0.0)
-    }
+    if d.removed > 0 || d.added > 0 { s.patch(d, bytes[d.at..d.at + d.added]) }
     s.editor.mark_saved()
     s.refresh_bar()
+}
+
+/// Una edición que no viene del teclado: se deshace sola, y el cursor y la vista se quedan junto al mismo texto.
+priv fn Session.patch(mut s: Session, d: Difference, text: [u8]) {
+    // Un arrastre a medias parte de un sitio del texto de antes.
+    s.editor.release()
+    let was = s.editor.selection
+    s.editor.history.break_group()
+    s.editor.replace(d.at, d.removed, text)
+    s.editor.history.break_group()
+    let moved = bemd_core.Selection { anchor: d.map(was.anchor), head: d.map(was.head) }
+    s.editor.selection = moved.normalized(s.editor.doc.buffer)
+    let clicked = s.editor.clicked
+    s.editor.clicked = (s.after(d, clicked.0), s.after(d, clicked.1))
+    s.editor.origin = s.after(d, s.editor.origin)
+    // `replace` pide que se vea el cursor; aquí manda lo que se estaba leyendo.
+    s.editor.view.scroll_by(0.0)
 }
 
 /// Dónde queda `at` en el texto recargado.
@@ -768,6 +789,112 @@ priv fn Session.load_disk(mut s: Session) needs { std.sys.Fs } {
         OpenError.NotText { .. } => s.tell("El archivo del disco no es texto UTF-8. Alt+M: conservar lo mío.")
         OpenError.Io { .. } => s.tell("No pude leer el archivo del disco. Alt+M: conservar lo mío.")
     }
+}
+
+// ---- Revisar cambios externos ----
+
+/// Lo que hay ahora en el disco. Si no se puede leer, lo dice.
+priv fn Session.read_disk(mut s: Session) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(path) = s.editor.path else { return .None }
+    if s.tracker.state is .Missing {
+        s.show_state()
+        return .None
+    }
+    try { .Some(read_document(path)?) } catch {
+        OpenError.NotText { .. } => {
+            s.tell("El archivo del disco no es texto UTF-8. Alt+M: conservar lo mío.")
+            .None
+        }
+        OpenError.Io { .. } => {
+            s.tell("No pude leer el archivo del disco. Alt+M: conservar lo mío.")
+            .None
+        }
+    }
+}
+
+/// `Alt+V`: enseña bloque a bloque en qué se diferencia el disco de lo que hay aquí.
+priv fn Session.review_disk(mut s: Session) needs { std.sys.Fs } {
+    if s.editor.path.is_none() { return s.editor.hint("Este documento aún no tiene archivo. Ctrl+S lo guarda.") }
+    let _ = s.sync_disk()
+    let .Some(disk) = s.read_disk() else { return }
+    let hunks = bemd_core.compute_diff(s.editor.text(), disk)
+    if hunks.is_empty() {
+        s.agree()
+        return s.editor.hint("Sin diferencias respecto al disco")
+    }
+    s.editor.leave_text()
+    s.show_state()
+    s.review = .Some(Review { goal: disk.clone(), disk })
+    s.editor.view.open_diff(hunks)
+}
+
+/// Lo de aquí es ya lo del disco.
+priv fn Session.agree(mut s: Session) {
+    s.editor.mark_saved()
+    s.tracker.saved(s.editor.doc.buffer)
+    s.show_state()
+    s.refresh_bar()
+}
+
+priv fn Session.close_review(mut s: Session) {
+    s.review = .None
+    s.editor.view.close_diff()
+}
+
+/// Se conserva lo de aquí: el próximo guardado sustituye lo del disco.
+priv fn Session.keep_mine(mut s: Session) {
+    s.tracker.keep_mine()
+    s.show_state()
+}
+
+priv fn Session.answer_review(mut s: Session, action: bemd_render.DiffAction) needs { std.sys.Fs } {
+    match action {
+        .None => {}
+        .Close => { s.close_review() }
+        .AcceptAll => {
+            s.close_review()
+            s.load_disk()
+        }
+        .RejectAll => {
+            s.close_review()
+            s.keep_mine()
+        }
+        .AcceptHunk { index } => {
+            let .Some(h) = s.editor.view.diff_hunk(index) else { return }
+            s.patch(Difference { at: h.old_from, removed: h.old_to - h.old_from, added: h.replacement.len() }, h.replacement)
+            s.tracker.typed(std.perf.now_ns(), s.editor.unsaved())
+            s.refresh_review()
+        }
+        .RejectHunk { index } => {
+            let .Some(h) = s.editor.view.diff_hunk(index) else { return }
+            let local = s.editor.text()
+            let .Some(r) = std.mem.take(mut s.review) else { return }
+            s.review = .Some(Review { goal: bemd_core.reject_hunk(local, r.goal, h), disk: r.disk })
+            s.refresh_review()
+        }
+    }
+}
+
+/// Vuelve a comparar. Sin bloques pendientes, se cierra: o ya es todo lo del disco, o lo rechazado se conserva.
+priv fn Session.refresh_review(mut s: Session) {
+    if !s.editor.view.diff_open() { return }
+    let .Some(r) = s.review else { return }
+    let local = s.editor.text()
+    let hunks = bemd_core.compute_diff(local, r.goal)
+    if !hunks.is_empty() { return s.editor.view.set_diff(hunks) }
+    let same = std.slice.eq(local.view_of(), r.disk.view_of())
+    s.close_review()
+    if same { s.agree() } else { s.keep_mine() }
+}
+
+/// El archivo cambió en el disco con la revisión abierta: se empieza otra vez con lo nuevo.
+priv fn Session.follow_review(mut s: Session) needs { std.sys.Fs } {
+    if !s.editor.view.diff_open() { return }
+    let .Some(disk) = s.read_disk() else { return s.close_review() }
+    let same = s.review is .Some(r) && std.slice.eq(r.disk.view_of(), disk.view_of())
+    if same { return }
+    s.review = .Some(Review { goal: disk.clone(), disk })
+    s.refresh_review()
 }
 
 priv fn Session.ask_save_as(mut s: Session) needs { Platform, std.sys.Fs } {
@@ -788,6 +915,7 @@ priv fn Session.save(mut s: Session) needs { Platform, bemd_render.Shaper, std.s
 
 /// Guarda en `path` y lo adopta como archivo del documento. El diálogo ya preguntó si existía.
 priv fn Session.save_as(mut s: Session, path: str) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
+    s.close_review()
     if !s.write(path) { return }
     s.editor.set_path(path.clone())
     s.refresh_bar()
@@ -829,6 +957,7 @@ priv fn Session.request(mut s: Session, move next: Next) needs { Platform, std.s
     s.editor.disarm()
     // El velo taparía la pregunta.
     s.editor.view.help.close()
+    s.close_review()
     let _ = s.sync_disk()
     if !s.editor.at_risk() { return s.go(next) }
     let action = match next {
@@ -896,12 +1025,16 @@ pub fn Session.save_state(mut s: Session) needs { std.sys.Env, std.sys.Fs } {
 /// Lo que dura cada fotograma de los efectos.
 const FX_FRAME_MS: i32 = 16
 
+/// Lo que falta para autoguardar. Sin archivo no hay dónde, y mientras se revisa el disco no se toca: contar esos
+/// plazos dejaría el bucle girando sin parar.
+priv fn Session.autosave_wait(s: Session, now_ns: u64) -> Option<u64> {
+    if s.editor.path.is_none() || s.editor.view.diff_open() { .None } else { s.tracker.autosave_wait(now_ns) }
+}
+
 /// Cuánto puede dormir el bucle: hasta el próximo autoguardado, hasta quitar la barra de scroll, hasta el
 /// siguiente fotograma de un efecto, o sin límite (-1).
 pub fn Session.timeout_ms(s: Session, now_ns: u64) -> i32 {
-    // Sin archivo no hay dónde autoguardar: contar ese plazo dejaría el bucle girando sin parar.
-    let autosave: Option<u64> = if s.editor.path.is_some() { s.tracker.autosave_wait(now_ns) } else { .None }
-    let ns = std.num.min(autosave ?? std.u64.MAX, s.editor.scrollbar_wait(now_ns) ?? std.u64.MAX)
+    let ns = std.num.min(s.autosave_wait(now_ns) ?? std.u64.MAX, s.editor.scrollbar_wait(now_ns) ?? std.u64.MAX)
     let moving = s.editor.view.blood_fx && s.editor.view.fx.is_active()
     if ns == std.u64.MAX { return if moving { FX_FRAME_MS } else { -1 } }
     let ms = ((ns + 999_999) / 1_000_000).to_i32()
@@ -913,7 +1046,7 @@ pub fn Session.timeout_ms(s: Session, now_ns: u64) -> i32 {
 pub fn Session.tick(mut s: Session, now_ns: u64) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     s.editor.tick(now_ns)
     let _ = s.editor.view.step_fx(now_ns)
-    if s.editor.path.is_some() && s.tracker.autosave_wait(now_ns) is .Some(ns) && ns == 0 { s.save() }
+    if s.autosave_wait(now_ns) == .Some(0) { s.save() }
 }
 
 priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {

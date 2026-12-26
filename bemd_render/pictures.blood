@@ -32,7 +32,7 @@ priv fn has_image(text: [u8]) -> bool {
 priv fn find_pictures(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64) -> bool needs { Shaper } {
     v.pictures.clear()
     let kind = v.groups[group].kind
-    if v.raw || kind is .Heading(_) || !block_style(kind).inline || is_focus(v, group, index) { return false }
+    if v.raw || v.groups[group].cover is .Folded || kind is .Heading(_) || !block_style(kind).inline || is_focus(v, group, index) { return false }
     let part = v.groups[group].leaves[index].part
     v.text.clear()
     d.buffer.copy_into(start + part.prefix, start + part.body, mut v.text)

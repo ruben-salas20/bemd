@@ -83,7 +83,7 @@ typedef struct {
     float x, y; /* posición, o desplazamiento en BP_EV_WHEEL */
     uint32_t text_len; /* bytes que devolverá bp_event_text */
     int32_t cursor;    /* cursor dentro de la composición, en caracteres; -1 si no consta */
-    uint32_t repeat;   /* BP_EV_KEY: 1 si llega por mantener la tecla pulsada */
+    uint32_t repeat;   /* BP_EV_KEY y BP_EV_TEXT: 1 si llega por mantener la tecla pulsada */
 } BpEvent;
 
 typedef struct {
@@ -186,15 +186,16 @@ void bp_paint(uint32_t slot, float pad, uint32_t y0, uint32_t w, uint32_t h);
 int32_t bp_page(uint32_t page, uint32_t w, uint32_t h);
 void bp_upload(uint32_t page, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 
-/* ---- imágenes PNG locales ---- */
+/* ---- imágenes locales: PNG, JPEG, WebP y SVG ---- */
 
-/* Lee un PNG y lo guarda en una caché pequeña, que descarta primero la imagen que lleva más tiempo sin
- * usarse, pero nunca una del último bp_draw ni cargada después. Una imagen grande se guarda reducida; out_w y
- * out_h son los del archivo. También recuerda los PNG que no se pueden leer, para no repetir el trabajo
- * mientras no cambien. Devuelve su número, >= 0, y su tamaño en píxeles. Si el archivo no ha cambiado, el número es el de
- * antes; un número nunca pasa a otra imagen. Devuelve < 0 si no es un archivo local, no es un PNG
- * válido o un lado pasa de 8192 píxeles. Una ruta relativa parte de la carpeta del proceso. No necesita
- * ventana. */
+/* Lee una imagen y la guarda en una caché pequeña. La reconoce por su contenido; la extensión solo cuenta
+ * en un .svg que no empieza por <svg ni <?xml.
+ * La caché descarta primero la imagen que lleva más tiempo sin usarse, pero nunca una del último bp_draw ni
+ * cargada después. Una imagen grande se guarda reducida; out_w y out_h son los del archivo. También recuerda
+ * las que no se pueden leer, para no repetir el trabajo mientras no cambien. Devuelve su número, >= 0, y su
+ * tamaño en píxeles. Si el archivo no ha cambiado, el número es el de antes; un número nunca pasa a otra
+ * imagen. Devuelve < 0 si no es un archivo local, no es una imagen válida o un lado pasa de 8192 píxeles.
+ * Una ruta relativa parte de la carpeta del proceso. No necesita ventana. */
 int32_t bp_image_load(const uint8_t *path, size_t len, uint32_t *out_w, uint32_t *out_h);
 /* Dibuja encima de lo que haya. Para respetar el orden de una lista, usa BpDraw con BP_IMAGE_PAGE.
  * No hace nada si la imagen ya no está en la caché: hay que volver a cargarla. */

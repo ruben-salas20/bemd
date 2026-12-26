@@ -380,15 +380,18 @@ pub fn Fragments.hidden(f: Fragments, spans: Vec<bemd_core.InlineSpan>, mut out:
 
 // ---- Callouts y tareas ----
 
-/// Bytes de la línea `[!NOTE]` que abre un callout, sin su salto, o 0. `text` es la hoja que abre el
-/// bloque, ya sin el `> ` de cada línea.
+/// Bytes de la línea `[!NOTE]` que abre un callout, con su `-` o su `+` y sin su salto, o 0. `text` es la hoja que
+/// abre el bloque, ya sin el `> ` de cada línea.
 pub fn callout_tag_len(text: [u8]) -> u64 {
     if text.len() < 4 { return 0 }
     let at: u64 = 0
     let end = std.bytes.next_line(text, mut at)
     if end < 4 || text[0] != '[' || text[1] != '!' { return 0 }
     let close = std.bytes.find_byte(text, 0, end, ']')
-    if close == end || skip_spaces(text, close + 1, end) != end { 0 } else { end }
+    if close == end { return 0 }
+    let rest = close + 1
+    if rest < end && (text[rest] == '-' || text[rest] == '+') { rest += 1 }
+    if skip_spaces(text, rest, end) != end { 0 } else { end }
 }
 
 /// Añade la línea `[!NOTE]` como un fragmento más, para que `reveal`, `differ` y `hidden` la traten

@@ -1,0 +1,318 @@
+/// El plegado dentro de la vista, con la rejilla sin fuentes de `scene_tests.blood`.
+namespace bemd_render
+
+priv struct Folded {
+    d: bemd_core.Document
+    v: View
+    caret: u64
+}
+
+/// `text` en ese modo, con el cursor al final.
+priv fn folded(text: str, mode: ViewMode) -> Folded needs { Shaper, Painter } {
+    let d = bemd_core.Document.from_bytes(text)
+    let v = View.new(if mode == .Split { 1840.0 } else { 920.0 }, 3000.0, 1.0)
+    v.set_mode(mode)
+    let f = Folded { caret: d.buffer.len(), d, v }
+    f.draw()
+    f
+}
+
+priv fn Folded.draw(mut f: Folded) needs { Shaper, Painter } {
+    f.v.set_selection(f.caret, f.caret)
+    f.v.render(f.d, f.caret, "")
+}
+
+priv fn Folded.go(mut f: Folded, caret: u64) needs { Shaper, Painter } {
+    f.caret = caret
+    f.v.reveal_caret(false)
+    f.draw()
+}
+
+/// Pulsa la cabecera del bloque `group`. Falso si ahí no hay ninguna.
+priv fn Folded.press(mut f: Folded, group: u64) -> bool needs { Shaper, Painter } {
+    let y = leaf_y(f.v, group, 0) + 5.0
+    let hit = f.v.toggle_fold_at(f.d, 400.0, y)
+    f.v.scroll_by(0.0)
+    f.draw()
+    hit
+}
+
+/// Una letra por bloque: `s` se ve, `.` no, `-` hueco, `c` callout plegado, `h` cabecera, `l` cabecera con el
+/// cuerpo en otros bloques, `t` recortado.
+priv fn fold_map(v: View) -> str {
+    let out = std.bytes.Bytes.new()
+    for g in v.groups {
+        out.push_byte(match g.cover {
+            .Shown => 's'
+            .Hidden => '.'
+            .Tail => '-'
+            .Folded => 'c'
+            .Head => 'h'
+            .Lead => 'l'
+            .Trim => 't'
+        })
+    }
+    out.to_str() ?? "?"
+}
+
+/// Lo que se compone de una hoja.
+priv fn text_at(mut f: Folded, group: u64, leaf: u64) -> str needs { Shaper } {
+    compose(mut f.v, SLOT_LEAF, f.d, group, leaf, f.d.blocks.start_of(group) + f.v.groups[group].leaves[leaf].part.from, 0, "")
+    std.text.from_utf8_lossy(f.v.text.view_of())
+}
+
+test "un callout con - empieza plegado, y pulsar su cabecera lo despliega y lo vuelve a plegar" {
+    provide { GridShaper, NoPainter } {
+        for mode in [ViewMode.Live, ViewMode.Read] {
+            let f = folded("> [!NOTE]-\n> uno\n> dos\n\nFin.", mode)
+            let line = leaf_y(f.v, 1, 0) - leaf_y(f.v, 0, 0)
+            assert fold_map(f.v) == "cs" && text_at(mut f, 0, 0) == ""
+            // Una línea, con el aire de la tarjeta y el margen de siempre.
+            assert line == 30.0 + 36.0
+            assert boxes(f.v, NOTA)[0].h == 30.0 + 28.0
+            // El cuerpo no está ahí para pulsarlo: el aire de debajo es de la cabecera.
+            assert f.press(0) && fold_map(f.v) == "ss" && text_at(mut f, 0, 0) == "\nuno\ndos"
+            assert leaf_y(f.v, 1, 0) - leaf_y(f.v, 0, 0) == line + 60.0
+            assert f.press(0) && fold_map(f.v) == "cs" && leaf_y(f.v, 1, 0) - leaf_y(f.v, 0, 0) == line
+        }
+        // Sin signo o con `+`, empieza desplegado y se pliega igual. Sin cuerpo no hay nada que plegar.
+        for (text, cover, folds) in [("> [!TIP]\n> x", "ss", true), ("> [!TIP]+\n> x", "ss", true), ("> [!TIP]-\n> x", "cs", true), ("> [!TIP]-", "ss", false), ("> x\n> y", "ss", false)] {
+            let f = folded("$text\n\nFin.", .Live)
+            assert fold_map(f.v) == cover && f.press(0) == folds
+            if folds { assert fold_map(f.v) == (if cover == "ss" { "cs" } else { "ss" }) }
+        }
+        // Muchas hojas: ninguna del cuerpo ocupa nada.
+        let long = folded("> [!NOTE]-\n${repeated("> línea\n", 300)}\nFin.", .Live)
+        assert long.v.groups[0].leaves.len() > 3 && leaf_y(long.v, 1, 0) - leaf_y(long.v, 0, 0) == 66.0
+    }
+}
+
+test "el cursor despliega lo que lo taparía, y plegar con él dentro lo tapa hasta que se mueve" {
+    provide { GridShaper, NoPainter } {
+        let f = folded("> [!NOTE]-\n> uno\n\nFin.", .Live)
+        assert fold_map(f.v) == "cs"
+        // En la vista viva, también en la cabecera: es como se edita.
+        for at in [2u64, 12, 15] {
+            f.go(at)
+            assert fold_map(f.v) == "ss"
+        }
+        assert f.press(0) && fold_map(f.v) == "cs" && f.v.focus.is_none()
+        f.draw()
+        assert fold_map(f.v) == "cs"
+        f.go(14)
+        assert fold_map(f.v) == "ss"
+        f.go(20)
+        assert fold_map(f.v) == "cs"
+
+        // Leyendo, solo si está en el cuerpo: una búsqueda o un salto a un título lo enseñan.
+        let r = folded("> [!NOTE]-\n> uno\n\nFin.", .Read)
+        r.go(4)
+        assert fold_map(r.v) == "cs"
+        r.go(14)
+        assert fold_map(r.v) == "ss"
+
+        // Arrastrando, el texto no se mueve debajo del puntero.
+        f.v.hold(true)
+        f.go(14)
+        assert fold_map(f.v) == "cs"
+        f.v.hold(false)
+        f.draw()
+        assert fold_map(f.v) == "ss"
+    }
+}
+
+const DETAILS: str = "<details>\n<summary>Resumen</summary>\n\nCuerpo\n\n- a\n- b\n\n</details>\n\nFin."
+
+test "un details oculta su cuerpo plegado y sus etiquetas desplegado" {
+    provide { GridShaper, NoPainter } {
+        let f = folded(DETAILS, .Live)
+        assert fold_map(f.v) == "h...s" && text_at(mut f, 0, 0) == "\n"
+        // Cabecera de 44 y los 26 y 0 de margen; dentro no hay nada.
+        assert leaf_y(f.v, 4, 0) - leaf_y(f.v, 0, 0) == 44.0 + 26.0
+        let card = boxes(f.v, SUPERFICIE)
+        assert card.len() == 1 && card[0].x == 80.0 && card[0].w == 760.0 && card[0].h == 44.0 && card[0].y == leaf_y(f.v, 0, 0)
+        assert f.v.captions.len() == 1 && f.v.captions[0].text == "Resumen"
+
+        assert f.press(0) && fold_map(f.v) == "lss-s"
+        let open = boxes(f.v, SUPERFICIE)
+        assert open.len() == 1 && open[0].h == leaf_y(f.v, 3, 0) - leaf_y(f.v, 0, 0) && open[0].h > 44.0 + 14.0 + 30.0
+        assert leaf_y(f.v, 1, 0) == leaf_y(f.v, 0, 0) + 44.0 + 14.0
+        assert leaf_y(f.v, 4, 0) == open[0].y + open[0].h + 26.0
+
+        // Con el cursor en una etiqueta se ve tal cual; en el cuerpo, no.
+        f.go(3)
+        assert fold_map(f.v) == "sss-s" && text_at(mut f, 0, 0) == "<details>\n<summary>Resumen</summary>" && boxes(f.v, SUPERFICIE).is_empty()
+        f.go(DETAILS.find("Cuerpo") ?? 0)
+        assert fold_map(f.v) == "lss-s"
+        f.go((DETAILS.find("</details>") ?? 0) + 2)
+        assert fold_map(f.v) == "lssss" && text_at(mut f, 3, 0) == "</details>"
+        f.go(DETAILS.len())
+        assert f.press(0) && fold_map(f.v) == "h...s"
+
+        // En Doble se pliega el panel derecho, y el izquierdo enseña siempre el archivo.
+        let both = folded(DETAILS, .Split)
+        assert fold_map(both.v) == "sssss"
+        flip(mut both.v)
+        assert fold_map(both.v) == "h...s"
+        let y = leaf_y(both.v, 0, 0) + 5.0
+        flip(mut both.v)
+        assert !both.v.toggle_fold_at(both.d, 300.0, y) && both.v.toggle_fold_at(both.d, 1300.0, y)
+        both.draw()
+        flip(mut both.v)
+        assert fold_map(both.v) == "lss-s"
+        flip(mut both.v)
+    }
+}
+
+test "las formas de un details: en un bloque, con open, anidado, a medias y con texto alrededor" {
+    provide { GridShaper, NoPainter } {
+        for (text, cover, first) in [
+            ("<details><summary>R</summary>cuerpo</details>", "h", "\n")
+            ("<details open><summary>R</summary>\ncuerpo\nmás\n</details>", "h", "\n\ncuerpo\nmás")
+            ("<details open><summary>R</summary></details>", "h", "\n")
+            ("<details>\n<summary>R</summary>\ncuerpo\n</details>\ndetrás", "h", "\n\ndetrás")
+            ("<details open>\n\n<summary>R</summary>\n\nx\n\n</details>", "l.s-", "\n")
+            ("<details open>\n\n<summary>R</summary>\ny\n\nx\n\nz\n</details>", "lts-", "\n")
+            ("<details>\n\nsin cerrar", "ss", "<details>")
+            ("<div>\n\n<details>\n\nx\n\n</details>", "sh..", "<div>")
+        ] {
+            let f = folded("$text\n\nFin.", .Read)
+            // `z` es un párrafo en su bloque, y `</details>` va pegado a él: ver `bemd_core.find_details_span`.
+            if !text.contains("\nz\n") { assert fold_map(f.v) == "${cover}s" }
+            assert text_at(mut f, 0, 0) == first
+        }
+
+        // Uno dentro de otro, que se cierran en el mismo bloque.
+        let f = folded("<details open><summary>A</summary>\n\nuno\n\n<details><summary>B</summary>\n\ndos\n\n</details>\n</details>\n\nFin.", .Live)
+        assert fold_map(f.v) == "lsh.-s"
+        assert f.press(2) && fold_map(f.v) == "lsls-s"
+        assert f.press(0) && fold_map(f.v) == "h....s"
+        assert f.press(0) && fold_map(f.v) == "lsls-s"
+    }
+}
+
+test "lo plegado se salta con las flechas, y lo que se copia leyendo lo lleva" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let f = folded("Antes\n\n$DETAILS", .Read)
+        assert fold_map(f.v) == "sh...s"
+        // De un lado al otro solo se pasa por la cabecera.
+        for (from, down, order) in [(f.d.buffer.len(), false, "510"), (0u64, true, "015")] {
+            let at = from
+            let path = "${f.d.blocks.find(at).index}"
+            for _ in 0..4 {
+                at = f.v.vertical(f.d, at, down)
+                let block = "${f.d.blocks.find(at).index}"
+                if !path.ends_with(block) { path = "$path$block" }
+            }
+            assert path == order
+        }
+        // Debajo de la cabecera puede haber texto del mismo bloque.
+        let tail = folded("Antes\n\n<details>\nx\n</details>\ndetrás\n\nFin.", .Read)
+        assert fold_map(tail.v) == "shs"
+        let after = tail.v.vertical(tail.d, tail.v.vertical(tail.d, 0, true), true)
+        assert after >= (tail.d.buffer.len() - "detrás\n\nFin.".len()) && tail.d.blocks.find(after).index == 1
+        assert f.v.locate(f.d, 400.0, leaf_y(f.v, 5, 0) + 5.0) >= f.d.blocks.start_of(5)
+        let all = std.text.from_utf8_lossy(f.v.plain_text(f.d, 0, f.d.buffer.len()))
+        assert all == "Antes\n\nResumen\n\nCuerpo\n\na\nb\n\nFin."
+        assert fold_map(f.v) == "sh...s" && !f.v.copying
+
+        let note = folded("> [!NOTE]-\n> uno\n\nFin.", .Read)
+        assert std.text.from_utf8_lossy(note.v.plain_text(note.d, 0, note.d.buffer.len())) == "uno\n\nFin."
+    }
+    let _ = desk.into_inner()
+}
+
+test "teclear en un párrafo no vuelve a buscar lo que se puede plegar, y lo plegado sigue a su bloque" {
+    provide { GridShaper, NoPainter } {
+        let f = folded("Antes\n\n> [!NOTE]\n> uno\n\n$DETAILS", .Live)
+        assert fold_map(f.v) == "ssh...s" && f.press(1) && fold_map(f.v) == "sch...s"
+        f.v.splice(mut f.d, 5, 0, " y más", 11)
+        sync_leaves(mut f.v, f.d)
+        assert !f.v.spots_stale && !f.v.refold && !folds_due(mut f.v, 0, 0, 11)
+        f.go(11)
+        assert fold_map(f.v) == "sch...s"
+        // Bloques nuevos delante, y borrados.
+        f.v.splice(mut f.d, 0, 0, "# T\n\nx\n\n", 0)
+        f.go(0)
+        assert fold_map(f.v) == "sssch...s"
+        f.v.splice(mut f.d, 0, 5, "", 0)
+        f.go(0)
+        assert fold_map(f.v) == "ssch...s"
+        // El signo escrito a mano cuenta en cuanto el cursor sale.
+        let g = folded("> [!NOTE]\n> uno\n\nFin.", .Live)
+        g.v.splice(mut g.d, 9, 0, "-", 10)
+        g.go(10)
+        assert fold_map(g.v) == "ss"
+        g.go(g.d.buffer.len())
+        assert fold_map(g.v) == "cs"
+    }
+}
+
+/// Lo que se ve de cada bloque y dónde queda.
+priv fn fold_leaves(v: View) -> str {
+    let out = fold_map(v)
+    for g in v.groups {
+        out = "$out ${g.height}:"
+        for leaf in g.leaves { out = "$out${if leaf.gone { "x" } else { "o" }}" }
+    }
+    out
+}
+
+test "editar, mover el cursor y plegar a la vez deja lo mismo que abrir el documento así" {
+    provide { GridShaper, NoPainter } {
+        let pieces = ["<details>\n", "<details open><summary>S</summary>\n", "</details>\n", "\n\n", "> [!NOTE]-\n> a\n", "> [!TIP]\n> b\n> c\n", "x", "\n", "<summary>Z</summary>\n", "- l\n- m\n", "| a |\n|---|\n| b |\n", "```\n</details>\n```\n", "ñ", "+", "-"]
+        for seed in 1..25u64 {
+            let r = std.rand.seeded(seed)
+            let mode: ViewMode = match seed % 3 {
+                0 => .Live
+                1 => .Read
+                _ => .Split
+            }
+            let text = ""
+            for _ in 0..12 { text = "$text${pieces[r.below(pieces.len())]}" }
+            let f = folded(text, mode)
+            for _ in 0..25 {
+                match r.below(4) {
+                    0 => { f.go(bemd_core.floor_boundary(f.d.buffer, r.below(f.d.buffer.len() + 1))) }
+                    1 => {
+                        let x: f32 = if mode == .Split { 1300.0 } else { 400.0 }
+                        let _ = f.v.toggle_fold_at(f.d, x, r.below(1500).to_f32())
+                        f.v.scroll_by(0.0)
+                        f.draw()
+                    }
+                    2 => {
+                        let from = bemd_core.floor_boundary(f.d.buffer, r.below(f.d.buffer.len() + 1))
+                        let to = std.num.max(bemd_core.floor_boundary(f.d.buffer, std.num.min(from + r.below(8), f.d.buffer.len())), from)
+                        f.v.splice(mut f.d, from, to - from, "", from)
+                        f.go(from)
+                    }
+                    _ => {
+                        let at = bemd_core.floor_boundary(f.d.buffer, r.below(f.d.buffer.len() + 1))
+                        let piece = pieces[r.below(pieces.len())]
+                        f.v.splice(mut f.d, at, 0, piece, at + piece.len())
+                        f.go(at + piece.len())
+                    }
+                }
+                let next = f.v.vertical(f.d, f.caret, true)
+                assert next <= f.d.buffer.len()
+                let _ = f.v.vertical(f.d, f.caret, false)
+                let _ = f.v.locate(f.d, 300.0, r.below(2000).to_f32())
+
+                let fresh = View.new(f.v.width, f.v.height, 1.0)
+                fresh.set_mode(mode)
+                for x in f.v.fold.folds { fresh.fold.folds.push(x) }
+                fresh.tucked = f.v.tucked
+                fresh.set_selection(f.caret, f.caret)
+                fresh.render(f.d, f.caret, "")
+                f.draw()
+                if mode == .Split {
+                    flip(mut fresh)
+                    flip(mut f.v)
+                }
+                assert fold_leaves(f.v) == fold_leaves(fresh)
+                if mode == .Split { flip(mut f.v) }
+            }
+        }
+    }
+}

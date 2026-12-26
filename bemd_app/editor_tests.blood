@@ -2828,3 +2828,294 @@ test "lo que otro programa cambia en la carpeta sale solo, sin tocar lo desplega
         Platform.close()
     }
 }
+
+// ---- Revisar cambios externos ----
+
+const REVIEWED: str = "uno\n\ndos\n\ntres\n\ncuatro\n\ncinco\n"
+
+/// Una sesión con `REVIEWED` abierto y un ` mío` al final de «cinco».
+priv fn reviewing(file: str) -> Session needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    put(file, REVIEWED)?
+    let s = Session.new(REVIEWED, .Some(file.clone()), .None)
+    s.editor.render()
+    s.editor.selection = bemd_core.Selection.at(REVIEWED.len() - 1)
+    push(mut s, EV_TEXT, 0, 0, " mío")
+    s.editor.render()
+    s
+}
+
+/// Como el teclado de verdad: la tecla y después su letra.
+priv fn press_letter(mut s: Session, key: u32, text: str, mods: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    push(mut s, EV_KEY, key, mods, "")
+    push(mut s, EV_TEXT, 0, 0, text)
+    s.editor.render()
+}
+
+/// Pulsa un texto de la revisión: el primero que diga eso.
+priv fn click_diff(mut s: Session, text: str, clicks: u32) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Env, std.os.Libc, std.test.Asserts } {
+    s.editor.render()
+    let (x, y) = label_center(s.editor.view.diff.paint, text)
+    assert x > 0.0
+    s.handle(Event { kind: EV_MOUSE_DOWN, x, y, clicks })
+    s.handle(Event { kind: EV_MOUSE_UP, x, y, clicks })
+    s.editor.render()
+}
+
+test "Alt+V revisa los cambios del disco: aceptar uno, deshacerlo, rechazar otro y aceptar todo" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("revisar", 1200, 800, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let s = reviewing(file)?
+        let mine = "uno\n\ndos\n\ntres\n\ncuatro\n\ncinco mío\n"
+        let disk = "UNO\n\ndos\n\nTRES\n\ncuatro\n\ncinco\n"
+        outside(mut s, file, disk)?
+        assert s.tracker.state == .Conflict
+        assert s.editor.view.chrome.notice == "Cambios externos: Alt+V revisar · Alt+M mío · Alt+D disco"
+
+        push(mut s, EV_KEY, 'v', MOD_ALT, "")
+        s.editor.render()
+        assert s.editor.view.diff_open() && s.editor.view.hunks.len() == 3 && content(s) == mine
+
+        // Aceptar aplica solo ese bloque, y se puede deshacer y rehacer sin salir.
+        press_letter(mut s, 'a', "a", 0)
+        assert content(s) == mine.replace("uno", "UNO") && s.editor.view.hunks.len() == 2
+        push(mut s, EV_KEY, 'z', MOD_CTRL, "")
+        assert content(s) == mine && s.editor.view.hunks.len() == 3 && s.editor.view.diff_open()
+        push(mut s, EV_KEY, 'z', MOD_CTRL | MOD_SHIFT, "")
+        assert content(s) == mine.replace("uno", "UNO") && s.editor.view.hunks.len() == 2
+
+        // Rechazar no toca el texto: el bloque deja de estar pendiente. Un doble clic cuenta una vez.
+        click_diff(mut s, "Rechazar", 1)
+        assert content(s) == mine.replace("uno", "UNO") && s.editor.view.hunks.len() == 1
+        click_diff(mut s, "Rechazar", 2)
+        assert s.editor.view.hunks.len() == 1 && holds(file, disk)?
+
+        // Aceptar todo es todo lo del disco, también lo rechazado, en una edición.
+        click_diff(mut s, "Aceptar todo", 1)
+        assert !s.editor.view.diff_open() && content(s) == disk
+        assert !s.editor.unsaved() && s.tracker.state == .Synced && s.editor.view.chrome.notice.is_empty()
+        push(mut s, EV_KEY, 'z', MOD_CTRL, "")
+        assert content(s) == mine.replace("uno", "UNO") && s.editor.unsaved()
+        Platform.close()
+    }
+}
+
+test "al acabar la revisión, el archivo queda como el disco o se conserva lo rechazado" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("revisar", 1200, 800, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let disk = "UNO\n\ndos\n\ntres\n\ncuatro\n\ncinco\n"
+
+        // Todos aceptados, uno a uno y con las flechas: igual que el disco, sin cambios que guardar.
+        let s = reviewing(file)?
+        outside(mut s, file, disk)?
+        push(mut s, EV_KEY, 'v', MOD_ALT, "")
+        push(mut s, EV_KEY, KEY_DOWN, 0, "")
+        assert s.editor.view.diff_selected() == 1
+        // La tecla apretada no se lleva dos bloques.
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        push(mut s, EV_KEY, KEY_ENTER, MOD_REPEAT, "")
+        assert content(s) == REVIEWED && s.editor.view.hunks.len() == 1
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        push(mut s, EV_KEY, KEY_ENTER, MOD_REPEAT, "")
+        assert content(s) == disk && !s.editor.view.diff_open()
+        assert !s.editor.unsaved() && s.tracker.state == .Synced && s.editor.view.chrome.notice.is_empty()
+        push(mut s, EV_KEY, 'v', MOD_ALT, "")
+        assert !s.editor.view.diff_open() && s.editor.view.chrome.notice == "Sin diferencias respecto al disco"
+
+        // Con uno rechazado se conserva lo de aquí, y la letra que cierra no se escribe.
+        s = reviewing(file)?
+        outside(mut s, file, disk)?
+        push(mut s, EV_KEY, 'v', MOD_ALT, "")
+        press_letter(mut s, 'a', "a", 0)
+        press_letter(mut s, 'r', "r", 0)
+        press_letter(mut s, 'r', "r", MOD_REPEAT)
+        let mixed = disk.replace("cinco", "cinco mío")
+        assert !s.editor.view.diff_open() && content(s) == mixed
+        assert s.editor.unsaved() && s.tracker.state == .Synced && holds(file, disk)?
+        press_letter(mut s, 'r', "r", 0)
+        assert content(s) == disk.replace("cinco", "cinco míor")
+        push(mut s, EV_KEY, KEY_BACKSPACE, 0, "")
+        push(mut s, EV_KEY, 's', MOD_CTRL, "")
+        assert holds(file, mixed)?
+
+        // Rechazar todo es «conservar lo mío»; Esc y un clic fuera dejan el conflicto sin resolver.
+        s = reviewing(file)?
+        let mine = content(s)
+        outside(mut s, file, disk)?
+        for outside_click in [false, true] {
+            push(mut s, EV_KEY, 'v', MOD_ALT, "")
+            s.editor.render()
+            assert s.editor.view.diff_open()
+            if outside_click { s.handle(Event { kind: EV_MOUSE_DOWN, x: 3.0, y: 400.0, clicks: 1 }) } else { push(mut s, EV_KEY, KEY_ESCAPE, 0, "") }
+            assert !s.editor.view.diff_open() && s.tracker.state == .Conflict && content(s) == mine
+        }
+        push(mut s, EV_KEY, 'v', MOD_ALT, "")
+        click_diff(mut s, "Rechazar todo", 1)
+        assert !s.editor.view.diff_open() && s.tracker.state == .Synced && content(s) == mine && s.editor.unsaved()
+        Platform.close()
+    }
+}
+
+test "la revisión se queda con el teclado y el ratón, y sigue al disco" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("revisar", 1200, 800, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        let s = reviewing(file)?
+        let mine = content(s)
+        s.tracker.autosave_enabled = true
+        // Desde la paleta de comandos, y sin conflicto: lo editado aquí también es una diferencia.
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        push(mut s, EV_TEXT, 0, 0, ">revisar")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        push(mut s, EV_KEY, KEY_ENTER, MOD_REPEAT, "")
+        assert s.editor.view.diff_open() && s.editor.view.hunks.len() == 1 && content(s) == mine
+        // El autoguardado no pisa lo que se revisa, ni deja el bucle girando.
+        let later = std.perf.now_ns() + 3_600_000_000_000
+        s.tick(later)
+        s.tick(later)
+        assert s.timeout_ms(later) == -1 && holds(file, REVIEWED)?
+
+        for (key, mods) in [(KEY_BACKSPACE, 0u32), ('d', MOD_ALT), ('m', MOD_ALT), ('s', MOD_CTRL), ('n', MOD_CTRL), ('t', MOD_CTRL), ('b', MOD_CTRL)] { push(mut s, EV_KEY, key, mods, "") }
+        push(mut s, EV_TEXT, 0, 0, "nada")
+        s.handle(Event { kind: EV_MOUSE_DOWN, x: 600.0, y: 400.0, clicks: 1 })
+        s.handle(Event { kind: EV_WHEEL, y: -3.0 })
+        s.editor.render()
+        assert s.editor.view.diff_open()
+        assert content(s) == mine
+        assert holds(file, REVIEWED)? && s.editor.path.is_some()
+
+        // Otro cambio en el disco, a media revisión, empieza otra vez.
+        outside(mut s, file, REVIEWED.replace("uno", "UNO").replace("tres", "TRES"))?
+        s.editor.render()
+        assert s.editor.view.diff_open() && s.editor.view.hunks.len() == 3 && content(s) == mine
+        // La ayuda va encima, y cerrar avisa a la vista.
+        push(mut s, EV_KEY, KEY_F1, 0, "")
+        push(mut s, EV_KEY, 'a', 0, "")
+        assert s.editor.view.help.open && content(s) == mine
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        assert !s.editor.view.help.open && s.editor.view.diff_open()
+        push(mut s, EV_KEY, 'q', MOD_CTRL, "")
+        assert !s.editor.quit && !s.editor.view.diff_open() && s.editor.hinting
+
+        // Si el disco pasa a decir lo mismo que aquí, no queda nada que revisar.
+        push(mut s, EV_KEY, 'v', MOD_ALT, "")
+        assert s.editor.view.diff_open()
+        outside(mut s, file, mine)?
+        assert !s.editor.view.diff_open() && !s.editor.unsaved() && s.tracker.state == .Synced
+
+        // Sin archivo no hay con qué comparar.
+        let blank = Session.new("texto", .None, .None)
+        push(mut blank, EV_KEY, 'v', MOD_ALT, "")
+        assert !blank.editor.view.diff_open() && blank.editor.hinting
+        Platform.close()
+    }
+}
+
+/// Lo más arriba que un clic cae en `needle` o después: su sitio en pantalla, o el de lo que siga si no se ve.
+priv fn top_of(mut e: Editor, needle: str) -> f32 needs { Platform, bemd_render.Shaper } {
+    let at = text_of(e).find(needle) ?? std.u64.MAX
+    for y in 0..e.view.height.to_u64() {
+        if e.view.locate(e.doc, e.view.width / 2.0, y.to_f32()) >= at { return y.to_f32() }
+    }
+    e.view.height
+}
+
+/// Pulsa la cabecera plegable del bloque que empieza por `needle`, más abajo del margen que tiene encima.
+priv fn click_fold(mut e: Editor, needle: str) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    let y = top_of(mut e, needle) + 20.0
+    click(mut e, e.view.width / 2.0, y, 1)
+}
+
+test "un callout con - empieza plegado, y pulsar su cabecera lo despliega y lo vuelve a plegar" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("callout", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        for mode in [bemd_render.ViewMode.Live, .Read] {
+            let marked = "Hola|\n\n> [!NOTE]-\n> Uno\n> dos\n\nFin"
+            let e = load_marked(marked)
+            e.set_mode(mode)
+            e.render()
+            let closed = top_of(mut e, "Fin")
+            click_fold(mut e, "> [!NOTE]")
+            let open = top_of(mut e, "Fin")
+            assert open > closed + 40.0
+            click_fold(mut e, "> [!NOTE]")
+            assert top_of(mut e, "Fin") == closed
+            // Ni mueve el cursor ni toca el archivo.
+            assert show_marked(e) == marked && !e.unsaved()
+
+            // Llevar ahí el cursor lo enseña, y sacarlo lo recoge.
+            e.selection = bemd_core.Selection.at((text_of(e).find("dos") ?? 0) + 1)
+            e.render()
+            assert top_of(mut e, "Fin") >= open
+            e.selection = bemd_core.Selection.at(0)
+            e.render()
+            assert top_of(mut e, "Fin") == closed
+        }
+        Platform.close()
+    }
+}
+
+test "un details empieza plegado, y pulsar su cabecera lo despliega y lo vuelve a plegar" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("details", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        for mode in [bemd_render.ViewMode.Live, .Read] {
+            // Bloques: «Hola», la apertura, «Cuerpo», el cierre y «Fin».
+            let marked = "Hola|\n\n<details><summary>Resumen\n\nCuerpo\n\n</details>\n\nFin"
+            for text in [marked, marked.replace("Resumen", "Resumen</summary>")] {
+                let e = load_marked(text)
+                e.set_mode(mode)
+                e.render()
+                let closed = top_of(mut e, "Fin")
+                let head = top_of(mut e, "<details>")
+                assert top_of(mut e, "Cuerpo") == top_of(mut e, "Fin")
+                click_fold(mut e, "<details>")
+                assert top_of(mut e, "<details>") == head
+                assert top_of(mut e, "Cuerpo") > head && top_of(mut e, "Fin") > closed + 30.0
+                click_fold(mut e, "<details>")
+                assert top_of(mut e, "Fin") == closed
+                assert show_marked(e) == text && !e.unsaved()
+            }
+        }
+        Platform.close()
+    }
+}
+
+/// Las imágenes de la última lista de dibujo.
+priv fn drawn_images(e: Editor) -> u64 {
+    let n: u64 = 0
+    for d in e.view.draws { if d.page >= bemd_render.IMAGE_PAGE { n += 1 } }
+    n
+}
+
+test "una imagen local se detecta y se dibuja, sea cual sea su extensión" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("formatos", 1100, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (png, svg) = (std.sys.Fs.read(H1_PNG)?, std.sys.Fs.read("assets/bemd.svg")?)
+        let (jpeg, webp) = (unhex(JPEG_2X2)?, unhex(WEBP_2X2)?)
+        for name in ["a.png", "a.PNG"] { std.sys.Fs.write(dir.join(name)?, png)? }
+        for name in ["b.jpg", "b.jpeg", "b.JPG"] { std.sys.Fs.write(dir.join(name)?, jpeg)? }
+        for name in ["c.webp", "c.WebP"] { std.sys.Fs.write(dir.join(name)?, webp)? }
+        for name in ["d.svg", "d.SVG"] { std.sys.Fs.write(dir.join(name)?, svg)? }
+        let icon = load_marked("![icono](assets/bemd.svg)\n\nFin|")
+        icon.render()
+        assert drawn_images(icon) == 1
+        for name in ["a.png", "a.PNG", "b.jpg", "b.jpeg", "b.JPG", "c.webp", "c.WebP", "d.svg", "d.SVG"] {
+            let e = load_marked("![icono]($name)\n\nFin|")
+            e.render()
+            assert drawn_images(e) == 0
+            e.set_path(dir.join("nota.md")?)
+            e.render()
+            assert drawn_images(e) == 1
+        }
+        Platform.close()
+    }
+}

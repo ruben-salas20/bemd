@@ -98,7 +98,8 @@ pub fn DiffPanel.move_selection(mut p: DiffPanel, delta: i32, count: u64) {
 
 /// Un clic fuera del panel lo cierra, como en la ayuda. Usa las medidas del último `update`.
 pub fn DiffPanel.hit(p: DiffPanel, x: f32, y: f32) -> DiffAction {
-    if !p.open { return .None }
+    // Recién abierto aún no se ha dibujado: no hay nada que pulsar, ni un fuera.
+    if !p.open || p.area.w <= 0.0 { return .None }
     if !contains(p.area, x, y) || contains(p.esc, x, y) { return .Close }
     if contains(p.accept_all, x, y) { return .AcceptAll }
     if contains(p.reject_all, x, y) { return .RejectAll }
