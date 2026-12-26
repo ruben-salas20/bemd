@@ -75,5 +75,15 @@ if [[ -n $child ]]; then
     kill -0 "$child" 2>/dev/null; check "y se cierra" 1 $?
 fi
 
+# Sin sesión gráfica, la ventana no se abre y quien llamó se entera. Con los controladores de una sesión fijados,
+# SDL no prueba a pintar directamente sobre la tarjeta gráfica.
+mark="sin-pantalla-$$"
+env -u WAYLAND_DISPLAY -u DISPLAY -u XDG_RUNTIME_DIR SDL_VIDEO_DRIVER=wayland,x11 \
+    timeout 10 "$bemd" show -t "$mark" "# hola" >"$work/out" 2>"$work/err"
+check "sin sesión gráfica, falla" 1 $?
+grep -q 'no pude abrir la ventana' "$work/err"; check "y dice por qué en stderr" 0 $?
+check "sin escribir en la salida" "" "$(cat "$work/out")"
+pgrep -f -- "show -t $mark" >/dev/null; check "y no deja ningún proceso" 1 $?
+
 cmp -s "$state" "$work/state.before"; check "state.toml sigue igual" 0 $?
 exit $failed

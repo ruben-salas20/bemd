@@ -125,10 +125,14 @@ int32_t bp_stdin_is_tty(void);
 /* Lee hasta cap bytes de la entrada estándar y devuelve cuántos: 0 al acabar, < 0 si falla. Puede dar menos de los
  * que quedan: hay que repetir hasta el 0. */
 int64_t bp_read_stdin_chunk(uint8_t *buf, size_t cap);
-/* Sigue en un proceso nuevo, sin terminal ni entrada o salida estándar, y termina el actual con código 0.
- * Solo vuelve en el nuevo, con 0; si falla, sigue en el de siempre con -1 y bp_error dice por qué.
+/* Sigue en un proceso nuevo, en otra sesión y sin entrada estándar. El actual espera a bp_detach_ready y termina:
+ * con 0 si llega, con 1 si el nuevo muere antes. Solo vuelve en el nuevo, con 0; si falla, sigue en el de siempre
+ * con -1 y bp_error dice por qué.
  * Va antes de bp_open: ni la conexión con la pantalla ni los hilos pasan bien al proceso nuevo. */
 int32_t bp_detach(void);
+/* Con la ventana abierta: suelta la salida y los errores heredados y deja terminar a quien llamó. Sin bp_detach
+ * antes no hace nada. */
+void bp_detach_ready(void);
 
 /* 0 si todo fue bien; si no, bp_error() explica el motivo. */
 int32_t bp_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, float scale, uint32_t flags);

@@ -10,6 +10,7 @@
 #include <pango/pangocairo.h>
 #include <poll.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h> /* jpeglib.h lo necesita y no lo incluye */
 #include <string.h>
 #include <sys/eventfd.h>
@@ -189,24 +190,68 @@ int64_t bp_read_stdin_chunk(uint8_t *buf, size_t cap) {
     return n < 0 ? fail("entrada estándar", strerror(errno)) : (int64_t)n;
 }
 
+/* Por aquí avisa el proceso nuevo a quien espera en bp_detach. Va fuera de `g`, que bp_open pone a cero. */
+static int ready_pipe = -1;
+
 int32_t bp_detach(void) {
     if (g.window) return fail("segundo plano", "la ventana ya está abierta");
     /* Antes de fork: si no se puede abrir, quien llamó aún está a tiempo de saberlo. */
     int null = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (null < 0) return fail("/dev/null", strerror(errno));
-    pid_t child = fork();
-    if (child < 0) {
+    int fds[2];
+    if (pipe(fds) < 0) {
         int why = errno;
         close(null);
+        return fail("pipe", strerror(why));
+    }
+    /* Por encima de stderr: si quien llamó cerró alguno de los tres, la tubería ocuparía su sitio. */
+    int from = fcntl(fds[0], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    int to = fcntl(fds[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    int why = errno;
+    close(fds[0]);
+    close(fds[1]);
+    pid_t child = from < 0 || to < 0 ? -1 : fork();
+    if (child < 0) {
+        if (from >= 0 && to >= 0) why = errno;
+        close(null);
+        if (from >= 0) close(from);
+        if (to >= 0) close(to);
         return fail("fork", strerror(why));
     }
-    /* `exit` escribiría otra vez lo que quede en los búferes de stdio, que el hijo también tiene. */
-    if (child > 0) _exit(0);
+    if (child > 0) {
+        close(to);
+        /* Si el hijo muere sin avisar, la tubería se cierra y la lectura da 0. */
+        char ok = 0;
+        ssize_t n;
+        do n = read(from, &ok, 1);
+        while (n < 0 && errno == EINTR);
+        /* `exit` escribiría otra vez lo que quede en los búferes de stdio, que el hijo también tiene. */
+        _exit(n == 1 && ok == 'O' ? 0 : 1);
+    }
+    close(from);
+    ready_pipe = to;
     setsid();
-    /* Con una tubería heredada, quien llamó esperaría a que se cerrase la ventana. */
-    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) dup2(null, fd);
+    /* La salida y los errores siguen hasta bp_detach_ready: si la ventana no se abre, el motivo tiene que llegar. */
+    dup2(null, STDIN_FILENO);
     if (null > STDERR_FILENO) close(null);
     return 0;
+}
+
+void bp_detach_ready(void) {
+    if (ready_pipe < 0) return;
+    /* Antes de avisar. Con una tubería heredada, quien llamó esperaría a que se cerrase la ventana. */
+    int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (null >= 0) {
+        dup2(null, STDOUT_FILENO);
+        dup2(null, STDERR_FILENO);
+        if (null > STDERR_FILENO) close(null);
+    }
+    /* Si quien llamó ya no está, escribir no puede matar a este proceso. */
+    void (*before)(int) = signal(SIGPIPE, SIG_IGN);
+    while (write(ready_pipe, "O", 1) < 0 && errno == EINTR) {}
+    signal(SIGPIPE, before);
+    close(ready_pipe);
+    ready_pipe = -1;
 }
 
 /* ---- ventana ---- */
@@ -440,8 +485,9 @@ static bool translate(const SDL_Event *e, BpEvent *out) {
         out->key = key_from_sdl(e->key.key);
         out->mods = mods_from_sdl(e->key.mod);
         out->repeat = e->key.repeat;
-        /* Lo que escribe llega por TEXT_INPUT; aquí solo teclas de control y atajos. */
-        if (!out->key || (out->key < 0x100 && !(out->mods & (BP_CTRL | BP_ALT)))) return false;
+        /* Lo que escribe llega por TEXT_INPUT; aquí solo teclas de control y atajos. El espacio llega por los dos
+         * lados: TEXT_INPUT no dice si iba con Shift. */
+        if (!out->key || (out->key < 0x100 && out->key != ' ' && !(out->mods & (BP_CTRL | BP_ALT)))) return false;
         out->kind = BP_EV_KEY;
         return true;
     case SDL_EVENT_TEXT_INPUT:

@@ -77,8 +77,11 @@ pub const MOD_REPEAT: u32 = 8
 pub extern service Platform {
     fn stdin_is_tty() -> i32 = "bp_stdin_is_tty"
     fn read_stdin_chunk(mut out: [u8]) -> i64 = "bp_read_stdin_chunk"
-    /// Antes de `open`. El proceso que llama termina aquí con código 0, y sigue otro.
+    /// Antes de `open`. Sigue otro proceso; el que llama espera a `detach_ready` y termina con 0, o con 1 si el
+    /// nuevo muere antes.
     fn detach() -> i32 = "bp_detach"
+    /// Con la ventana abierta: suelta la salida del que llamó y lo deja terminar. Sin `detach` antes no hace nada.
+    fn detach_ready() = "bp_detach_ready"
     fn open(title: [u8], w: i32, h: i32, scale: f32, flags: u32) -> i32 = "bp_open"
     fn close() = "bp_close"
     fn error(mut out: [u8]) -> u32 = "bp_error"

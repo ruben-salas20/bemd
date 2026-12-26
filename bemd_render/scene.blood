@@ -128,10 +128,12 @@ pub struct Group {
     priv cover: Cover
     /// El `-` o el `+` de un callout.
     priv sign: Option<bool>
+    /// El título propio de un callout, tal como se lee; vacío si lleva el de su tipo.
+    priv title: std.bytes.Bytes
 }
 
 priv fn Group.new() -> Group {
-    Group { kind: .Blank, leaves: [Leaf.new()], stale: true, height: 0, rows: Heights.new(), note: false, tones: [], tables: [], cover: .Shown, sign: .None }
+    Group { kind: .Blank, leaves: [Leaf.new()], stale: true, height: 0, rows: Heights.new(), note: false, tones: [], tables: [], cover: .Shown, sign: .None, title: std.bytes.Bytes.new() }
 }
 
 /// Hoja que contiene `offset`, contado desde el principio del bloque.
@@ -212,6 +214,8 @@ pub struct View {
     /// Altura en pantalla a la que dejar el cursor en el próximo fotograma.
     priv pin: Option<f32>
     priv follow: bool
+    /// Se pidió ir al final y aún no se ha dibujado.
+    priv to_end: bool
     /// Se desplazó después de mover el cursor: soltar el botón del ratón no vuelve a él.
     priv roamed: bool
     priv selection: bemd_core.Selection
@@ -395,7 +399,7 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
     View {
         width, height, scale, ui_scale: scale, zoom: 1.0, body: 1.0, pal: DARK, zen: false, fx: BloodFx.new(), blood_fx: true, ephemeral: false
         cost: StageCost {}, scroll: 0.0, placed: 0.0, content: 0.0, downward: true, scrolling: false
-        pin: .None, follow: true, roamed: false, groups: [], stale: true, blocks: Heights.new(), restack: true
+        pin: .None, follow: true, to_end: false, roamed: false, groups: [], stale: true, blocks: Heights.new(), restack: true
         selection: bemd_core.Selection.at(0), lit_from: 0, lit_to: 0, held: false, focus: .None, edited: false
         pane_x: 0.0, pane_width: width, column: column(width, scale), raw: false, view_mode: .Live, twin: Pane.raw(), over_twin: false, anchor: .None
         atlas: Atlas.new(strip_width(scale, scale)), active: .None, goal_x: .None
@@ -1019,14 +1023,24 @@ priv fn View.replace_leaves(mut v: View, index: u64, at: u64, removed: u64, adde
 
 /// La vista se queda donde la deje esto, aunque el cursor no se vea, hasta `reveal_caret` o una edición.
 pub fn View.scroll_by(mut v: View, dy: f32) {
+    v.to_end = false
     v.scroll += dy
     v.follow = false
     v.roamed = true
     if dy != 0.0 { v.downward = dy > 0.0 }
 }
 
+/// Salta al principio o al final del documento; como `scroll_by`, sin mover el cursor.
+pub fn View.scroll_to_edge(mut v: View, end: bool) {
+    let (first, last) = frame_of(v).scroll_range(v.content)
+    v.scroll_by((if end { last } else { first }) - v.scroll)
+    // El final se conoce del todo al componer lo que hay allí: ver `render`.
+    v.to_end = end
+}
+
 /// Se movió el cursor sin editar.
 pub fn View.reveal_caret(mut v: View, keep_goal: bool) {
+    v.to_end = false
     v.follow = true
     v.roamed = false
     if !keep_goal { v.goal_x = .None }
@@ -1102,24 +1116,30 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     // Lo que se pidió expresamente manda sobre dejar quieta la línea del cursor.
     if pin.is_some() { line = pin }
     let anchor = v.anchor
-    let steady = line.is_some() || anchor.is_some()
+    let steady = line.is_some() || anchor.is_some() || v.to_end
     v.compose_active(d, pos.index, leaf, start, caret - start, composing)
 
     let t0 = std.perf.now_ns()
     place(mut v, line)
     let spent = v.cost
+    let measured = v.content
     v.draw_window(d)
     // Tras cambiar de modo o de tamaño, lo visible se acaba de medir y puede haber movido el sitio
     // que había que conservar.
-    for _ in 0..3 {
+    // Al saltar al final, cada vuelta puede asomar por arriba una línea más, y medir menos de lo previsto.
+    let tries: u64 = if v.to_end { 64 } else { 3 }
+    for _ in 0..tries {
         let drawn = v.placed
         if !steady { break }
         v.anchor = anchor
         place(mut v, line)
-        if v.placed == drawn { break }
+        // Yendo al final no basta con que cuadre la posición: si cambió el alto, puede asomar algo sin componer.
+        if v.placed == drawn && (!v.to_end || v.content == measured) { break }
+        measured = v.content
         v.draw_window(d)
     }
     v.centered = false
+    v.to_end = false
     if v.blood_fx { v.fx.emit(v.width, frame_of(v).top.h, v.ui_scale, pal, mut v.draws) }
     Painter.draw(v.draws, pal.vacio)
     let nested = v.cost.style_ns + v.cost.shape_ns + v.cost.paint_ns + v.cost.upload_ns
@@ -1390,7 +1410,10 @@ priv fn View.visible_text(mut v: View, d: bemd_core.Document, group: u64, index:
         footnotes(v.text, v.spans, mut v.notes)
         mark_footnotes(v.notes, mut v.spans)
         v.fragments.read(v.text, v.spans)
-        if part.first && kind is .Callout { .. } { v.fragments.add_callout_tag(v.text) }
+        if part.first && kind is .Callout { .. } {
+            v.fragments.add_callout_tag(v.text)
+            v.fragments.callout_title_into(v.text, v.spans, mut v.groups[group].title)
+        }
         let (lo, hi) = if open && v.focus is .Some(f) { (f.lo.saturating_sub(part.prefix), f.hi.saturating_sub(part.prefix)) } else { (0u64, 0u64) }
         let lines = TextMap { shown: v.text.len(), cuts: std.mem.take(mut v.line_cuts) }
         v.fragments.reveal(lines, open, lo, hi)
@@ -1486,7 +1509,15 @@ pub fn View.plain_text(mut v: View, d: bemd_core.Document, from: u64, to: u64) -
                 }
             }
             // Tampoco lo es la línea de un callout en la que va dibujada su cabecera.
-            if v.fragments.callout_header_hidden() { a = std.num.max(a, 1) }
+            if v.fragments.callout_header_hidden() {
+                a = std.num.max(a, 1)
+                // El título propio no está en el texto compuesto, pero se lee en la cabecera.
+                if from <= block && !v.groups[group].title.is_empty() {
+                    if out.len() > 0 { out.push_bytes("\n\n") }
+                    out.push_bytes(v.groups[group].title.view_of())
+                    last = group
+                }
+            }
             if a >= b { continue }
             if out.len() > 0 {
                 if group != last {
@@ -1608,6 +1639,7 @@ priv fn place(mut v: View, line: Option<f32>) {
     v.anchor = .None
     v.content = content_height(v)
     let (first, last) = frame.scroll_range(v.content)
+    if v.to_end { v.scroll = last }
     v.scroll = std.f32.round(std.num.clamp(v.scroll, first, last))
     v.placed = v.scroll
 }
@@ -1936,23 +1968,45 @@ priv fn View.emit_callout_header(mut v: View, group: u64, tone: bemd_core.Callou
     let pal = v.pal
     let k = v.scale
     let color = pal.callout_color(tone)
-    let name = callout_title(tone)
-    let at: u64 = 0
-    while at < v.titles.len() && v.titles[at].text != name { at += 1 }
-    if at == v.titles.len() {
-        v.titles.push(new_label(Para { font: SANS, size: 13.0, line: 20.0, color, flags: BOLD, spacing: 0.9 }))
-        set_label(mut v.titles[at], name)
-    }
+    let at = callout_label(mut v, group, tone, color)
     if !paint_label(mut v.titles[at], mut v.atlas, mut v.cost, k) { return false }
     let line = std.f32.round(block_style(.Callout { tone }, pal).para.line * k)
     let side = std.f32.round(16.0 * k)
     emit_callout_icon(tone, x - 26.0 * k, y + (line - side) / 2.0, side, color, pal, mut v.draws)
     if v.titles[at].strip is .Some(s) {
         let pad = std.f32.round(PAD * k)
-        v.push_strip(s, x - pad, y + std.f32.round((line - s.h.to_f32()) / 2.0))
-        emit_callout_chevron(mut v, group, x + s.w.to_f32() - 2.0 * pad, y + std.f32.round(line / 2.0), color)
+        // Un título más largo que la columna se corta en su borde.
+        let w = std.num.min(s.w.to_f32(), v.left() + v.column - (x - pad))
+        v.push_strip(Strip { w: w.to_u32(), ..s }, x - pad, y + std.f32.round((line - s.h.to_f32()) / 2.0))
+        emit_callout_chevron(mut v, group, x + w - 2.0 * pad, y + std.f32.round(line / 2.0), color)
     }
     true
+}
+
+/// La etiqueta con el nombre de ese callout, en `v.titles`: la de su tipo o la de su título propio.
+priv fn callout_label(mut v: View, group: u64, tone: bemd_core.CalloutTone, color: u32) -> u64 {
+    let own = !v.groups[group].title.is_empty()
+    let name: [u8] = if own { v.groups[group].title.view_of() } else { callout_title(tone) }
+    for i in 0..v.titles.len() {
+        let text: [u8] = v.titles[i].text
+        if v.titles[i].para.color == color && std.slice.eq(text, name) { return i }
+    }
+    // Los títulos que ya no están dejan su sitio en el atlas.
+    let kept: Vec<Label> = []
+    while v.titles.try_pop() is .Some(l) {
+        let text: [u8] = l.text
+        let used = false
+        for g in v.groups { if std.slice.eq(g.title.view_of(), text) { used = true } }
+        for t in [bemd_core.CalloutTone.Note, .Tip, .Important, .Warning, .Caution] { if l.text == callout_title(t) { used = true } }
+        if used { kept.push(l) } else if l.strip is .Some(strip) { v.atlas.release(strip) }
+    }
+    v.titles = kept
+    // La separación entre letras es la de las mayúsculas del nombre del tipo.
+    let spacing: f32 = if own { 0.0 } else { 0.9 }
+    let l = new_label(Para { font: SANS, size: 13.0, line: 20.0, color, flags: BOLD, spacing })
+    set_label(mut l, if own { v.groups[group].title.view_of() } else { callout_title(tone) })
+    v.titles.push(l)
+    v.titles.len() - 1
 }
 
 /// Falso si faltó sitio en el atlas para las cifras de una lista numerada o la cabecera de un callout.
@@ -2212,7 +2266,8 @@ priv fn paint_label(mut l: Label, mut atlas: Atlas, mut cost: StageCost, scale: 
         let e = Shaper.shape(SLOT_LABEL, l.text, [], l.para.scaled(scale, 0.0))
         cost.shape_ns += std.perf.now_ns() - t0
         let pad = std.f32.round(PAD * scale)
-        let .Some(s) = atlas.alloc(e.width + pad.to_u32() * 2, e.height) else { return false }
+        // Más ancha que el atlas no cabría nunca.
+        let .Some(s) = atlas.alloc(std.num.min(e.width + pad.to_u32() * 2, atlas.width), e.height) else { return false }
         paint_strip(s, pad, mut cost)
         l.strip = .Some(s)
     }

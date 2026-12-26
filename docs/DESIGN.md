@@ -237,6 +237,13 @@ Tampoco cambian los márgenes de la página.
 | **Lectura** | `Ctrl+E` alterna | Sin cursor ni marcadores |
 | **Doble** | `Ctrl+Shift+E` alterna | Markdown crudo a la izquierda, resultado a la derecha |
 
+En Lectura no hay cursor, así que el teclado desplaza la página desde la primera pulsación:
+
+- `↓` y `↑` mueven 60 píxeles lógicos. `Espacio`, `Shift+Espacio`, `AvPág` y `RePág`, el 85 % del alto de la ventana.
+- `Inicio` y `Fin` van al principio y al final del documento.
+- Con `Shift`, `Ctrl` o `Alt`, salvo `Shift+Espacio`, las teclas siguen moviendo el cursor y seleccionando.
+- Con la búsqueda, una paleta, la ayuda, la revisión o un menú abiertos, las teclas son suyas.
+
 En Doble, la izquierda enseña todos los bytes del archivo en letra monoespaciada y los resalta con los colores del tema. No dibuja cajas ni tarjetas, y no pliega nada.
 
 ### 3.2 Qué se revela en la vista viva
@@ -269,6 +276,7 @@ En Doble, la izquierda enseña todos los bytes del archivo en letra monoespaciad
 - **Casillas:** un clic alterna `[ ]` y `[x]` como una edición normal que se puede deshacer.
 - **Tareas:** `- [ ] ` no se ve nunca en la vista viva, tampoco con el cursor en su línea. `Retroceso` al principio del texto borra la marca entera.
 - **Callouts:** la línea `[!NOTE]` se ve como icono y etiqueta. Con el cursor en ella se ve el Markdown y se puede editar. Al copiar en Lectura, la etiqueta no se incluye.
+  - Puede llevar un título propio, como en Obsidian: `> [!TIP] Título` o `> [!NOTE]- Título`. Sustituye al nombre del tipo y se ve tal como está escrito, sin sus marcas de Markdown. Al copiar en Lectura, sí se incluye.
 - **Plegar:** un clic en la cabecera de un callout o de un `<details>` lo pliega o lo despliega. No toca el archivo ni mueve el cursor.
   - Empiezan plegados `> [!NOTE]-` y `<details>` sin `open`. Los demás, desplegados. Un callout sin texto debajo no se pliega.
   - Lo que se elige se recuerda hasta abrir otro archivo.
@@ -346,7 +354,8 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
   - Si el archivo ya no está o no es UTF-8, se abre la muestra. Si falta la carpeta, se usa la del archivo.
 - **Borradores (`bemd show` y `bemd -`):** un texto sin archivo, que llega por la entrada estándar o como argumento.
   - Primero se lee y se comprueba todo, y después `bp_detach` pasa a segundo plano. Quien llama sabe así si el texto valía.
-  - `bp_detach` va antes de `bp_open`: la conexión con la pantalla y los hilos no sobreviven a `fork` (la llamada que duplica un proceso). Suelta la entrada y la salida, para que nadie espere a que se cierren.
+  - `bp_detach` va antes de `bp_open`: la conexión con la pantalla y los hilos no sobreviven a `fork` (la llamada que duplica un proceso). El proceso que llama espera a que la ventana esté abierta: el nuevo le avisa por una tubería (`bp_detach_ready`). Si muere antes, quien llamó termina con `1` y ya ha visto el motivo en `stderr`.
+  - Al avisar, suelta la salida y los errores, para que nadie espere a que se cierren. La entrada la suelta nada más empezar.
   - De `state.toml` solo se usa `font_size`, y no se escribe nada mientras siga siendo un borrador. Al guardarlo como archivo, pasa a contar como los demás.
   - `Copiar` copia el Markdown entero, y lo copiado cuenta como a salvo: cerrar no pregunta.
   - Con `--stdout`, cerrar nunca pregunta: el texto vuelve a quien llamó. Por eso tampoco deja abrir otro documento en esa ventana.
@@ -688,7 +697,7 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | Editar dentro de un `<details>`, o crear y quitar bloques, vuelve a buscar los `<details>` en todos los bloques HTML. Teclear en un párrafo de fuera no | Sin plan |
 | En claro, sobre una coincidencia de búsqueda (`hallazgo`) pasan de 4.5:1 el cuerpo, los títulos y el código sin color. Un enlace se queda en 4.3, un marcador en 3.9 y `ceniza` en 3.7. En oscuro ocurre igual | Sin plan: depende del color elegido para `hallazgo` |
 | Lo copiado puede perderse al cerrar la ventana: en Wayland lo sirve el propio programa. En Omarchy lo conserva el historial del portapapeles | Sin plan |
-| `bemd show` sin `--wait` vuelve con `0` aunque luego no pueda abrir la ventana | Sin plan |
+| El título propio de un callout se ve en un solo estilo y en una línea: sin negrita ni código, sin enlaces que pulsar, y cortado si no cabe en la columna | Sin plan |
 | Un tema de Omarchy modificado a mano, sin cambiar de tema, no se nota hasta el próximo cambio | Sin plan |
 | Cada tecla pide memoria una o dos veces en Blood: el historial guarda lo tecleado. Editar, componer y pintar ya no piden | Sin plan |
 

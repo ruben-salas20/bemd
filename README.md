@@ -139,6 +139,16 @@ También puedes arrastrar un `.md` a la ventana.
 | **Doble** | `Ctrl+Shift+E` o `Ctrl+\` | Markdown a la izquierda y resultado a la derecha |
 | **Zen** | `F11` | Sin barras ni panel lateral. Se combina con los otros tres |
 
+En Lectura, el teclado desplaza la página como en un lector:
+
+| Tecla | Qué hace |
+|---|---|
+| `↓` / `↑` | Bajar / subir un poco |
+| `Espacio` / `Shift+Espacio` | Bajar / subir una pantalla. También `AvPág` / `RePág` |
+| `Inicio` / `Fin` | Ir al principio / al final del documento |
+
+Con `Shift` o `Ctrl`, las flechas, `Inicio` y `Fin` siguen moviendo el cursor y seleccionando.
+
 ## Borradores de agentes y tuberías
 
 `bemd show` enseña un Markdown que aún no es un archivo. No crea ninguno temporal ni cambia lo que `bemd` recuerda de tu sesión.
@@ -167,7 +177,7 @@ bemd show --stdout <borrador.md >revisado.md                           # espera 
 - **Al cerrar,** `bemd` pregunta si hay cambios sin copiar ni guardar. Con `--stdout` no pregunta: cerrar es devolver el texto.
 - **Tras `Copiar`,** pega antes de cerrar si tu escritorio no guarda un historial del portapapeles. En Linux, lo copiado puede irse con la ventana.
 - **Límites:** solo texto UTF-8, y 16 MB por la entrada estándar.
-- **Códigos de salida:** `0` si fue bien, `1` si no pudo leer el texto o abrir la ventana y `2` si no entiende las opciones. Sin `--wait`, un fallo al abrir la ventana no se nota: el comando ya volvió con `0`.
+- **Códigos de salida:** `0` si fue bien, `1` si no pudo leer el texto o abrir la ventana y `2` si no entiende las opciones. Sin `--wait`, el comando vuelve cuando la ventana ya está abierta.
 
 Para que un agente lo use, copia esto en su skill o en su `AGENTS.md`:
 

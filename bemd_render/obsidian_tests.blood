@@ -98,7 +98,7 @@ test "todos los tipos de callout, con retornos de carro, espacios o sin cuerpo" 
             assert composed(text, .Some(4)).0.starts_with("[!$tone]")
         }
     }
-    for text in ["", "x", "[!NOTE", "[!NOTE] x", "[NOTE]", "x\n[!NOTE]"] { assert callout_tag_len(text) == 0 }
+    for text in ["", "x", "[!NOTE", "[!NOTE]x", "[!NOTE]-x", "[NOTE]", "x\n[!NOTE]"] { assert callout_tag_len(text) == 0 }
     // El signo que lo pliega se oculta con el tipo, y se ve con él.
     for sign in ["-", "+"] {
         let text = "> [!NOTE]$sign\n> x"
@@ -145,4 +145,35 @@ test "el panel del código no crece con las líneas vacías que siguen a la vall
     }
     // Dentro sí crece.
     assert panel_height("```\nx\n\n```", 6) > height
+}
+
+/// El título propio de la cabecera que abre `leaf`, que llega sin el `> `.
+priv fn title_of(leaf: str) -> str {
+    let scanner = bemd_core.InlineScanner.new()
+    let piece: Vec<bemd_core.InlineSpan> = []
+    let spans: Vec<bemd_core.InlineSpan> = []
+    scan_leaf(.Callout(.Tip), mut scanner, leaf, mut piece, mut spans)
+    let f = Fragments.new()
+    f.read(leaf, spans)
+    f.add_callout_tag(leaf)
+    let out = std.bytes.Bytes.new()
+    f.callout_title_into(leaf, spans, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "el título propio de un callout se lee sin marcas y se oculta con su línea" {
+    for (leaf, title) in [
+        ("[!TIP] Prueba el botón `Copiar` arriba\nx", "Prueba el botón Copiar arriba"), ("[!NOTE]- Plegable por defecto\nx", "Plegable por defecto")
+        ("[!NOTE]+   **Muy** *ojo*, [aquí](https://a.b)  \r\nx", "Muy ojo, aquí"), ("[!NOTE] 2 \\* 3 y `**`", "2 * 3 y **"), ("[!NOTE] sin ** cerrar", "sin ** cerrar")
+        ("[!NOTE] -\nx", "-"), ("[!NOTE]\nx", ""), ("[!NOTE]-   \nx", ""),
+    ] { assert title_of(leaf) == title }
+
+    let text = "> [!TIP] Prueba el botón `Copiar` arriba\n> cuerpo"
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    for caret in 0..text.len() + 1 {
+        let (seen, map, hidden) = composed(text, .Some(caret))
+        assert hidden == (caret > end)
+        assert if hidden { seen == "\ncuerpo" } else { seen.starts_with("[!TIP] Prueba el botón ") && seen.ends_with("arriba\ncuerpo") }
+        check_map(text, seen, map)
+    }
 }

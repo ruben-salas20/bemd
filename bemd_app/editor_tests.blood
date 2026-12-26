@@ -635,8 +635,11 @@ test "en Lectura no se edita, pero se navega, se selecciona y se copia sin marca
         tap(mut e, KEY_HOME, MOD_CTRL)
         tap(mut e, KEY_RIGHT, MOD_SHIFT)
         assert e.selection == bemd_core.Selection { anchor: 0, head: 1 }
+        // Bajar desplaza la página, no el cursor; las flechas de los lados sí lo mueven.
         tap(mut e, KEY_DOWN, 0)
-        assert e.selection.head > 1 && e.selection.is_empty()
+        assert e.selection == bemd_core.Selection { anchor: 0, head: 1 }
+        tap(mut e, KEY_RIGHT, 0)
+        assert e.selection == bemd_core.Selection.at(1)
         tap(mut e, 'a', MOD_CTRL)
         assert copied(mut e) == "T\n\nuno dos y tres\n\ncuatro"
         tap(mut e, '+', MOD_CTRL)
@@ -3453,6 +3456,84 @@ test "una imagen local se detecta y se dibuja, sea cual sea su extensión" {
             e.render()
             assert drawn_images(e) == 1
         }
+        Platform.close()
+    }
+}
+
+test "en Lectura las flechas, las páginas, Inicio, Fin y el espacio desplazan desde la primera pulsación" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("leer", 1100, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        // Párrafos de varias líneas: la altura prevista de lo que aún no se ve no es la real.
+        let long = std.text.repeat("palabras que no caben en una sola línea ", 6)
+        let text = "# Uno\n\n${std.text.repeat("$long\n\nCorto.\n\n", 60)}El final."
+        for zen in [false, true] {
+            let e = Editor.new(text, .None, window_size())
+            e.selection = bemd_core.Selection.at(0)
+            e.set_mode(.Read)
+            e.view.set_zen(zen)
+            e.render()
+            let top = e.view.scroll
+            let step = 60.0 * e.view.ui_scale
+            let screen = e.view.height * 0.85
+
+            tap(mut e, KEY_DOWN, 0)
+            assert std.f32.abs(e.view.scroll - top - step) <= 1.0
+            tap(mut e, KEY_UP, 0)
+            assert std.f32.abs(e.view.scroll - top) <= 1.0
+            tap(mut e, KEY_PAGE_DOWN, 0)
+            assert std.f32.abs(e.view.scroll - top - screen) <= 1.0
+            tap(mut e, KEY_PAGE_UP, 0)
+            assert std.f32.abs(e.view.scroll - top) <= 1.0
+
+            // El espacio llega de SDL como tecla y como texto: baja una sola vez.
+            send(mut e, EV_KEY, ' ', 0, "")
+            send(mut e, EV_TEXT, 0, 0, " ")
+            assert std.f32.abs(e.view.scroll - top - screen) <= 1.0
+            send(mut e, EV_KEY, ' ', MOD_SHIFT, "")
+            send(mut e, EV_TEXT, 0, 0, " ")
+            assert std.f32.abs(e.view.scroll - top) <= 1.0
+
+            tap(mut e, KEY_END, 0)
+            let end = e.view.scroll
+            assert end > top + 4.0 * e.view.height && e.view.scrolling
+            // Es el final de verdad: desde ahí no se baja más, y Fin otra vez no mueve nada.
+            tap(mut e, KEY_DOWN, 0)
+            assert e.view.scroll == end
+            tap(mut e, KEY_END, 0)
+            assert e.view.scroll == end
+            // El mínimo: en zen queda media pantalla en blanco por encima.
+            tap(mut e, KEY_HOME, 0)
+            assert e.view.scroll == (if zen { 0.0 - std.f32.round(e.view.height / 2.0) } else { 0.0 })
+            assert e.selection == bemd_core.Selection.at(0) && text_of(e) == text
+
+            // Dos teclas en el mismo fotograma se suman en orden.
+            tap(mut e, KEY_END, 0)
+            queue(mut e, EV_KEY, KEY_HOME, 0, "")
+            queue(mut e, EV_KEY, KEY_END, 0, "")
+            queue(mut e, EV_KEY, KEY_UP, 0, "")
+            e.render()
+            assert std.f32.abs(e.view.scroll - end + step) <= 1.0
+        }
+
+        // Con Shift se sigue seleccionando, y en la búsqueda las teclas son suyas.
+        let e = Editor.new(text, .None, window_size())
+        e.selection = bemd_core.Selection.at(0)
+        e.set_mode(.Read)
+        e.render()
+        tap(mut e, KEY_DOWN, MOD_SHIFT)
+        assert e.selection.anchor == 0 && e.selection.head > 0
+        tap(mut e, 'f', MOD_CTRL)
+        let there = e.view.scroll
+        for key in [KEY_DOWN, KEY_PAGE_DOWN, KEY_END] { tap(mut e, key, 0) }
+        send(mut e, EV_KEY, ' ', 0, "")
+        assert e.view.scroll == there
+
+        // Fuera de Lectura, el espacio solo escribe.
+        let live = Editor.new("ab", .None, window_size())
+        live.selection = bemd_core.Selection.at(1)
+        send(mut live, EV_KEY, ' ', 0, "")
+        send(mut live, EV_TEXT, 0, 0, " ")
+        assert text_of(live) == "a b"
         Platform.close()
     }
 }

@@ -28,15 +28,15 @@ priv fn inside_of(r: Rect, outer: Rect) -> bool {
 
 test "la ayuda se centra a 1536×960 en dos columnas, sobre un velo" {
     let h = help_at(1536.0, 960.0, 1.0)
-    // 88 de cabecera, 19 filas de 26, dos títulos de 30, 18 entre grupos y 28 abajo.
-    assert h.area == Rect { x: 408.0, y: 136.0, w: 720.0, h: 688.0 }
+    // 88 de cabecera, 20 filas de 26, dos títulos de 30, 18 entre grupos y 28 abajo.
+    assert h.area == Rect { x: 408.0, y: 123.0, w: 720.0, h: 714.0 }
     let d = h.paint.draws
     assert d.len() == 4
     // El velo cubre también las barras y deja ver el documento.
     assert d[0].x == 0.0 && d[0].y == 0.0 && d[0].w == 1536.0 && d[0].h == 960.0
     assert d[0].color == 0x0a0a0ab8
-    assert d[1].color == COAGULO && d[1].x == 408.0 && d[1].w == 720.0 && d[1].h == 688.0
-    assert d[2].color == SUPERFICIE && d[2].x == 409.0 && d[2].y == 137.0 && d[2].w == 718.0 && d[2].h == 686.0
+    assert d[1].color == COAGULO && d[1].x == 408.0 && d[1].w == 720.0 && d[1].h == 714.0
+    assert d[2].color == SUPERFICIE && d[2].x == 409.0 && d[2].y == 124.0 && d[2].w == 718.0 && d[2].h == 712.0
     assert d[3].color == CARMESI && d[3].x == 436.0 && d[3].w == 56.0 && d[3].h == 3.0
 
     let files = help_band(h, "Archivos y carpetas")
@@ -54,15 +54,15 @@ test "por debajo de 860 px lógicos hay una columna" {
         assert (edit.x == files.x) == (columns == 1)
         assert (edit.y == files.y) == (columns == 2)
     }
-    let h = help_at(768.0, 1100.0, 1.0)
-    assert h.area == Rect { x: 174.0, y: 13.0, w: 420.0, h: 1074.0 }
-    assert h.paint.labels().len() == 1 + 3 + 2 * 32
+    let h = help_at(768.0, 1200.0, 1.0)
+    assert h.area == Rect { x: 174.0, y: 50.0, w: 420.0, h: 1100.0 }
+    assert h.paint.labels().len() == 1 + 3 + 2 * 33
 }
 
 test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
     let expected = [
         ("Ctrl+P", "Abrir archivo"), ("Ctrl+Shift+P", "Abrir carpeta"), ("Ctrl+N", "Nuevo"), ("Ctrl+S", "Guardar")
-        ("Ctrl+Shift+S", "Guardar como"), ("F2", "Renombrar"), ("Clic derecho", "Crear, renombrar o tirar archivos"), ("Alt+V", "Revisar cambios externos"), ("Ctrl+Q", "Cerrar"), ("Ctrl+E", "Lectura"), ("Ctrl+Shift+E", "Doble")
+        ("Ctrl+Shift+S", "Guardar como"), ("F2", "Renombrar"), ("Clic derecho", "Crear, renombrar o tirar archivos"), ("Alt+V", "Revisar cambios externos"), ("Ctrl+Q", "Cerrar"), ("Ctrl+E", "Lectura"), ("↑ ↓ Espacio", "Desplazar en Lectura"), ("Ctrl+Shift+E", "Doble")
         ("F11", "Modo zen"), ("Ctrl+T", "Archivo, comando, título o tema"), ("Ctrl+F", "Buscar"), ("Ctrl+Shift+F", "Buscar en la carpeta"), ("Ctrl+O", "Ir a título"), ("Ctrl+Shift+O", "Índice / Archivos")
         ("Ctrl+clic", "Abrir enlace (clic en Lectura)"), ("F1 / Ctrl+/", "Esta ayuda"), ("Ctrl+B", "Negrita"), ("Ctrl+I", "Cursiva"), ("Ctrl+K", "Enlace"), ("Ctrl+H", "Buscar y reemplazar")
         ("Ctrl+Z", "Deshacer"), ("Ctrl+Shift+Z", "Rehacer"), ("Tab", "Siguiente celda o más sangría")
@@ -71,7 +71,7 @@ test "la ayuda trae todos los atajos, cada tecla junto a su acción" {
         ("Ctrl+rueda", "Tamaño de letra"), ("Ctrl+0", "Tamaño normal"),
     ]
     for width in [1536.0f32, 768.0] {
-        let h = help_at(width, 1100.0, 1.0)
+        let h = help_at(width, 1200.0, 1.0)
         let texts = help_texts(h)
         assert texts[0] == "Atajos de bemd" && h.paint.labels()[0].para.color == HUESO_VIVO
         for group in ["Archivos y carpetas", "Vistas y navegación", "Edición y tablas"] { assert texts.contains(group) }
@@ -111,9 +111,9 @@ test "la ayuda se abre, se cierra y cerrada no dibuja nada" {
 
 test "un clic dentro de la ayuda se distingue de uno fuera" {
     let h = help_at(1536.0, 960.0, 1.0)
-    assert h.hit_inside(768.0, 480.0) && h.hit_inside(408.0, 136.0) && h.hit_inside(1127.0, 823.0)
+    assert h.hit_inside(768.0, 480.0) && h.hit_inside(408.0, 123.0) && h.hit_inside(1127.0, 836.0)
     assert !h.hit_inside(407.0, 480.0) && !h.hit_inside(1128.0, 480.0)
-    assert !h.hit_inside(768.0, 135.0) && !h.hit_inside(768.0, 824.0)
+    assert !h.hit_inside(768.0, 122.0) && !h.hit_inside(768.0, 837.0)
 }
 
 test "en una ventana baja la ayuda no se sale y se desplaza hasta el final" {

@@ -1239,7 +1239,8 @@ priv fn edit(path: Option<str>) -> u8 needs { Platform, bemd_render.Shaper, bemd
     0
 }
 
-/// `bemd show`. Primero se lee todo, y solo después se pasa a segundo plano: así, quien llama sabe si el texto valía.
+/// `bemd show`. Primero se lee todo, y solo después se pasa a segundo plano. Quien llama sigue esperando hasta que
+/// la ventana está abierta: así sabe si el texto valía y si se ve.
 priv fn show(o: ShowOptions) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
     let .Some(bytes) = draft_text(o.text) else { return 1 }
     if !o.wait && Platform.detach() != 0 {
@@ -1247,6 +1248,7 @@ priv fn show(o: ShowOptions) -> u8 needs { Platform, bemd_render.Shaper, bemd_re
         return 1
     }
     if !open_window("${o.title} · bemd", 0.0, 0) { return 1 }
+    Platform.detach_ready()
     let home = std.sys.Env.var("HOME")
     if home is .Some(dir) { let _ = Platform.watch_theme(dir) }
     let s = Session.draft(bytes, o.title.clone(), o.stdout, move home, AppState.load())

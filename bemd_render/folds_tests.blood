@@ -316,3 +316,59 @@ test "editar, mover el cursor y plegar a la vez deja lo mismo que abrir el docum
         }
     }
 }
+
+priv fn title_at(f: Folded, group: u64) -> str { std.text.from_utf8_lossy(f.v.groups[group].title.view_of()) }
+
+/// Los nombres ya pintados en las cabeceras, con su color.
+priv fn headers(v: View) -> str {
+    let out = std.bytes.Bytes.new()
+    for l in v.titles {
+        out.push_str("${l.text}:${l.para.color};")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "un callout con título propio lo enseña en su cabecera y respeta su signo" {
+    provide { GridShaper, NoPainter } {
+        for mode in [ViewMode.Live, ViewMode.Read] {
+            let f = folded("> [!NOTE]- Plegable por defecto\n> uno\n\nFin.", mode)
+            assert fold_map(f.v) == "cs" && f.v.groups[0].leaves[0].header
+            assert title_at(f, 0) == "Plegable por defecto" && headers(f.v) == "Plegable por defecto:${DARK.callout_color(.Note)};"
+            assert f.press(0) && fold_map(f.v) == "ss" && text_at(mut f, 0, 0) == "\nuno"
+
+            let t = folded("> [!TIP] Prueba el botón `Copiar` arriba\n> x\n\nFin.", mode)
+            assert fold_map(t.v) == "ss" && headers(t.v) == "Prueba el botón Copiar arriba:${DARK.callout_color(.Tip)};"
+        }
+        // Sin título, o solo con espacios, el nombre del tipo.
+        let plain = folded("> [!WARNING]-   \n> x\n\nFin.", .Read)
+        assert title_at(plain, 0) == "" && headers(plain.v) == "AVISO:${DARK.callout_color(.Warning)};"
+        // El mismo título en dos tipos se pinta con el color de cada uno.
+        let two = folded("> [!TIP] Ojo\n> x\n\n> [!CAUTION] Ojo\n> x\n\nFin.", .Read)
+        assert headers(two.v) == "Ojo:${DARK.callout_color(.Tip)};Ojo:${DARK.callout_color(.Caution)};"
+    }
+}
+
+test "con el cursor en su línea se edita el título, y el viejo no se queda pintado" {
+    provide { GridShaper, NoPainter } {
+        let f = folded("> [!NOTE] Antes\n> x\n\nFin.", .Live)
+        f.go(12)
+        assert !f.v.groups[0].leaves[0].header && text_at(mut f, 0, 0) == "[!NOTE] Antes\nx"
+        f.go(10)
+        f.v.splice(mut f.d, 10, 5, "Después", 10)
+        f.go(f.d.buffer.len())
+        assert title_at(f, 0) == "Después" && headers(f.v) == "Después:${DARK.callout_color(.Note)};"
+    }
+}
+
+test "copiar en Lectura incluye el título propio, y no el nombre del tipo" {
+    provide { GridShaper, NoPainter } {
+        for (text, copied) in [
+            ("> [!TIP] Mi **título**\n> uno", "Mi título\nuno"), ("> [!TIP] Solo título", "Solo título"), ("> [!TIP]\n> uno", "uno")
+            ("a\n\n> [!NOTE]- Plegado\n> uno\n\nFin.", "a\n\nPlegado\nuno\n\nFin."),
+        ] {
+            let f = folded(text, .Read)
+            let got = f.v.plain_text(f.d, 0, f.d.buffer.len())
+            assert std.text.from_utf8_lossy(got.view_of()) == copied
+        }
+    }
+}

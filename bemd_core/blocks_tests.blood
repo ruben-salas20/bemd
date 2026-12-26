@@ -97,11 +97,14 @@ priv fn agrees(d: Document) -> bool {
     at == d.buffer.len() && d.blocks.start_of(full.len()) == at && end.index == full.len() - 1
 }
 
-test "los callouts de GitHub van solos en la primera línea" {
+test "los callouts de GitHub abren su cita, con signo y título opcionales" {
     for tone in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION", "note", "Tip"] {
         assert shape("> [!$tone]\n> ojo\n") == "A"
         assert shape(">[!$tone]  \r\n> ojo\r\n") == "A"
-        assert shape("> [!$tone] título\n> ojo\n") == "Q"
+        // Con un título propio detrás, separado por un espacio.
+        assert shape("> [!$tone] título\n> ojo\n") == "A"
+        assert shape("> [!$tone]\tPrueba el botón `Copiar` arriba\r\n> ojo\r\n") == "A"
+        assert shape("> [!$tone]título\n> ojo\n") == "Q"
         assert shape("> hola\n> [!$tone]\n") == "Q"
         assert shape("> > [!$tone]\n") == "Q"
         assert shape(">     [!$tone]\n") == "Q"
@@ -109,9 +112,11 @@ test "los callouts de GitHub van solos en la primera línea" {
         for sign in ["-", "+"] {
             assert shape("> [!$tone]$sign\n> ojo\n") == "A"
             assert shape(">[!$tone]$sign  \r\n> ojo\r\n") == "A"
-            assert shape("> [!$tone]$sign título\n> ojo\n") == "Q"
-            assert shape("> [!$tone] $sign\n> ojo\n") == "Q"
+            assert shape("> [!$tone]$sign título\n> ojo\n") == "A"
+            assert shape("> [!$tone]${sign}título\n> ojo\n") == "Q"
             assert shape("> [!$tone]$sign$sign\n> ojo\n") == "Q"
+            // Separado del corchete, el signo es el título.
+            assert shape("> [!$tone] $sign\n> ojo\n") == "A"
         }
     }
     assert shape("[!NOTE]\n") == "P"

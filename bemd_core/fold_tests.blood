@@ -75,6 +75,8 @@ test "el signo de un callout" {
     assert callout_fold_marker("> [!NOTE]+\n> texto") == .Some(true)
     assert callout_fold_marker(">[!tip]- Título propio") == .Some(false)
     assert callout_fold_marker("   > [!WARNING]+\r\n") == .Some(true)
+    assert callout_fold_marker("> [!NOTE]- Plegable por defecto\n> texto") == .Some(false)
+    assert callout_fold_marker("> [!TIP] Prueba el botón `Copiar` arriba") == .None
     for text in ["", ">", "> [!", "> [!NOTE]", "> [!NOTE] -", "> [!NOTE]-x", "> [!]-", "> [NOTE]-", "[!NOTE]-", "    > [!NOTE]-", ">     [!NOTE]-", "> texto [!NOTE]-"] {
         assert callout_fold_marker(text) == .None
     }

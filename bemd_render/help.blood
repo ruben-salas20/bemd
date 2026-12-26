@@ -36,8 +36,9 @@ const FILE_SHORTCUTS: [Shortcut; 9] = [
     Shortcut { keys: "Ctrl+Q", action: "Cerrar" }
 ]
 
-const VIEW_SHORTCUTS: [Shortcut; 10] = [
+const VIEW_SHORTCUTS: [Shortcut; 11] = [
     Shortcut { keys: "Ctrl+E", action: "Lectura" }
+    Shortcut { keys: "↑ ↓ Espacio", action: "Desplazar en Lectura" }
     Shortcut { keys: "Ctrl+Shift+E", action: "Doble" }
     Shortcut { keys: "F11", action: "Modo zen" }
     Shortcut { keys: "Ctrl+T", action: "Archivo, comando, título o tema" }

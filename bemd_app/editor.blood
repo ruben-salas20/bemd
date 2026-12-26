@@ -660,6 +660,7 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
     e.disarm()
     if is_help_key(ev) { return e.open_help() }
     if e.view.typing() != .Document && e.panel_key(ev, ctrl, shift) { return }
+    if e.is_reading() && e.view.typing() == .Document && e.scroll_key(ev) { return }
     if e.is_reading() && edits(ev.key, ctrl) { return }
     if !e.is_reading() && e.cell_key(ev, shift) { return }
     match ev.key {
@@ -723,6 +724,27 @@ priv fn Editor.key(mut e: Editor, ev: Event) needs { Platform, bemd_render.Shape
         KEY_END => { e.go(if ctrl { e.doc.buffer.len() } else { e.view.line_edge(e.doc, head, true) }, shift, false) }
         _ => {}
     }
+}
+
+/// En Lectura no hay cursor a la vista: las teclas de moverse desplazan la página. Con `Shift`, `Ctrl` o `Alt`
+/// hacen lo de siempre, salvo `Shift+Espacio`, que sube. Falso si la tecla no desplaza.
+priv fn Editor.scroll_key(mut e: Editor, ev: Event) -> bool {
+    let shift = (ev.mods & MOD_SHIFT) != 0
+    if (ev.mods & (MOD_CTRL | MOD_ALT)) != 0 || shift && ev.key != ' ' { return false }
+    let step = 60.0 * e.view.ui_scale
+    let screen = e.view.height * 0.85
+    match ev.key {
+        KEY_UP => { e.view.scroll_by(0.0 - step) }
+        KEY_DOWN => { e.view.scroll_by(step) }
+        KEY_PAGE_UP => { e.view.scroll_by(0.0 - screen) }
+        KEY_PAGE_DOWN => { e.view.scroll_by(screen) }
+        ' ' => { e.view.scroll_by(if shift { 0.0 - screen } else { screen }) }
+        KEY_HOME => { e.view.scroll_to_edge(false) }
+        KEY_END => { e.view.scroll_to_edge(true) }
+        _ => { return false }
+    }
+    e.show_scrollbar()
+    true
 }
 
 // ---- Botones de las barras ----

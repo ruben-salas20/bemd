@@ -368,9 +368,11 @@ pub fn Fragments.differ(f: Fragments, open: bool, lo: u64, hi: u64) -> bool {
 
 /// Los marcadores que no se enseñan, en orden.
 pub fn Fragments.hidden(f: Fragments, spans: Vec<bemd_core.InlineSpan>, mut out: Vec<Cut>) {
-    if f.callout_header_hidden() { out.push(Cut { at: 0, len: f.callout, inline: true }) }
+    let tag: u64 = if f.callout_header_hidden() { f.callout } else { 0 }
+    if tag > 0 { out.push(Cut { at: 0, len: tag, inline: true }) }
     for i in 0..spans.len() {
-        if f.owner[i] == NO_FRAGMENT { continue }
+        // Los marcadores del título ya se van con su línea: un corte no puede pisar a otro.
+        if f.owner[i] == NO_FRAGMENT || spans[i].start.to_u64() < tag { continue }
         let x = f.items[f.owner[i].to_u64()]
         if x.can_hide() && !x.shown {
             out.push(Cut { at: spans[i].start.to_u64(), len: (spans[i].end - spans[i].start).to_u64(), inline: true })
@@ -380,8 +382,8 @@ pub fn Fragments.hidden(f: Fragments, spans: Vec<bemd_core.InlineSpan>, mut out:
 
 // ---- Callouts y tareas ----
 
-/// Bytes de la línea `[!NOTE]` que abre un callout, con su `-` o su `+` y sin su salto, o 0. `text` es la hoja que
-/// abre el bloque, ya sin el `> ` de cada línea.
+/// Bytes de la línea `[!NOTE]` que abre un callout, con su `-` o su `+`, su título y sin su salto, o 0. `text` es la
+/// hoja que abre el bloque, ya sin el `> ` de cada línea.
 pub fn callout_tag_len(text: [u8]) -> u64 {
     if text.len() < 4 { return 0 }
     let at: u64 = 0
@@ -391,7 +393,7 @@ pub fn callout_tag_len(text: [u8]) -> u64 {
     if close == end { return 0 }
     let rest = close + 1
     if rest < end && (text[rest] == '-' || text[rest] == '+') { rest += 1 }
-    if skip_spaces(text, rest, end) != end { 0 } else { end }
+    if rest < end && !is_blank(text[rest]) { 0 } else { end }
 }
 
 /// Añade la línea `[!NOTE]` como un fragmento más, para que `reveal`, `differ` y `hidden` la traten
@@ -407,6 +409,28 @@ pub fn Fragments.add_callout_tag(mut f: Fragments, text: [u8]) {
 
 /// La línea `[!NOTE]` está oculta y en su sitio va la cabecera dibujada.
 pub fn Fragments.callout_header_hidden(f: Fragments) -> bool { f.callout > 0 && !f.items[f.items.len() - 1].shown }
+
+/// Deja en `out` el título propio que sigue a `[!NOTE]`, sin sus marcas de Markdown ni los espacios de los bordes;
+/// vacío si no lo hay. `text` y `spans` son los de `read`, y va detrás de `add_callout_tag`.
+pub fn Fragments.callout_title_into(f: Fragments, text: [u8], spans: Vec<bemd_core.InlineSpan>, mut out: std.bytes.Bytes) {
+    out.clear()
+    if f.callout == 0 { return }
+    let at = std.bytes.find_byte(text, 0, f.callout, ']') + 1
+    if at < f.callout && (text[at] == '-' || text[at] == '+') { at += 1 }
+    let next: u64 = 0
+    while at < f.callout {
+        while next < spans.len() && (spans[next].end.to_u64() <= at || f.owner[next] == NO_FRAGMENT || !f.items[f.owner[next].to_u64()].can_hide()) { next += 1 }
+        if next < spans.len() && spans[next].start.to_u64() <= at {
+            at = spans[next].end.to_u64()
+            continue
+        }
+        if !out.is_empty() || !is_blank(text[at]) { out.push_byte(text[at]) }
+        at += 1
+    }
+    let end = out.len()
+    while end > 0 && is_blank(out.view_of()[end - 1]) { end -= 1 }
+    out.truncate(end)
+}
 
 /// Lo que cuelga en el margen junto a la hoja del cursor: `prefix`, sus bytes ocultos, sin espacios
 /// en los bordes. Nada en una tarea: la casilla dibujada ya es su marcador.
