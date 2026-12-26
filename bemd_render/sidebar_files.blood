@@ -292,7 +292,7 @@ priv fn FilesSidebar.prompt_block(mut s: FilesSidebar, inside: Rect, y: f32, k: 
         // Se ve siempre el final, que es donde se escribe.
         add_label(mut s.paint, s.prompt_text, ui_para(13.0, pal.hueso), .Tail, Rect { x: field.x + inset, w: field.w - 2.0 * inset, ..field }, inside)
     } else {
-        add_label(mut s.paint, s.prompt_text, ui_para(13.0, pal.hueso_vivo), .Start, field, inside)
+        add_label(mut s.paint, s.prompt_text, name_para(13.0, pal.hueso_vivo), .Start, field, inside)
     }
     add_label(mut s.paint, s.prompt_label, ui_para(12.0, pal.hueso_medio), .Start, top, inside)
     add_label(mut s.paint, "Enter · Esc", ui_para(11.5, pal.ceniza), .Start, Rect { y: field.y + field_h + gap, ..top }, inside)
@@ -309,10 +309,13 @@ priv fn FilesSidebar.folder_row(mut s: FilesSidebar, folder: str, inside: Rect, 
     let h = std.f32.round(CHANGE_HEIGHT * k)
     let change = Rect { x: inside.x + inside.w - margin - w, y: y + std.f32.round((s.button.h - h) / 2.0), w, h }
     let name = Rect { x: inside.x + inset, w: change.x - margin - inside.x - inset, ..s.button }
-    if !folder.is_empty() { add_label(mut s.paint, folder, Para { flags: BOLD, ..ui_para(13.0, pal.hueso) }, .Start, name, inside) }
+    if !folder.is_empty() { add_label(mut s.paint, folder, Para { flags: BOLD | ELLIPSIZE, ..ui_para(13.0, pal.hueso) }, .Start, name, inside) }
     boxed(mut s.paint, pal.linea, pal.superficie, change, inside, k)
     add_label(mut s.paint, "Cambiar", ui_para(11.5, pal.ceniza), .Center, change, inside)
 }
+
+/// El texto de un nombre, que puede no caber.
+priv fn name_para(size: f32, color: u32) -> Para { Para { flags: ELLIPSIZE, ..ui_para(size, color) } }
 
 /// La tarjeta de una fila, separada de los bordes del panel.
 priv fn card_of(row: Rect, k: f32) -> Rect {
@@ -367,7 +370,7 @@ priv fn FilesSidebar.list(mut s: FilesSidebar, clip: Rect, items: [FileItem], k:
         }
         let band = Rect { x, y, w: std.num.max(clip.x + clip.w - inset - x, 0.0), h: s.row }
         let color = if f.active { pal.hueso_vivo } else if f.is_dir { pal.hueso } else { pal.hueso_medio }
-        add_label(mut s.paint, f.label, ui_para(12.5, color), .Start, band, up_to(band, clip))
+        add_label(mut s.paint, f.label, name_para(12.5, color), .Start, band, up_to(band, clip))
         i += 1
     }
 }

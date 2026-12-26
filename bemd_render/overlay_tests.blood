@@ -189,12 +189,27 @@ test "el índice ocupa el panel izquierdo, con sangría por nivel" {
     assert rows.len() == 4
     assert rows[0].band.x == 14.0 && rows[1].band.x == 30.0 && rows[2].band.x == 94.0
     assert rows[0].para.color == HUESO_VIVO && rows[1].para.color == HUESO_VIVO && rows[2].para.color == CENIZA
-    assert rows[0].para.flags == BOLD && rows[1].para.flags == 0 && rows[0].para.size > rows[1].para.size && rows[1].para.size > rows[2].para.size
+    assert rows[0].para.flags == BOLD | ELLIPSIZE && rows[1].para.flags == ELLIPSIZE && rows[0].para.size > rows[1].para.size && rows[1].para.size > rows[2].para.size
     assert label_text(s.paint, 2) == "Seis" && label_text(s.paint, 3) == "sin título"
     for r in rows { assert r.band.x + r.band.w == 286.0 && r.clip.x + r.clip.w == 286.0 }
     // Sin ser el activo, un H2 se apaga un poco.
     s.update(ov_frame_of(1536.0, 960.0, 1.0), hs, .None)
     assert s.paint.labels()[1].para.color == HUESO && painted(s.paint, SELECCION).len() == 0
+}
+
+test "los títulos del índice se cortan con «…» y los de la paleta, no" {
+    let hs = outline_of("# Un título que no cabe de ninguna manera en el panel lateral\n")
+    let s = Sidebar.new()
+    s.update(ov_frame_of(1536.0, 960.0, 1.0), hs, .None)
+    let title = s.paint.labels()[0]
+    let fitted = fitted_para(title)
+    assert fitted.width == title.band.w && fitted.flags == BOLD | ELLIPSIZE
+    // El ancho llega en píxeles físicos a quien compone, a cualquier escala.
+    assert fitted.scaled(1.25, 0.0).width == title.band.w
+    let p = HeadingPalette.new()
+    p.show(hs)
+    p.update(ov_frame_of(1536.0, 960.0, 1.0), hs)
+    for l in p.paint.labels() { assert (l.para.flags & ELLIPSIZE) == 0 && fitted_para(l) == l.para }
 }
 
 test "el índice se oculta por debajo de 900 px lógicos y en modo zen" {

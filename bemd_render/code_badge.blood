@@ -1,0 +1,183 @@
+/// La pastilla de la esquina de un bloque de código, con su lenguaje y el botón «Copiar», y lo que ese botón
+/// deja en el portapapeles.
+namespace bemd_render
+
+const BADGE_INSET: f32 = 6.0
+const BADGE_HEIGHT: f32 = 24.0
+const BADGE_PAD: f32 = 8.0
+/// Cabe «Copiado», que es más ancho que «Copiar»: así el botón no salta al pulsarlo.
+const COPY_WIDTH: f32 = 60.0
+const BADGE_TEXT: f32 = 11.0
+/// Sin `Shaper` a mano, el ancho del lenguaje se calcula por letras, tirando a lo alto.
+const LANG_LETTER: f32 = 7.0
+const LANG_SLACK: f32 = 4.0
+/// Un lenguaje más largo se corta con «…».
+const LANG_MAX: f32 = 96.0
+const SEPARATOR_INSET: f32 = 6.0
+
+/// Dónde quedó un botón «Copiar» y de qué bloque es.
+@derive(Copy, Eq)
+pub struct CodeCopySpot {
+    pub block_from: u64
+    pub block_len: u64
+    /// Columnas de sangría de lista que hay que quitar al copiar.
+    pub margin: u64
+    pub rect: Rect
+}
+
+/// El lenguaje de la valla que abre `block_text`: lo mismo que lee el coloreado. Vacío si no lo dice o si es
+/// código con sangría. La valla puede ir sangrada o detrás de la marca de un elemento de lista.
+pub fn fence_language(block_text: [u8]) -> str {
+    if block_text.len() == 0 { return "" }
+    let at: u64 = 0
+    let end = std.bytes.next_line(block_text, mut at)
+    let line = block_text[0..end]
+    let .Some(fence) = opening_fence_at(line) else { return "" }
+    let from = fence
+    while from < line.len() && line[from] == line[fence] { from += 1 }
+    while from < line.len() && is_indent(line[from]) { from += 1 }
+    if from < line.len() && line[from] == '{' { from += 1 }
+    if from < line.len() && line[from] == '.' { from += 1 }
+    let to = from
+    while to < line.len() && !is_indent(line[to]) && line[to] != ',' && line[to] != ':' && line[to] != '{' && line[to] != '}' { to += 1 }
+    std.text.from_utf8_lossy(line[from..to])
+}
+
+/// El código de un bloque `Code`, listo para pegar: sin las vallas, sin la sangría de su elemento de lista, con
+/// saltos `\n` y sin el último. `margin` son las columnas de esa sangría; fuera de una lista, 0. El código con
+/// sangría, sin vallas, pierde además sus 4 columnas.
+pub fn code_copy_text(block_text: [u8], margin: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if block_text.len() == 0 { return out }
+    let at: u64 = 0
+    let first = std.bytes.next_line(block_text, mut at)
+    let line = block_text[0..first]
+    let strip = margin + 4
+    let fenced = false
+    if opening_fence_at(line) is .Some(fence) {
+        let column = column_of(line, fence)
+        if column <= margin + 3 {
+            fenced = true
+            // Lo que la valla va más metida que su elemento también se quita de cada línea, como hace Markdown.
+            strip = std.num.max(margin, column)
+            // Sin la sangría ni la marca, para que `bemd_core` reconozca el cierre.
+            push_line(line[fence..line.len()], mut out)
+        }
+    }
+    let code_from = out.len()
+    if !fenced { at = 0 }
+    while at < block_text.len() {
+        let start = at
+        let end = std.bytes.next_line(block_text, mut at)
+        push_dedented(block_text[start..end], strip, mut out)
+    }
+    if fenced {
+        if bemd_core.code_closing_fence_start(out) is .Some(closing) { out.truncate(closing) }
+    } else {
+        // Las líneas vacías de detrás no son del código.
+        while out.len() > 1 && out[out.len() - 2] == '\n' && out[out.len() - 1] == '\n' { out.truncate(out.len() - 1) }
+    }
+    if out.len() > code_from && out[out.len() - 1] == '\n' { out.truncate(out.len() - 1) }
+    let code: Vec<u8> = []
+    for i in code_from..out.len() { code.push(out[i]) }
+    code
+}
+
+/// Pone la pastilla arriba a la derecha de la caja de código que empieza en `(box_x, box_y)` y mide `box_w`,
+/// en píxeles físicos, y devuelve dónde se pulsa «Copiar». `scale` es la de los textos: la misma con la que se
+/// pintan `labels`. En una caja estrecha desaparece primero el lenguaje; si ni el botón cabe, no dibuja nada y
+/// devuelve `Rect {}`.
+pub fn emit_code_badge(box_x: f32, box_y: f32, box_w: f32, scale: f32, lang: str, copied: bool, pal: Palette, mut draws: Vec<Draw>, mut labels: Vec<OverlayLabel>) -> Rect {
+    let inset = std.f32.round(BADGE_INSET * scale)
+    let height = std.f32.round(BADGE_HEIGHT * scale)
+    let pad = std.f32.round(BADGE_PAD * scale)
+    let copy_w = std.f32.round(COPY_WIDTH * scale)
+    let b = hairline(scale)
+    let room = box_w - 2.0 * inset
+    if copy_w > room { return Rect {} }
+
+    let lang_w = std.f32.round(std.num.min(lang_letters(lang).to_f32() * LANG_LETTER + LANG_SLACK, LANG_MAX) * scale)
+    let before = pad + lang_w + pad + b
+    let named = !lang.is_empty() && before + copy_w <= room
+
+    let button = Rect { x: std.f32.round(box_x + box_w) - inset - copy_w, y: std.f32.round(box_y) + inset, w: copy_w, h: height }
+    let pill = if named { Rect { x: button.x - before, w: before + copy_w, ..button } } else { button }
+    draws.push(Draw { color: pal.linea, x: pill.x, y: pill.y, w: pill.w, h: pill.h })
+    draws.push(Draw { color: pal.superficie_alta, x: pill.x + b, y: pill.y + b, w: pill.w - 2.0 * b, h: pill.h - 2.0 * b })
+
+    if named {
+        let gap = std.f32.round(SEPARATOR_INSET * scale)
+        draws.push(Draw { color: pal.coagulo, x: button.x - b, y: button.y + gap, w: b, h: button.h - 2.0 * gap })
+        let band = Rect { x: pill.x + pad, w: lang_w, ..pill }
+        // El ancho va en píxeles físicos: ver `Para.scaled`.
+        let para = Para { flags: ELLIPSIZE, width: lang_w, ..ui_para(BADGE_TEXT, pal.ceniza) }
+        labels.push(badge_label(lang, para, band, pill))
+    }
+    let text = if copied { "Copiado" } else { "Copiar" }
+    let color = if copied { pal.correcto } else { pal.hueso }
+    labels.push(badge_label(text, ui_para(BADGE_TEXT, color), button, pill))
+    button
+}
+
+priv fn badge_label(text: str, para: Para, band: Rect, clip: Rect) -> OverlayLabel {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    OverlayLabel { text: bytes, para, align: .Center, band, clip }
+}
+
+/// Cuántas letras tiene, contando los bytes que no continúan una.
+priv fn lang_letters(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n: u64 = 0
+    for c in bytes { if (c & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn is_indent(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Dónde empieza la valla de la línea, saltando la sangría y las marcas de lista que la preceden.
+priv fn opening_fence_at(line: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if is_indent(c) {
+            i += 1
+            continue
+        }
+        if i + 2 < line.len() && (c == '`' || c == '~') && line[i + 1] == c && line[i + 2] == c { return .Some(i) }
+        // Una marca de lista: `-`, `*`, `+`, `1.` o `1)`, seguida de un hueco.
+        let mark = i
+        while mark < line.len() && line[mark] >= '0' && line[mark] <= '9' { mark += 1 }
+        let marker = if mark > i { mark < line.len() && (line[mark] == '.' || line[mark] == ')') } else { c == '-' || c == '*' || c == '+' }
+        if !marker || mark + 1 >= line.len() || !is_indent(line[mark + 1]) { return .None }
+        i = mark + 2
+    }
+    .None
+}
+
+/// La columna del byte `at`, con tabuladores de 4.
+priv fn column_of(line: [u8], at: u64) -> u64 {
+    let column: u64 = 0
+    for i in 0..at { column = if line[i] == '\t' { column - column % 4 + 4 } else { column + 1 } }
+    column
+}
+
+priv fn push_line(line: [u8], mut out: Vec<u8>) {
+    for c in line { out.push(c) }
+    out.push('\n')
+}
+
+/// La línea sin sus primeras `strip` columnas de sangría. Un tabulador partido deja sus espacios sobrantes.
+priv fn push_dedented(line: [u8], strip: u64, mut out: Vec<u8>) {
+    let i: u64 = 0
+    let column: u64 = 0
+    while i < line.len() && column < strip && is_indent(line[i]) {
+        column = if line[i] == '\t' { column - column % 4 + 4 } else { column + 1 }
+        i += 1
+    }
+    while column > strip {
+        out.push(' ')
+        column -= 1
+    }
+    push_line(line[i..line.len()], mut out)
+}

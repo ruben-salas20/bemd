@@ -10,6 +10,10 @@ pub const BOLD: u32 = 1
 pub const ITALIC: u32 = 2
 pub const UNDERLINE: u32 = 4
 pub const STRIKEOUT: u32 = 8
+/// `Para.flags`: una línea, y lo que no cabe en `width` se cambia por «…». Espejo de `BP_ELLIPSIZE`.
+pub const ELLIPSIZE: u32 = 32
+/// Con `ELLIPSIZE`, la «…» va al principio. Espejo de `BP_ELLIPSIZE_START`.
+pub const ELLIPSIZE_START: u32 = 64
 
 /// Relleno de la tarjeta de un callout, por encima y por debajo de sus líneas. Ya va contado en el
 /// `before` y el `after` de su estilo: pintar la tarjeta no invade los bloques vecinos.
@@ -125,9 +129,11 @@ priv fn heading_style(level: u8, pal: Palette) -> BlockStyle {
     }
 }
 
-/// Lleva un estilo a píxeles físicos.
+/// Lleva un estilo a píxeles físicos. `width` ya viene en píxeles físicos. Con `ELLIPSIZE` y sin `width`, vale el
+/// de `p`, que también es físico: es el sitio que dejó el panel.
 pub fn Para.scaled(p: Para, scale: f32, width: f32) -> Para {
-    Para { size: p.size * scale, line: std.f32.round(p.line * scale), width, spacing: p.spacing * scale, ..p }
+    let fitted = if width <= 0.0 && (p.flags & ELLIPSIZE) != 0 { p.width } else { width }
+    Para { size: p.size * scale, line: std.f32.round(p.line * scale), width: fitted, spacing: p.spacing * scale, ..p }
 }
 
 pub fn plain_run(para: Para, from: u64, to: u64, color: u32, pal: Palette) -> Run {

@@ -162,12 +162,12 @@ priv fn SearchSidebar.result_rows(mut s: SearchSidebar, rows: [SearchResultRow],
         let full = Rect { x: clip.x + inset, y: y + gap, w: std.num.max(clip.w - 2.0 * inset, 0.0), h: s.tops[i + 1] - s.tops[i] - gap }
         if rows[i].is_file {
             // Pierde el principio: el nombre del archivo está al final de la ruta.
-            add_label(mut s.paint, rows[i].label, ui_para(12.5, pal.hueso), .Tail, Rect { w: std.num.max(full.w - count, 0.0), ..full }, clip)
+            add_label(mut s.paint, rows[i].label, Para { flags: ELLIPSIZE, ..ui_para(12.5, pal.hueso) }, .Tail, Rect { w: std.num.max(full.w - count, 0.0), ..full }, clip)
             add_label(mut s.paint, rows[i].detail, ui_para(11.5, pal.ceniza), .End, Rect { x: full.x + full.w - count, w: count, ..full }, clip)
         } else {
             add_label(mut s.paint, "${rows[i].line}", ui_para(11.5, pal.carmesi), .End, Rect { w: number, ..full }, clip)
             let text = Rect { x: full.x + number + space, w: std.num.max(full.w - number - space, 0.0), ..full }
-            add_label(mut s.paint, rows[i].label, ui_para(12.0, pal.hueso_medio), .Start, text, up_to(text, clip))
+            add_label(mut s.paint, rows[i].label, Para { flags: ELLIPSIZE, ..ui_para(12.0, pal.hueso_medio) }, .Start, text, up_to(text, clip))
         }
         i += 1
     }
