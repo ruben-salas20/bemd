@@ -1362,10 +1362,16 @@ priv fn item_of(line: [u8]) -> Option<Item> {
     .Some(Item { indent, marker, content, number, checkbox, empty: end == n })
 }
 
-/// `Enter`: en una lista abre el elemento siguiente, y en uno vacío la cierra.
+/// `Enter`: en una lista abre el elemento siguiente, y en uno vacío la cierra. En el código repite la sangría.
 priv fn Editor.break_line(mut e: Editor) {
     let s = e.selection
     let at = s.start()
+    if e.view.code_indent(e.doc, at) is .Some(indent) {
+        let next = std.bytes.Bytes.new()
+        next.push_str(e.newline())
+        next.push_bytes(indent)
+        return e.insert(next)
+    }
     let line = bemd_core.Selection.line_at(e.doc.buffer, at)
     let text = e.bytes(line.start(), line.end())
     let listed = e.doc.blocks.get(e.doc.blocks.find(at).index).kind is .List

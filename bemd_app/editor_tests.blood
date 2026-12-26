@@ -296,6 +296,55 @@ test "Enter continúa y cierra listas; Tab y Shift+Tab cambian la sangría" {
     }
 }
 
+test "Enter dentro del código repite la sangría y no lo saca de su elemento de lista" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("sangría", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        for (from, to) in [
+            // La sangría de la línea, también si lo que hay en ella parece un elemento.
+            ("4. T\n\n   ```go\n   func a() {|\n   ```", "4. T\n\n   ```go\n   func a() {\n   |\n   ```"),
+            ("- T\n  ```\n  a|b\n  ```", "- T\n  ```\n  a\n  |b\n  ```"),
+            ("- T\n  ```\n      a|\n  ```", "- T\n  ```\n      a\n      |\n  ```"),
+            ("- T\n  ```\n  - a|\n  ```", "- T\n  ```\n  - a\n  |\n  ```"),
+            ("- T\n  ```\n  \ta|\n  ```", "- T\n  ```\n  \ta\n  \t|\n  ```"),
+            ("- T\n  ```\n  a^bc|\n  ```", "- T\n  ```\n  a\n  |\n  ```"),
+            ("- a\n  - b\n\n    ```\n    x|\n    ```", "- a\n  - b\n\n    ```\n    x\n    |\n    ```"),
+            // En las vallas y sin cerrar.
+            ("- T\n  ```go|\n  a\n  ```", "- T\n  ```go\n  |\n  a\n  ```"), ("- T\n  a\n  ```|", "- T\n  a\n  ```\n  |"),
+            ("- T\n  ```\n  a\n  |```", "- T\n  ```\n  a\n  \n  |```"),
+            ("- ```|\n  a\n  ```", "- ```\n  |\n  a\n  ```"), ("10. ```|\n", "10. ```\n    |\n"),
+            // Una línea vacía sin sangría toma la de la valla.
+            ("- T\n  ```\n  a\n|\n  b\n  ```", "- T\n  ```\n  a\n\n  |\n  b\n  ```"),
+            // Con el cursor dentro de la sangría no se suma dos veces.
+            ("- T\n  ```\n |   a\n  ```", "- T\n  ```\n \n |   a\n  ```"),
+            // Detrás de la valla de cierre y delante de la marca, como siempre.
+            ("- T\n  ```\n  a\n  ```|", "- T\n  ```\n  a\n  ```\n|"), ("- |```\n  a\n  ```", "- \n- |```\n  a\n  ```"),
+            // De primer nivel.
+            ("```go\nfunc a() {\n    b|\n}\n```", "```go\nfunc a() {\n    b\n    |\n}\n```"),
+            ("```\n\ta|\n```", "```\n\ta\n\t|\n```"), ("```\n  a\n|\n```", "```\n  a\n\n|\n```"), ("```\na\n  ```|", "```\na\n  ```\n|"),
+            ("uno\n\n    a|", "uno\n\n    a\n    |"),
+        ] {
+            assert after_key(from, KEY_ENTER, 0) == to
+            assert after_key(from.replace("\n", "\r\n"), KEY_ENTER, 0) == to.replace("\n", "\r\n")
+        }
+
+        // Lo que se escribe sigue en el código, sin dibujar entre tecla y tecla.
+        for (indent, open) in [("   ", "4. T"), ("  ", "- T")] {
+            for eol in ["\n", "\r\n"] {
+                let e = load_marked("$open$eol$eol$indent```go$eol${indent}a {|$eol$indent```$eol")
+                e.render()
+                for word in ["b", "c"] {
+                    tap(mut e, KEY_ENTER, 0)
+                    write(mut e, word)
+                }
+                assert show_marked(e) == "$open$eol$eol$indent```go$eol${indent}a {$eol${indent}b$eol${indent}c|$eol$indent```$eol"
+                assert e.doc.blocks.len() == 1 && e.doc.blocks.get(0).kind is .List
+                assert e.view.code_indent(e.doc, e.selection.head).is_some()
+            }
+        }
+        Platform.close()
+    }
+}
+
 test "Shift extiende la selección, las flechas la recogen y borrar la quita" {
     provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
         assert Platform.open("seleccion", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
