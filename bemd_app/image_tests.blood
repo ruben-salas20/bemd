@@ -1,7 +1,26 @@
-/// Imágenes PNG, tablas y superíndices con Cairo, Pango y OpenGL ES reales.
+/// Imágenes PNG, JPEG, WebP y SVG, tablas y superíndices con Cairo, Pango y OpenGL ES reales.
 namespace bemd_app
 
 const H1_PNG: str = "bemd_app/reference/h1.png"
+
+/// 2×2 de un solo color, `0x3264c7`. En hexadecimal.
+const JPEG_2X2: str = """
+ffd8ffe000104a46494600010100000100010000ffdb004300010101010101010101010101010101010101010101010101010101010101
+01010101010101010101010101010101010101010101010101010101010101010101ffdb00430101010101010101010101010101010101
+010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101ffc00011080002
+000203011100021101031101ffc40014000100000000000000000000000000000009ffc400141001000000000000000000000000000000
+00ffc40014010100000000000000000000000000000009ffc40014110100000000000000000000000000000000ffda000c030100021103
+11003f003fce80f77fffd9
+"""
+
+/// 2×2 sin pérdida (VP8L), `0xc86432` con opacidad 128. En hexadecimal.
+const WEBP_2X2: str = """
+524946461e000000574542505650384c110000002f014000100750b22257a6808188e87f0000
+"""
+
+const SVG_NS: str = "xmlns=\"http://www.w3.org/2000/svg\""
+
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text.replace("\n", ""))? }
 
 /// Lo que devuelve C para una ruta: `< 0` si no la acepta. `out` queda siempre escrito.
 priv fn load_code(path: [u8]) -> i32 needs { Platform, std.test.Asserts } {
@@ -22,6 +41,12 @@ priv fn picture_now(dir: std.r#test.TempDir) -> Picture needs { Platform, std.sy
     let file = dir.join("imagen.png")?
     assert Platform.snapshot(file) == 0
     decode_png(std.sys.Fs.read(file)?)?
+}
+
+/// Una ventana oculta con `image` en (0, 0), a `w`×`h` y sobre verde.
+priv fn painted(dir: std.r#test.TempDir, image: Image, w: f32, h: f32) -> Picture needs { Platform, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.compress.deflate.Error } {
+    Platform.draw([bemd_render.image_draw(image.id, 0.0, 0.0, w, h)], 0x00ff00ff)
+    picture_now(dir)?
 }
 
 /// `0xRRGGBBFF`, como la paleta.
@@ -64,7 +89,7 @@ test "carga un PNG local sin ventana, y repetir da el mismo número" {
     }
 }
 
-test "rechaza lo que no existe, no es PNG, no es local o es gigante" {
+test "rechaza lo que no existe, no es una imagen, no es local o es gigante" {
     provide { std.sys.Host, std.os.Libc, Platform } {
         let dir = std.r#test.TempDir.with_prefix("bemd")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -79,7 +104,7 @@ test "rechaza lo que no existe, no es PNG, no es local o es gigante" {
         }
 
         let file = dir.join("falso.png")?
-        for text in ["", "hola", "\u{89}PNG\r\n", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"/>"] {
+        for text in ["", "hola", "\u{89}PNG\r\n", "<html/>", "GIF89a"] {
             std.sys.Fs.write(file, std.bytes.of_str(text))?
             assert load_code(file) < 0
         }
@@ -306,5 +331,160 @@ test "un PNG enorme se guarda reducido, y uno roto no se vuelve a leer hasta que
         std.sys.Fs.write(broken, png)?
         assert load_code(broken) >= 0
         Platform.close()
+    }
+}
+
+test "carga JPEG, WebP y SVG por su contenido, con sus colores y su transparencia" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert Platform.open("formatos", 800, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        defer Platform.close()
+
+        // La extensión no cuenta.
+        let jpeg = dir.join("foto.png")?
+        std.sys.Fs.write(jpeg, unhex(JPEG_2X2)?)?
+        let a = loaded(jpeg)
+        assert a.width == 2 && a.height == 2 && load_image(jpeg) == .Some(a)
+        let shown = painted(dir, a, 2.0, 2.0)?
+        for (x, y) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] { assert color_at(shown, x, y) == 0x3264c7ff }
+        assert color_at(shown, 2, 0) == 0x00ff00ff && color_at(shown, 0, 2) == 0x00ff00ff
+
+        // Con opacidad 128 sobre verde: la mitad de cada color, y no más. Sin premultiplicar, el rojo sería 200.
+        let webp = dir.join("foto.jpg")?
+        std.sys.Fs.write(webp, unhex(WEBP_2X2)?)?
+        let b = loaded(webp)
+        assert b.width == 2 && b.height == 2 && b.id != a.id
+        let mixed = color_at(painted(dir, b, 2.0, 2.0)?, 1, 1)
+        let (red, green, blue) = (mixed >> 24, mixed >> 16 & 255, mixed >> 8 & 255)
+        assert red >= 99 && red <= 101 && green >= 176 && green <= 178 && blue >= 24 && blue <= 26
+
+        let logo = loaded("assets/bemd.svg")
+        assert logo.width == 512 && logo.height == 512
+        let drawn = painted(dir, logo, 512.0, 512.0)?
+        assert color_at(drawn, 20, 20) == 0x0a0a0aff && color_at(drawn, 256, 4) == 0x7a1020ff && color_at(drawn, 513, 20) == 0x00ff00ff
+    }
+}
+
+test "un SVG se mide por su documento, se guarda reducido y no abre otros archivos" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert Platform.open("svg", 800, 600, 1.0, HIDDEN | OFFSCREEN) == 0
+        defer Platform.close()
+        let file = dir.join("dibujo.svg")?
+        let red = "<rect width=\"100%\" height=\"100%\" fill=\"red\"/></svg>"
+        for (text, w, h) in [
+            ("<svg $SVG_NS>$red", 720u32, 400u32),
+            ("<svg $SVG_NS width=\"100%\" height=\"100%\">$red", 720, 400),
+            // Solo proporción: la mayor que cabe en 720×400.
+            ("<svg $SVG_NS viewBox=\"0 0 100 200\">$red", 200, 400),
+            ("\n  <svg $SVG_NS width=\"40\" height=\"50\">$red", 40, 50),
+            ("\u{feff}<?xml version=\"1.0\"?><svg $SVG_NS width=\"1in\" height=\"9.5\">$red", 96, 10),
+            ("<!-- hecho a mano -->\n<svg $SVG_NS width=\"30\" height=\"20\">$red", 30, 20),
+        ] {
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            Platform.image_clear_cache()
+            let m = loaded(file)
+            assert m.width == w && m.height == h
+            let p = painted(dir, m, w.to_f32(), h.to_f32())?
+            assert color_at(p, w.to_u64() / 2, h.to_u64() / 2) == 0xff0000ff && color_at(p, w.to_u64() + 1, 0) == 0x00ff00ff
+        }
+
+        // Más grande que lo que se guarda: se informa del tamaño real, y el dibujo entero cabe en su rectángulo.
+        std.sys.Fs.write(file, std.bytes.of_str("<svg $SVG_NS width=\"4000\" height=\"3000\"><rect x=\"2000\" y=\"1500\" width=\"2000\" height=\"1500\" fill=\"blue\"/></svg>"))?
+        let large = loaded(file)
+        assert large.width == 4000 && large.height == 3000
+        let p = painted(dir, large, 400.0, 300.0)?
+        assert color_at(p, 190, 140) == 0x00ff00ff && color_at(p, 210, 160) == 0x0000ffff && color_at(p, 395, 295) == 0x0000ffff
+
+        // El SVG nombra una imagen que existe y está a su lado: no se abre.
+        std.sys.Fs.write(dir.join("otra.png")?, std.sys.Fs.read(H1_PNG)?)?
+        let other = dir.join("otra.png")?
+        std.sys.Fs.write(file, std.bytes.of_str("<svg $SVG_NS width=\"60\" height=\"60\"><image href=\"otra.png\" width=\"60\" height=\"60\"/><image href=\"$other\" width=\"60\" height=\"60\"/></svg>"))?
+        assert area_of(painted(dir, loaded(file), 60.0, 60.0)?, 0x00ff00ff).count == 800 * 600
+
+        for (text, why) in [
+            ("<svg $SVG_NS width=\"8193\" height=\"9\"/>", "pasa de 8192 píxeles de lado"),
+            ("<svg $SVG_NS width=\"9\" height=\"1e30\"/>", "pasa de 8192 píxeles de lado"),
+            ("<svg $SVG_NS width=\"0\" height=\"9\"/>", "no tiene píxeles"),
+        ] {
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            assert load_code(file) < 0 && last_error() == "imagen: $why"
+        }
+        let padding = std.text.repeat(" ", 4 << 20)
+        std.sys.Fs.write(file, std.bytes.of_str("<svg $SVG_NS width=\"9\" height=\"9\">$padding</svg>"))?
+        assert load_code(file) < 0 && last_error() == "imagen: el archivo es demasiado grande"
+    }
+}
+
+test "un JPEG, un WebP o un SVG roto da un error limpio, y se recuerda hasta que el archivo cambia" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("rota")?
+        for good in [unhex(JPEG_2X2)?, unhex(WEBP_2X2)?] {
+            // Cortado por cualquier sitio.
+            for keep in 0..good.len() {
+                std.sys.Fs.write(file, good.slice(0, keep))?
+                Platform.image_clear_cache()
+                assert load_code(file) < 0
+                let why = last_error()
+                assert load_code(file) < 0 && last_error() == why
+            }
+            // Cada byte cambiado: puede verse mal o dar error, pero no romper nada.
+            for at in 0..good.len() {
+                let bad = good.slice(0, good.len())
+                bad[at] = 255 - bad[at]
+                std.sys.Fs.write(file, bad)?
+                Platform.image_clear_cache()
+                load_code(file)
+            }
+            std.sys.Fs.write(file, good)?
+            Platform.image_clear_cache()
+            assert load_code(file) >= 0
+        }
+
+        // 8193 de ancho en la cabecera: se rechaza sin decodificar.
+        let wide_jpeg = unhex(JPEG_2X2)?
+        wide_jpeg[165] = 0x20
+        wide_jpeg[166] = 0x01
+        let wide_webp = unhex(WEBP_2X2)?
+        wide_webp[21] = 0x00
+        wide_webp[22] = 0x60
+        for bad in [wide_jpeg, wide_webp] {
+            std.sys.Fs.write(file, bad)?
+            Platform.image_clear_cache()
+            assert load_code(file) < 0 && last_error() == "imagen: pasa de 8192 píxeles de lado"
+        }
+
+        let svg = dir.join("roto.svg")?
+        for text in ["<svg", "<svg $SVG_NS width=\"9\" height=\"9\"><rect", "<svg $SVG_NS><g></svg>", "<?xml version=\"1.0\"?><html/>", "<?xml", "<"] {
+            std.sys.Fs.write(svg, std.bytes.of_str(text))?
+            Platform.image_clear_cache()
+            for _ in 0..2 { assert load_code(svg) < 0 && last_error() == "imagen: el SVG está roto" }
+        }
+        Platform.image_clear_cache()
+    }
+}
+
+test "un SVG que pide un trabajo enorme se corta a tiempo, y no se vuelve a intentar" {
+    provide { std.sys.Host, std.os.Libc, Platform } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Cada grupo usa diez veces el anterior: 10^11 rectángulos en 3 KB.
+        let defs = "<g id=\"a0\"><rect width=\"9\" height=\"9\" opacity=\".5\"/></g>"
+        for i in 1..12u64 {
+            let uses = std.text.repeat("<use href=\"#a${i - 1}\" x=\"1\"/>", 10)
+            defs = "$defs<g id=\"a$i\">$uses</g>"
+        }
+        let file = dir.join("bomba.svg")?
+        std.sys.Fs.write(file, std.bytes.of_str("<svg $SVG_NS width=\"1600\" height=\"1600\"><defs>$defs</defs><use href=\"#a11\"/></svg>"))?
+        let begin = std.perf.now_ns()
+        assert load_code(file) < 0 && last_error() == "imagen: el SVG tarda demasiado en dibujarse"
+        let first = std.perf.now_ns() - begin
+        for _ in 0..20 { assert load_code(file) < 0 }
+        assert std.perf.now_ns() - begin - first < first / 10
+        Platform.image_clear_cache()
     }
 }
