@@ -38,6 +38,7 @@ const HELP: str = """
     bemd --bench [archivo.md]              mide la latencia por tecla; falla si no cumple los límites
     bemd --render-smoke img.png [arch.md]  guarda un fotograma en PNG, sin abrir ventana
          [--theme light|dark]              con el tema claro o el oscuro, que es el normal
+         [--mode live|read|split]          en el modo Viva, que es el normal, en Lectura o en Doble
     bemd --version
 
     --bench exige: mediana < 0.25 ms, p99 < 0.60 ms, desplazamiento < 1.0 ms y 0 fotogramas en reposo.
@@ -48,7 +49,7 @@ const HELP: str = """
 priv enum Command {
     Edit { path: Option<str> }
     Bench { path: Option<str> }
-    Smoke { image: str, path: Option<str>, light: bool }
+    Smoke { image: str, path: Option<str>, light: bool, mode: bemd_render.ViewMode }
     Show { options: ShowOptions }
     Help
     Version
@@ -85,6 +86,7 @@ priv fn parse_args(args: Vec<str>) -> Command {
 priv fn parse_smoke(args: Vec<str>) -> Command {
     let names: Vec<str> = []
     let light = false
+    let mode = bemd_render.ViewMode.Live
     let i: u64 = 1
     while i < args.len() {
         if args[i] == "--theme" {
@@ -96,11 +98,21 @@ priv fn parse_smoke(args: Vec<str>) -> Command {
             i += 2
             continue
         }
+        if args[i] == "--mode" {
+            match args.get_cloned(i + 1) {
+                .Some("live") => { mode = .Live }
+                .Some("read") => { mode = .Read }
+                .Some("split") => { mode = .Split }
+                _ => { return .Wrong("--mode pide live, read o split") }
+            }
+            i += 2
+            continue
+        }
         names.push(args[i].clone())
         i += 1
     }
     let .Some(image) = names.get_cloned(0) else { return .Wrong("falta la ruta del PNG en --render-smoke") }
-    if names.len() > 2 { extra(names[2]) } else { .Smoke { image, path: names.get_cloned(1), light } }
+    if names.len() > 2 { extra(names[2]) } else { .Smoke { image, path: names.get_cloned(1), light, mode } }
 }
 
 priv fn parse_show(args: Vec<str>) -> Command {
@@ -933,6 +945,7 @@ priv fn Session.adopt(mut s: Session, bytes: [u8]) {
 priv fn Session.patch(mut s: Session, d: Difference, text: [u8]) {
     // Un arrastre a medias parte de un sitio del texto de antes.
     s.editor.release()
+    s.editor.view.slash_close()
     let was = s.editor.selection
     s.editor.history.break_group()
     s.editor.replace(d.at, d.removed, text)
@@ -1208,17 +1221,18 @@ priv fn Session.autosave_wait(s: Session, now_ns: u64) -> Option<u64> {
     if s.editor.path.is_none() || s.editor.view.diff_open() { .None } else { s.tracker.autosave_wait(now_ns) }
 }
 
-/// Cuánto puede dormir el bucle: hasta el próximo autoguardado, hasta quitar la barra de scroll, hasta el
-/// siguiente fotograma de un efecto, o sin límite (-1).
+/// Cuánto puede dormir el bucle: hasta el próximo autoguardado, hasta quitar la barra de scroll o un
+/// «Copiado», hasta el siguiente fotograma de un efecto, o sin límite (-1).
 pub fn Session.timeout_ms(s: Session, now_ns: u64) -> i32 {
-    let ns = std.num.min(s.autosave_wait(now_ns) ?? std.u64.MAX, s.editor.scrollbar_wait(now_ns) ?? std.u64.MAX)
+    let ns = s.autosave_wait(now_ns) ?? std.u64.MAX
+    for wait in [s.editor.scrollbar_wait(now_ns), s.editor.copied_wait(now_ns)] { ns = std.num.min(ns, wait ?? std.u64.MAX) }
     let moving = s.editor.view.blood_fx && s.editor.view.fx.is_active()
     if ns == std.u64.MAX { return if moving { FX_FRAME_MS } else { -1 } }
     let ms = ((ns + 999_999) / 1_000_000).to_i32()
     if moving { std.num.min(ms, FX_FRAME_MS) } else { ms }
 }
 
-/// Avanza los efectos, autoguarda y quita la barra de scroll, si toca. Va antes de cada fotograma: el que
+/// Avanza los efectos, autoguarda y quita la barra de scroll y el «Copiado», si toca. Va antes de cada fotograma: el que
 /// sigue al final de un efecto ya sale limpio.
 pub fn Session.tick(mut s: Session, now_ns: u64) needs { Platform, bemd_render.Shaper, std.sys.Fs, std.os.Libc } {
     s.editor.tick(now_ns)
@@ -1297,11 +1311,12 @@ priv fn Session.run(mut s: Session) needs { Platform, bemd_render.Shaper, bemd_r
 
 /// Un fotograma real a PNG. Con la muestra, además teclea acentos por la cola de eventos y
 /// deja una tecla muerta a medias.
-priv fn smoke(image: str, path: Option<str>, light: bool) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn smoke(image: str, path: Option<str>, light: bool, mode: bemd_render.ViewMode) -> u8 needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let .Some(bytes) = load(path) else { return 1 }
     if !open_window("bemd", TEST_SCALE, HIDDEN) { return 1 }
     let e = Editor.new(bytes, path.clone(), window_size())
     e.view.set_light(light)
+    e.set_mode(mode)
     // Las gotas dependen del reloj, y dos capturas iguales tienen que salir idénticas.
     e.view.blood_fx = false
     let ev = Event {}
@@ -1337,7 +1352,7 @@ pub fn main() -> u8 {
         match parse_args(std.os.args()) {
             .Edit(path) => edit(path)
             .Bench(path) => measure(path)
-            .Smoke { image, path, light } => smoke(image, path, light)
+            .Smoke { image, path, light, mode } => smoke(image, path, light, mode)
             .Show(options) => show(options)
             .Help => {
                 std.sys.Stdio.write_out(HELP) ?? ()

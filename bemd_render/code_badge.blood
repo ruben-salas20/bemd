@@ -181,3 +181,78 @@ priv fn push_dedented(line: [u8], strip: u64, mut out: Vec<u8>) {
     }
     push_line(line[i..line.len()], mut out)
 }
+
+// ---- En el documento ----
+
+/// Textos distintos que se guardan pintados. Escribir un lenguaje deja uno por letra.
+const BADGES_KEPT: u64 = 32
+
+/// Suelta los textos guardados cuando son demasiados. Va antes de dibujar: los del fotograma en curso hacen falta.
+priv fn trim_badges(mut v: View) {
+    if v.badges.len() <= BADGES_KEPT { return }
+    for l in v.badges { if l.strip is .Some(s) { v.atlas.release(s) } }
+    v.badges.clear()
+}
+
+/// La pastilla del bloque de código que tiene `leaf`, encima de su caja, y su sitio en `code_spots`. `start` es
+/// donde empieza el bloque de `bemd_core`. El panel crudo no lleva. Falso si faltó sitio en el atlas.
+priv fn emit_code_button(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, start: u64) -> bool needs { Shaper, Painter } {
+    if v.raw { return true }
+    let .Some((first, last)) = code_rows(v, group, leaf) else { return true }
+    // Con letra pequeña encoge con ella, para no salirse de la línea de la valla. Con letra grande no crece.
+    let k = std.num.min(v.scale, v.ui_scale)
+    let top = leaf_y(v, group, first) - CODE_PAD * v.scale
+    if top > v.height || top + (BADGE_INSET + BADGE_HEIGHT + 1.0) * k < 0.0 { return true }
+    let (x, w) = if is_list_code(v, group, first) {
+        let indent = leaf_indent(v, group, first) - code_inset(v, group, first)
+        (column_left(v) + indent, v.column - indent)
+    } else {
+        let side = CODE_SIDE * v.ui_scale
+        (column_left(v) - side, v.column + 2.0 * side)
+    }
+
+    let opening = v.groups[group].leaves[first].part
+    let closing = v.groups[group].leaves[last].part
+    let from = start + opening.from
+    v.text.clear()
+    d.buffer.copy_into(from, from + std.num.min(opening.body, FENCE_READ), mut v.text)
+    // El código con sangría no tiene la línea de la valla: si su texto llega hasta el botón, va sin él.
+    let reach = column_left(v) + leaf_indent(v, group, first) + v.groups[group].leaves[first].width.to_f32()
+    if opening_fence_at(v.text).is_none() && reach > x + w - (BADGE_INSET + COPY_WIDTH) * k { return true }
+
+    v.badge_texts.clear()
+    let rect = emit_code_badge(x, top, w, k, fence_language(v.text), v.copied == .Some(from), v.pal, mut v.draws, mut v.badge_texts)
+    if rect.w <= 0.0 { return true }
+    v.code_spots.push(CodeCopySpot { block_from: from, block_len: closing.from + closing.body - opening.from, margin: opening.margin.to_u64(), rect })
+    for n in 0..v.badge_texts.len() {
+        let at = kept_badge(mut v, n)
+        if !paint_label(mut v.badges[at], mut v.atlas, mut v.cost, k) { return false }
+        if v.badges[at].strip is .Some(s) && v.badge_texts[n].draw(s, k) is .Some(x) { v.draws.push(x) }
+    }
+    true
+}
+
+/// Lo que se lee de la línea de la valla para saber su lenguaje, en bytes.
+const FENCE_READ: u64 = 200
+
+/// Dónde está en `badges` el texto `n` de `badge_texts`.
+priv fn kept_badge(mut v: View, n: u64) -> u64 {
+    for i in 0..v.badges.len() {
+        let known: [u8] = v.badges[i].text
+        if v.badges[i].para == v.badge_texts[n].para && std.slice.eq(known, v.badge_texts[n].text.view_of()) { return i }
+    }
+    let l = new_label(v.badge_texts[n].para)
+    set_label(mut l, v.badge_texts[n].text)
+    v.badges.push(l)
+    v.badges.len() - 1
+}
+
+/// El botón «Copiar» que hay bajo un punto. `.None` si lo tapa una barra o un panel.
+pub fn View.code_copy_at(v: View, x: f32, y: f32) -> Option<CodeCopySpot> {
+    if !contains(frame_of(v).body, x, y) || has_palette(v) || v.search_bar.open && contains(v.search_bar.area, x, y) { return .None }
+    for s in v.code_spots { if contains(s.rect, x, y) { return .Some(s) } }
+    .None
+}
+
+/// El bloque que empieza en `from` dice «Copiado», hasta que se edite el texto o se llame con `.None`.
+pub fn View.mark_copied(mut v: View, from: Option<u64>) { v.copied = from }

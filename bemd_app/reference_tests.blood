@@ -61,6 +61,13 @@ priv fn Picture.below(p: Picture, y: u64) -> Picture {
     Picture { width: p.width, height: p.height - y, rgb: p.rgb.slice(y * p.width * 3, p.rgb.len()) }
 }
 
+/// Lo que hay a la izquierda de la columna `x`.
+priv fn Picture.before(p: Picture, x: u64) -> Picture {
+    let rgb: Vec<u8> = []
+    for y in 0..p.height { rgb.push_bytes(p.rgb.view_of()[y * p.width * 3..(y * p.width + x) * 3]) }
+    Picture { width: x, height: p.height, rgb }
+}
+
 /// Píxeles que se apartan más de `TOLERANCE`.
 priv fn Picture.differs(a: Picture, b: Picture) -> u64 {
     if a.width != b.width || a.height != b.height { return std.u64.MAX }
@@ -223,7 +230,8 @@ test "cada elemento se ve como dice la sección 2 del diseño" {
         let front = picture_of("frontmatter", "---\nname: demo\ndescription: >\n  Usar cuando: haga falta\nmetadata:\n  type: user\n---", dir)?
         assert front.find(bemd_render.CLAVE_YAML).count > 0 && front.find(bemd_render.HUESO_MEDIO).count > 0
         for (p, lines) in [(code, 3u64), (front, 7)] {
-            let border = p.find(bemd_render.COAGULO)
+            // La raya de la pastilla «blood · Copiar», arriba a la derecha, es del mismo color.
+            let border = p.before(LEFT + 600).find(bemd_render.COAGULO)
             assert border.x == LEFT - 25 && border.w == 3 && border.count == border.w * border.h
             assert border.h == lines * 28 + 40
             let panel = p.find(bemd_render.SUPERFICIE)
@@ -294,7 +302,10 @@ test "código, tablas, notas, casillas e imágenes se ven como dice la sección 
         let panel = framed.below(45).find(bemd_render.SUPERFICIE)
         assert panel.x == LEFT + 40 + 3 && panel.x + panel.w == LEFT + 900
         assert framed.find(bemd_render.COAGULO).x == LEFT + 40 && framed.find(bemd_render.MARCADOR).count == 0
-        assert framed.find(bemd_render.SUPERFICIE_ALTA).count == 0 && framed.find(bemd_render.TONO_PALABRA_CLAVE).count > 0
+        // El código no va como código en línea: ese color solo lo lleva la pastilla «go · Copiar».
+        let pill = framed.find(bemd_render.SUPERFICIE_ALTA)
+        assert pill.h == 28 && pill.x > LEFT + 700 && pill.x + pill.w < LEFT + 900
+        assert framed.find(bemd_render.TONO_PALABRA_CLAVE).count > 0
         let entered = picture_with("lista-codigo-activa", snippet, .Some(bemd_core.Selection.at((snippet.find("hola") ?? 0) + 2)), dir)?
         let still = entered.below(45).find(bemd_render.SUPERFICIE)
         assert entered.find(bemd_render.MARCADOR).count > 0 && Box { count: panel.count, ..still } == panel

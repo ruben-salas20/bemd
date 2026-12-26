@@ -35,6 +35,8 @@ Blood cambia entre versiones sin mantener compatibilidad. Trabaja con la 0.0.20,
 | Buscar en la carpeta | `bemd_core/folder_search.blood`, `bemd_app/folder_search_io.blood`, `bemd_render/sidebar_search.blood` |
 | Crear, renombrar o tirar | `bemd_app/file_ops.blood`, `bemd_render/file_menu.blood` (el menú de clic derecho) |
 | La paleta `Ctrl+T` | `bemd_render/unified_palette.blood` |
+| El menú `/` | `bemd_render/slash_menu.blood`. Cuándo se abre y cómo inserta, en `bemd_app/editor.blood` |
+| El botón `Copiar` del código | `bemd_render/code_badge.blood` |
 | Un color | `bemd_render/theme.blood`, el único sitio con colores. Cambia `DARK` y `LIGHT`, y pinta siempre con la `Palette` que recibes |
 | Qué tema se usa y cuándo cambia | `Session.follow_theme` en `bemd_app/main.blood` y `bp_system_theme` en `bemd_app/c/bemd_platform.c` |
 | Un tamaño o un margen | `bemd_render/style.blood` |
@@ -77,7 +79,7 @@ Un cambio que rompa uno de estos puntos no se acepta. Si tu tarea parece exigirl
 
 1. **Reproduce.** En un fallo, escribe primero el test que falla.
 2. **Edita y prueba solo lo cercano:** `blood test bemd_core -k "texto del nombre"`.
-3. **Mira el resultado** si cambia la pantalla: `./bemd --render-smoke /tmp/bemd.png archivo.md` guarda un fotograma sin abrir ventana. Con `--theme light`, en claro.
+3. **Mira el resultado** si cambia la pantalla: `./bemd --render-smoke /tmp/bemd.png archivo.md` guarda un fotograma sin abrir ventana. Con `--theme light`, en claro; con `--mode split`, en Doble.
 4. **Pasa la puerta de calidad.**
 5. **Actualiza los documentos** si cambió un atajo, una clave, una medida o un límite.
 

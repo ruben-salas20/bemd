@@ -71,6 +71,7 @@ priv struct Panels {
     diff: Vec<Label>
     help: Vec<Label>
     table: Vec<Label>
+    slash: Vec<Label>
 }
 
 /// Un campo del panel lateral solo cuenta si se ve: el panel puede ocultarse con él abierto.
@@ -94,6 +95,30 @@ pub fn View.type_in_document(mut v: View) {
 
 /// Hay una paleta abierta, que se cierra con un clic fuera de ella.
 priv fn has_palette(v: View) -> bool { v.palette.open || v.unified.open }
+
+// ---- Menú `/` ----
+
+pub fn View.slash_open(v: View) -> bool { v.slash.open }
+
+pub fn View.slash_close(mut v: View) { v.slash.close() }
+
+/// Cuántos bloques ofrece.
+pub fn View.slash_len(v: View) -> u64 { v.slash.len() }
+
+/// Abre el menú para el `/` que hay en `offset`, o lo pone al día con lo que se ha escrito detrás.
+pub fn View.sync_slash(mut v: View, offset: u64, query: str) {
+    let fresh = !v.slash.open || v.slash.anchor_offset != offset
+    if fresh { v.slash.open_at(offset) }
+    // Filtrar vuelve a la primera entrada: con el mismo filtro se perdería la elegida.
+    if !fresh && v.slash.query == query { return }
+    v.slash.set_query(query)
+    // Más abajo, `---` no abre un frontmatter: sería una regla.
+    if offset > 0 { v.slash.hits.retain { kind => kind != .Frontmatter } }
+}
+
+pub fn View.slash_key(mut v: View, key: PaletteKey) -> SlashAction { v.slash.key(key) }
+
+pub fn View.slash_hit(mut v: View, x: f32, y: f32) -> SlashAction { v.slash.hit_click(x, y) }
 
 // ---- Búsqueda ----
 
@@ -538,6 +563,8 @@ priv fn emit_panels(mut v: View, frame: ChromeLayout) -> bool needs { Shaper, Pa
     if !emit_paint(v.sidebar.paint, mut v.panels.index, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
     // Encima del panel lateral, que llega hasta la barra, y debajo de lo que se abre sobre la página.
     if frame.top.h > 0.0 { emit_blood_bar_edge(frame.top.x, frame.top.h, frame.top.w, k, pal, mut v.draws) }
+    v.slash.update(v.caret_rect(), frame, pal)
+    if !emit_paint(v.slash.paint, mut v.panels.slash, mut v.atlas, mut v.cost, mut v.draws, k, false) { return false }
     v.search_bar.update(frame, v.search)
     if !emit_paint(v.search_bar.paint, mut v.panels.search, mut v.atlas, mut v.cost, mut v.draws, k, typing == .Search) { return false }
     v.palette.update(frame, v.headings)

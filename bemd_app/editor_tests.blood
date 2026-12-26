@@ -160,6 +160,8 @@ test "los argumentos se leen sin sorpresas" {
     assert parse_args(["a.md"]) is .Edit(p) && p.is_some()
     assert parse_args(["--bench-phase0"]) is .Bench(p) && p.is_none()
     assert parse_args(["--render-smoke", "x.png", "a.md"]) is .Smoke { path, .. } && path.is_some()
+    assert parse_args(["--render-smoke", "x.png", "--mode", "split", "a.md", "--theme", "light"]) is .Smoke { mode, light, path, .. } && mode == .Split && light && path.is_some()
+    assert parse_args(["--render-smoke", "x.png", "--mode", "otro"]) is .Wrong(_)
     assert parse_args(["--render-smoke"]) is .Wrong(_)
     assert parse_args(["--nada"]) is .Wrong(_)
     assert parse_args(["a.md", "b.md"]) is .Wrong(_)
@@ -469,7 +471,7 @@ test "un clic cae junto al puntero, con la fuente real, y arrastrar, doble y tri
         for i in 0..1500u64 {
             let x = (i * 137 % w.width.to_u64()).to_f32()
             let y = (i * 89 % w.height.to_u64()).to_f32()
-            if !(e.view.toolbar_at(x, y) is .None) { continue }
+            if !(e.view.toolbar_at(x, y) is .None) || e.view.code_copy_at(x, y).is_some() { continue }
             mouse(mut e, EV_MOUSE_DOWN, x, y, 1, 0)
             let r = e.view.caret_rect()
             assert e.selection.is_empty()
@@ -3583,6 +3585,195 @@ test "en Lectura las flechas, las páginas, Inicio, Fin y el espacio desplazan d
         send(mut live, EV_KEY, ' ', 0, "")
         send(mut live, EV_TEXT, 0, 0, " ")
         assert text_of(live) == "a b"
+        Platform.close()
+    }
+}
+
+// ---- Menú `/` y botón «Copiar» del código ----
+
+/// Teclea `text` letra a letra, sin dibujar entre medias si `burst`.
+priv fn write_out(mut e: Editor, text: str, burst: bool) needs { Platform, bemd_render.Shaper, bemd_render.Painter, std.sys.Fs, std.os.Libc } {
+    for c in text.chars() {
+        let one = ""
+        std.text.push_char(mut one, c)
+        Platform.inject(EV_TEXT, 0, 0, one)
+        let ev = Event {}
+        while Platform.next_event(mut ev, 0) == 1 { e.handle(ev) }
+        if !burst { e.render() }
+    }
+}
+
+test "/tab y Enter insertan una tabla, y cada bloque entra como Markdown válido" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("bloques", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        for burst in [false, true] {
+            for (from, typed, to) in [
+                ("# T\n\n|", "/tab", "# T\n\n| Columna 1| | Columna 2 |\n|---|---|\n|  |  |"),
+                ("# T\n\n|\n\nFin", "/código", "# T\n\n```|\n\n```\n\nFin"), ("|", "/front", "---\nname: |\ndescription: \n---\n"),
+                // Pegado a un texto, `---` lo haría título; y un aviso se uniría a la cita de arriba.
+                ("uno\n|", "/regla", "uno\n\n---\n\n|"), ("> uno\n|", "/nota", "> uno\n\n> [!NOTE]\n> |"), ("- a\n|", "/todo", "- a\n- [ ] |"),
+                // En un elemento de lista, todas las líneas llevan su sangría.
+                ("- a\n\n  |", "/code", "- a\n\n  ```|\n  \n  ```"),
+            ] {
+                for crlf in [false, true] {
+                    let eol = if crlf { "\r\n" } else { "\n" }
+                    // Un archivo sin ningún salto se queda con `\n`.
+                    if crlf && !from.contains("\n") { continue }
+                    let e = load_marked(from.replace("\n", eol))
+                    e.render()
+                    write_out(mut e, typed, burst)
+                    assert e.view.slash_open() && e.view.slash_len() > 0
+                    let before = show_marked(e)
+                    tap(mut e, KEY_ENTER, 0)
+                    // La tabla del ejemplo lleva una `|` propia antes del cursor: se compara el texto y el sitio.
+                    let want = to.replace("\n", eol)
+                    let got = show_marked(e)
+                    if got != want { dbg(got.clone()) }
+                    assert got == want && !e.view.slash_open()
+                    if typed == "/tab" { assert e.view.table_at(e.doc, e.selection.head).is_some() }
+                    tap(mut e, 'z', MOD_CTRL)
+                    assert show_marked(e) == before && !e.view.slash_open()
+                }
+            }
+        }
+        Platform.close()
+    }
+}
+
+test "el menú de bloques no se abre en código, frontmatter, tablas ni HTML, ni detrás de otro texto" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("bloques", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        for from in [
+            "```\n|\n```", "```\n|", "- a\n\n  ```\n  |\n  ```", "a\n\n    b\n    |", "---\nname: x\n|\n---\n", "| a |\n|---|\n|", "<div>\n|\n</div>",
+            "https:/|", "a |", "- |", "> |", "| b",
+        ] {
+            // Aquí `|` también es Markdown: el cursor es el último.
+            let at = if from.starts_with("| a") { from.len() - 1 } else { from.find("|") ?? 0 }
+            let e = Editor.new("${from[0..at]}${from[at + 1..from.len()]}", .None, window_size())
+            e.selection = bemd_core.Selection.at(at)
+            e.render()
+            write_out(mut e, "/tab", false)
+            if e.view.slash_open() { dbg(from.clone()) }
+            assert !e.view.slash_open() && text_of(e).contains("/tab")
+        }
+        for mode in [bemd_render.ViewMode.Read, .Split] {
+            let e = load_marked("uno\n\n|")
+            e.set_mode(mode)
+            e.render()
+            write_out(mut e, "/tab", false)
+            assert !e.view.slash_open()
+        }
+        Platform.close()
+    }
+}
+
+test "el menú de bloques se recorre con las flechas y el ratón, y se cierra con Esc o al salir del filtro" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("bloques", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let e = load_marked("uno\n\n|")
+        e.render()
+        write_out(mut e, "/", false)
+        assert e.view.slash_open() && e.view.slash.area.h > 0.0
+        // Lejos del principio del archivo no se ofrece el frontmatter.
+        assert e.view.slash_len() == 8 && !e.view.slash.hits.contains(.Frontmatter)
+        tap(mut e, KEY_DOWN, 0)
+        // Una tecla sin efecto no devuelve la elección al principio.
+        tap(mut e, 0, 0)
+        assert e.view.slash.selected == 1 && show_marked(e) == "uno\n\n/|"
+        tap(mut e, KEY_UP, 0)
+        assert e.view.slash.selected == 0
+
+        // Un clic en una fila la inserta, y el segundo de un doble clic no toca nada.
+        let (x, y) = label_center(e.view.slash.paint, "Consejo")
+        click(mut e, x, y, 1)
+        click(mut e, x, y, 2)
+        assert show_marked(e) == "uno\n\n> [!TIP]\n> |"
+
+        // Con Esc sigue cerrado aunque se siga escribiendo, hasta otro `/`.
+        e = load_marked("uno\n\n|")
+        e.render()
+        write_out(mut e, "/ta", false)
+        tap(mut e, KEY_ESCAPE, 0)
+        write_out(mut e, "b", false)
+        assert !e.view.slash_open() && show_marked(e) == "uno\n\n/tab|"
+        for _ in 0..4u32 { tap(mut e, KEY_BACKSPACE, 0) }
+        write_out(mut e, "/t", false)
+        assert e.view.slash_open()
+        // Borrar el filtro lo amplía, y borrar el `/` lo cierra.
+        tap(mut e, KEY_BACKSPACE, 0)
+        assert e.view.slash_len() == 8
+        tap(mut e, KEY_BACKSPACE, 0)
+        assert !e.view.slash_open()
+
+        // Mover el cursor, un espacio, otro modo, la ayuda o la búsqueda lo cierran.
+        for (key, mods, text) in [(KEY_LEFT, 0u32, ""), (KEY_HOME, 0, ""), (0, 0, " "), ('e', MOD_CTRL, ""), (KEY_F1, 0, ""), ('f', MOD_CTRL, "")] {
+            e = load_marked("uno\n\n|")
+            e.render()
+            write_out(mut e, "/ta", false)
+            assert e.view.slash_open()
+            if text == "" { tap(mut e, key, mods) } else { write_out(mut e, text, false) }
+            assert !e.view.slash_open()
+        }
+        // Un clic fuera lo cierra y pone el cursor donde se pulsa.
+        e = load_marked("uno\n\n|")
+        e.render()
+        write_out(mut e, "/", false)
+        let (left, top) = point_of(mut e, 0)
+        click(mut e, left, top, 1)
+        assert !e.view.slash_open() && show_marked(e) == "|uno\n\n/"
+
+        // Sin resultados, Enter es un salto de línea.
+        e = load_marked("uno\n\n|")
+        e.render()
+        write_out(mut e, "/zz", false)
+        assert e.view.slash_open() && e.view.slash_len() == 0
+        tap(mut e, KEY_ENTER, 0)
+        assert !e.view.slash_open() && show_marked(e) == "uno\n\n/zz\n|"
+        Platform.close()
+    }
+}
+
+test "Copiar en un bloque de código copia el código limpio, avisa y vuelve a dormir" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("copiar", 1300, 800, 1.0, HIDDEN | OFFSCREEN) == 0
+        for eol in ["\n", "\r\n"] {
+            let text = "- uno\n\n  ```go\n  func a() {\n      b\n  }\n  ```\n\n```sh\nls -la\n\n```\n\nFin".replace("\n", eol)
+            for mode in [bemd_render.ViewMode.Live, .Read, .Split] {
+                let s = Session.new(text, .None, .None)
+                s.editor.view.blood_fx = false
+                s.editor.set_mode(mode)
+                s.editor.render()
+                let caret = s.editor.selection
+                assert s.editor.view.code_spots.len() == 2
+                for (i, want) in [(0u64, "func a() {\n    b\n}"), (1, "ls -la\n")] {
+                    let r = s.editor.view.code_spots[i].rect
+                    assert set_clipboard("previo")
+                    click(mut s.editor, r.x + r.w / 2.0, r.y + r.h / 2.0, 1)
+                    assert s.editor.view.chrome.notice == "Código copiado"
+                    click(mut s.editor, r.x + r.w / 2.0, r.y + r.h / 2.0, 2)
+                    assert (clipboard_text() ?? "") == want
+                    assert s.editor.view.copied == .Some(s.editor.view.code_spots[i].block_from)
+                    assert s.editor.selection == caret && s.editor.drag.is_none() && !s.editor.unsaved()
+                }
+                // «Copiado» despierta el bucle una sola vez, para quitarlo.
+                let now = std.perf.now_ns()
+                let wait = s.timeout_ms(now)
+                assert wait > 0 && wait <= 1200
+                s.tick(now + 1_200_000_000)
+                assert s.editor.view.copied.is_none() && s.timeout_ms(now) == -1
+            }
+        }
+        // Un bloque vacío no toca el portapapeles.
+        let e = Editor.new("```\n```\n\nFin", .None, window_size())
+        e.selection = bemd_core.Selection.at(e.doc.buffer.len())
+        e.render()
+        let r = e.view.code_spots[0].rect
+        assert set_clipboard("previo")
+        // El segundo clic de un doble clic que empezó en el texto tampoco es para el botón.
+        click(mut e, r.x + 5.0, r.y + 5.0, 2)
+        assert e.view.chrome.notice == ""
+        click(mut e, r.x + 5.0, r.y + 5.0, 1)
+        assert clipboard_text() == .Some("previo") && e.view.chrome.notice == "Este bloque no tiene código"
         Platform.close()
     }
 }

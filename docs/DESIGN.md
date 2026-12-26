@@ -201,6 +201,8 @@ Tampoco cambian los márgenes de la página.
 | Panel lateral | 300 px, oculto al abrir | Pestañas «Títulos», «Archivos» y «Buscar», de 40 px de alto. En «Archivos»: el nombre de la carpeta con «Cambiar», y el árbol. Las subcarpetas empiezan plegadas |
 | Filas del panel lateral | 32 px, sangría de 16 | La activa es una tarjeta `seleccion` con barra `arterial` de 2 px, a 6 px de los bordes. En «Buscar», 30 px la cabecera de cada archivo y 28 px sus líneas |
 | Menú de clic derecho | 228 px, en el puntero | Solo en «Archivos»: `Nuevo archivo`, `Nueva carpeta`, `Renombrar` y, aparte, `Enviar a la papelera`. En el espacio vacío, solo los dos primeros |
+| Menú `/` | 268 px, a 4 px del cursor | Filas de 30 px con el nombre del bloque y su sintaxis. Se abre hacia arriba si debajo no cabe |
+| Pastilla de código | 24 px de alto, a 6 px de la esquina | Lenguaje y `Copiar`, arriba a la derecha de la caja. Si falta ancho, se va primero el lenguaje. No crece con la letra grande |
 | Paleta (`Ctrl+T`) | Centrada | Archivos de la carpeta y recientes; con `>`, comandos; con `#`, títulos |
 | Revisión de cambios (`Alt+V`) | El ancho de la columna | Cada bloque distinto, con «Aceptar» y «Rechazar» |
 | Botones de tabla | 22 px, 4 px por encima de la tabla | `+ Fila`, `− Fila`, `+ Col`, `− Col`. Solo en la tabla del cursor, en la vista viva |
@@ -220,7 +222,7 @@ Tampoco cambian los márgenes de la página.
 | Cuándo | Qué se ve |
 |---|---|
 | Al teclear | Una o dos gotas caen desde el cursor |
-| Al saltar de línea, borrar una selección o marcar una casilla | Una salpicadura de seis gotas |
+| Al saltar de línea, borrar una selección, marcar una casilla o copiar un bloque de código | Una salpicadura de seis gotas |
 | Al guardar, también con el autoguardado | Un pulso recorre el borde de la barra superior |
 
 - **Coste:** mientras hay algo en marcha se dibuja un fotograma cada 16 ms. Las gotas no piden memoria al moverse.
@@ -255,6 +257,10 @@ En Doble, la izquierda enseña todos los bytes del archivo en letra monoespaciad
   - `#título` salta a ese título, con los nombres que genera GitHub.
   - Una ruta relativa parte de la carpeta del documento y se abre en `bemd`, con la pregunta por los cambios sin guardar. Nunca se ejecuta ni se pasa al sistema.
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
+- **Botón `Copiar`:** sale en cada bloque de código, también dentro de una lista, en Viva, en Lectura y a la derecha en Doble. En el Markdown crudo, no.
+  - Copia el código sin las vallas, sin la sangría de su elemento y con saltos `\n`.
+  - Dice «Copiado» en verde durante 1200 ms. Después hay un fotograma que lo quita, y el bucle duerme.
+  - El código con sangría y sin vallas no tiene una línea libre arriba. Si su texto llega hasta el botón, va sin él.
 - **Código dentro de una lista:** se ve igual, en una caja que empieza donde el texto de su elemento y acaba con la columna. Hay 12 px entre la caja y el texto del elemento.
   - Lo que hay entre las vallas es literal: una tabla o una lista escritas ahí no se dibujan.
   - Con el cursor en el código no cuelga la marca del elemento (`1.`, `-`) en el margen, salvo si la valla va en su misma línea.
@@ -301,6 +307,14 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 - **Deshacer:** agrupa lo tecleado hasta una pausa de 600 ms, un salto de línea o un movimiento del cursor.
 - **Portapapeles:** copia Markdown. En modo Lectura copia el texto sin marcas.
 - **Listas:** `Enter` continúa la lista, y en un elemento vacío la cierra. `Tab` y `Shift+Tab` cambian el nivel.
+- **Código:** `Enter` repite la sangría de la línea, también dentro de una lista.
+- **Menú `/`:** se abre al teclear `/` en una línea vacía, solo en la vista viva y fuera de código, frontmatter, tablas y HTML.
+  - Lo que se teclea detrás filtra. `↑` y `↓` eligen, `Enter` o un clic insertan y `Esc` cierra. Tras `Esc` no se reabre para esa misma `/`.
+  - Sin resultados, `Enter` cierra el menú y hace su salto normal.
+  - El bloque sustituye a `/filtro` en una sola edición, que se deshace de una vez.
+  - Si la línea de arriba tiene texto, añade antes una línea vacía para que el bloque no se una al párrafo. La lista de tareas no la necesita.
+  - En un elemento de lista, todas las líneas del bloque repiten su sangría.
+  - `Frontmatter` solo se ofrece al principio del archivo, el único sitio donde vale.
 - **Tablas:** `Tab` y `Shift+Tab` van a la celda siguiente y a la anterior; `Enter`, a la de debajo. En la última celda, `Tab` añade una fila; en la última fila, también `Enter`. `←` y `→` saltan de celda en los bordes, y `↑` y `↓` conservan la columna. Las flechas salen de la tabla por sus cuatro lados.
 
 | Atajo | Acción |
@@ -321,6 +335,7 @@ En ese caso se mantiene fija en pantalla la línea del cursor.
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
 | `Ctrl+Enter` / `Ctrl+Shift+→` | En una tabla, añadir una fila debajo / una columna a la derecha |
 | `Ctrl++`, `Ctrl+-`, `Ctrl` + rueda, `Ctrl+0` | Tamaño del texto, de píxel en píxel |
+| `/` en una línea vacía | Insertar un bloque |
 | `F1` o `Ctrl+/` | Ver todos los atajos |
 
 En los teclados español y latinoamericano `/` es `Shift+7`, así que `Ctrl+/` se pulsa como `Ctrl+Shift+7`.
@@ -399,6 +414,8 @@ Las piezas de la v2 se reparten así:
 | Gestionar archivos | – | `sidebar_files.blood` | `file_ops.blood`, `folder.blood` |
 | Paleta `Ctrl+T` | `outline.blood` | `unified_palette.blood` | `state.blood` (recientes) |
 | Enlaces y reemplazar | `links.blood`, `search.blood` | `overlay.blood` | `editor.blood`, `main.blood` |
+| Menú `/` | – | `slash_menu.blood`, `panels.blood` | `editor.blood` |
+| Botón `Copiar` del código | – | `code_badge.blood` | `editor.blood` |
 | Tema claro y oscuro | – | `theme.blood`, `View.set_light` en `scene.blood` | `main.blood`, `config.blood`, `c/bemd_platform.c` |
 
 - **Imágenes:** Cairo lee PNG; libjpeg, JPEG; libwebp, WebP; y librsvg, SVG.
@@ -650,6 +667,7 @@ blood build bemd_app.main -o ./bemd
 ./bemd archivo.md                       # editar
 ./bemd --bench                          # latencia por tecla; falla si no pasa la puerta
 ./bemd --render-smoke /tmp/bemd.png     # captura sin mostrar ventana; admite --theme light|dark
+                                        # y --mode live|read|split
 ```
 
 Compilar necesita espacio temporal. Si `/tmp` está lleno, define `TMPDIR` en otro disco.
@@ -700,6 +718,7 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | El título propio de un callout se ve en un solo estilo y en una línea: sin negrita ni código, sin enlaces que pulsar, y cortado si no cabe en la columna | Sin plan |
 | Un tema de Omarchy modificado a mano, sin cambiar de tema, no se nota hasta el próximo cambio | Sin plan |
 | Cada tecla pide memoria una o dos veces en Blood: el historial guarda lo tecleado. Editar, componer y pintar ya no piden | Sin plan |
+| Con un bloque de código a la vista, cada fotograma pide memoria dos veces más para su pastilla. En `--bench` son 336 peticiones por cada 100 teclas, frente a 136 | Sin plan: cuesta unos 0.006 ms por tecla |
 
 ### 7.4 Decisión por confirmar
 

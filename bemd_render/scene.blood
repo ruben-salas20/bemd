@@ -351,6 +351,14 @@ pub struct View {
     priv panels: Panels
     /// Los botones de la tabla del cursor.
     priv table_bar: OverlayPaint
+    /// El menú `/` de bloques, junto al cursor.
+    priv slash: SlashMenu
+    /// Los botones «Copiar» del último fotograma, y el bloque que se acaba de copiar.
+    priv code_spots: Vec<CodeCopySpot>
+    priv copied: Option<u64>
+    /// Los textos de las pastillas del código ya pintados. Se repiten de un bloque a otro.
+    priv badges: Vec<Label>
+    priv badge_texts: Vec<OverlayLabel>
     /// El cursor del último fotograma, en offsets del archivo.
     priv lit_caret: u64
     /// Ver `center_caret`.
@@ -417,7 +425,8 @@ pub fn View.new(width: f32, height: f32, scale: f32) -> View {
         files: FilesSidebar.new(), file_menu: FileMenu.new(), files_folder: "", file_items: [], folder_search: SearchSidebar.new(), folder_query: "", folder_found: FolderFound.new(), help: HelpModal.new()
         diff: DiffPanel.new(), hunks: [], fold: FoldState.new(), spots: [], spots_stale: true, refold: false, unveiled: .None, tucked: .None, copying: false
         captions: [], covers: [], veils: [], cards: []
-        panels: Panels { search: [], palette: [], unified: [], index: [], files: [], menu: [], found: [], diff: [], help: [], table: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }, lit_caret: 0, centered: false
+        panels: Panels { search: [], palette: [], unified: [], index: [], files: [], menu: [], found: [], diff: [], help: [], table: [], slash: [] }, table_bar: OverlayPaint { draws: [], pool: [], used: 0 }
+        slash: SlashMenu.new(), code_spots: [], copied: .None, badges: [], badge_texts: [], lit_caret: 0, centered: false
     }
 }
 
@@ -658,6 +667,7 @@ pub fn View.set_light(mut v: View, light: bool) {
     v.titles.clear()
     v.captions.clear()
     v.words.clear()
+    v.badges.clear()
     v.table_bar.pal = pal
     v.search_bar.paint.pal = pal
     v.palette.paint.pal = pal
@@ -755,6 +765,9 @@ pub fn View.apply(mut v: View, change: bemd_core.Change) {
     v.unsearched = true
     v.outline_stale = true
     v.tucked = .None
+    // Sus offsets eran del texto de antes.
+    v.code_spots.clear()
+    v.copied = .None
     v.regroup(change)
     if v.view_mode != .Split { return }
     flip(mut v)
@@ -1078,6 +1091,7 @@ pub fn View.render(mut v: View, d: bemd_core.Document, caret: u64, preedit: [u8]
     let pal = v.pal
     let begin = std.perf.now_ns()
     v.atlas.begin_frame()
+    trim_badges(mut v)
     sync_leaves(mut v, d)
     if v.view_mode == .Split {
         flip(mut v)
@@ -1671,6 +1685,7 @@ priv fn View.draw_window(mut v: View, d: bemd_core.Document) needs { Shaper, Pai
 /// Rellena `draws` con la ventana entera. Falso si faltó sitio en el atlas.
 priv fn View.emit_window(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Painter } {
     v.draws.clear()
+    v.code_spots.clear()
     if !v.emit(d) { return false }
     if v.view_mode == .Split {
         clip(mut v.draws, 0, v.pane_x, v.pane_x + v.pane_width)
@@ -1693,6 +1708,7 @@ priv fn View.emit_twin(mut v: View, d: bemd_core.Document) -> bool needs { Shape
     let caret: Option<SyncScroll> = if v.follow && v.active is .Some(a) { .Some(sync_at(v, leaf_y(v, a.group, a.leaf) + v.placed + a.caret.y)) } else { .None }
 
     let first = v.draws.len()
+    let spots = v.code_spots.len()
     flip(mut v)
     let fits = true
     // Componer lo visible corrige alturas estimadas y mueve el sitio buscado. Con todo compuesto la
@@ -1701,6 +1717,7 @@ priv fn View.emit_twin(mut v: View, d: bemd_core.Document) -> bool needs { Shape
         v.scroll = v.twin_scroll(frame, spot, pivot, caret)
         v.placed = v.scroll
         v.draws.truncate(first)
+        v.code_spots.truncate(spots)
         fits = v.emit(d)
         if !fits || v.twin_scroll(frame, spot, pivot, caret) == v.scroll { break }
     }
@@ -1791,12 +1808,17 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
             if inner is .Some((at, leaf)) && code_rows(v, i, n) is .Some((_, last)) && last == n {
                 let below = if is_focus(v, i, n) { lines_after_code(v, d, i, start, leaf_style(v, i, n).para.line) } else { 0.0 }
                 emit_code_box(mut v, i, leaf, bottom - below, at)
+                if !emit_code_button(mut v, d, i, leaf, start) { return false }
                 inner = .None
             }
         }
-        if inner is .Some((at, leaf)) { emit_code_box(mut v, i, leaf, far, at) }
+        if inner is .Some((at, leaf)) {
+            emit_code_box(mut v, i, leaf, far, at)
+            if !emit_code_button(mut v, d, i, leaf, start) { return false }
+        }
         if boxed && v.focus is .Some(f) && f.group == i && bottom < far { bottom -= lines_after_code(v, d, i, start, style.para.line) }
         v.emit_decor(i, style.decor, bottom, panel)
+        if v.groups[i].kind is .Code && !emit_code_button(mut v, d, i, 0, start) { return false }
         start += d.blocks.get(i).len
         i += 1
         skip = 0

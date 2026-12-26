@@ -46,6 +46,10 @@ pub struct Editor {
     priv answered: bool
     priv scanner: bemd_core.InlineScanner
     priv fragments: bemd_render.Fragments
+    /// Cuándo deja de decir «Copiado» el bloque de código que se copió.
+    priv copied_until: Option<u64>
+    /// El `/` cuyo menú se cerró con `Esc`: seguir escribiendo no lo vuelve a abrir.
+    priv slash_off: Option<u64>
     /// Dónde estaba el cursor al empezar a buscar: cada letra nueva busca desde aquí.
     priv origin: u64
     /// Dónde está el puntero: la rueda no lo dice.
@@ -110,6 +114,8 @@ priv struct LinkPress {
 const DRAG_SLACK: f32 = 3.0
 /// Lo que sigue a la vista la barra de scroll al dejar de desplazarse.
 const SCROLLBAR_NS: u64 = 800_000_000
+/// Lo que dura «Copiado» en un bloque de código.
+const COPIED_NS: u64 = 1_200_000_000
 
 /// Un cambio dentro de una edición mayor: quita `removed` bytes en `at` y pone `text`.
 priv struct Patch {
@@ -134,7 +140,7 @@ pub fn Editor.new(bytes: [u8], move path: Option<str>, window: Window) -> Editor
         crlf: newline > 0 && newline < bytes.len() && bytes[newline - 1] == '\r'
         quit_armed: false, hinting: false, orphan: false, scrollbar_until: .None, quit: false, edits: 0, drag: .None, link_press: .None, clicked: (0, 0), on_panel: false, asked: .None, answered: false
         scanner: bemd_core.InlineScanner.new(), fragments: bemd_render.Fragments.new()
-        origin: 0, pointer: (-1.0, -1.0), wheel_rest: 0.0
+        copied_until: .None, slash_off: .None, origin: 0, pointer: (-1.0, -1.0), wheel_rest: 0.0
     }
     // El cursor empieza en el texto, no antes del `# ` oculto.
     e.selection = bemd_core.Selection.at(e.doc.blocks.get(0).prefix)
@@ -399,6 +405,8 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
     if e.view.help.open && e.help_takes(ev) { return }
     if e.view.diff_open() && !e.view.help.open && e.diff_takes(ev) { return }
     if e.view.file_menu.open && e.menu_takes(ev) { return }
+    if e.view.slash_open() && !e.view.help.open && !e.view.diff_open() && e.slash_takes(ev) { return }
+    let before = e.edits
     match ev.kind {
         EV_TEXT if e.view.typing() != .Document => {
             e.take_text(ev)
@@ -463,6 +471,7 @@ pub fn Editor.handle(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         EV_QUIT => { e.ask_quit() }
         _ => {}
     }
+    e.follow_slash(e.edits != before && (ev.kind == EV_TEXT || ev.kind == EV_KEY && ev.key == KEY_BACKSPACE))
 }
 
 /// Salpica en un punto de la ventana, si los efectos están activos.
@@ -602,11 +611,22 @@ pub fn Editor.scrollbar_wait(e: Editor, now_ns: u64) -> Option<u64> {
     .Some(until.saturating_sub(now_ns))
 }
 
-/// Quita la barra de scroll si ya toca.
+/// Lo que falta para que un bloque de código deje de decir «Copiado», en ns; `.None` si no lo dice ninguno.
+pub fn Editor.copied_wait(e: Editor, now_ns: u64) -> Option<u64> {
+    let .Some(until) = e.copied_until else { return .None }
+    .Some(until.saturating_sub(now_ns))
+}
+
+/// Quita la barra de scroll y el «Copiado» si ya toca.
 pub fn Editor.tick(mut e: Editor, now_ns: u64) {
-    if e.scrollbar_wait(now_ns) != .Some(0) { return }
-    e.scrollbar_until = .None
-    e.view.scrolling = false
+    if e.scrollbar_wait(now_ns) == .Some(0) {
+        e.scrollbar_until = .None
+        e.view.scrolling = false
+    }
+    if e.copied_wait(now_ns) == .Some(0) {
+        e.copied_until = .None
+        e.view.mark_copied(.None)
+    }
 }
 
 /// Olvida un «cerrar sin guardar» a medias y quita el aviso del editor.
@@ -951,6 +971,7 @@ pub fn Editor.go_to_offset(mut e: Editor, offset: u64) {
 
 /// Suelta el ratón y deja a medias lo que se componía: el teclado pasa a un panel.
 pub fn Editor.leave_text(mut e: Editor) {
+    e.view.slash_close()
     e.release()
     e.preedit.clear()
     e.disarm()
@@ -1006,6 +1027,7 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         .ReplaceOne => { return e.replace_one() }
         .ReplaceAll => { return e.replace_all() }
     }
+    if e.press_copy(ev) { return }
     if !e.is_reading() && e.view.checkbox_at(e.doc, ev.x, ev.y) is .Some(box) {
         // El cursor no se mueve, y la vista tampoco va a buscarlo.
         let s = e.selection
@@ -1020,6 +1042,24 @@ priv fn Editor.press(mut e: Editor, ev: Event) needs { Platform, bemd_render.Sha
         return
     }
     if !e.press_link(ev) { e.press_text(ev) }
+}
+
+/// Un clic en «Copiar» de un bloque de código. Ni el cursor ni la vista se mueven. Falso si ahí no hay ninguno.
+priv fn Editor.press_copy(mut e: Editor, ev: Event) -> bool needs { Platform } {
+    // El primer clic fue para el texto: ver `press_table`.
+    if ev.clicks >= 2 { return false }
+    let .Some(spot) = e.view.code_copy_at(ev.x, ev.y) else { return false }
+    e.on_panel = true
+    let code = bemd_render.code_copy_text(e.bytes(spot.block_from, spot.block_from + spot.block_len), spot.margin)
+    if code.is_empty() {
+        e.hint("Este bloque no tiene código")
+    } else if set_clipboard(code) {
+        e.view.mark_copied(.Some(spot.block_from))
+        e.copied_until = .Some(std.perf.now_ns() + COPIED_NS)
+        e.hint("Código copiado")
+        e.splash(ev.x, ev.y)
+    } else { e.hint("No pude copiar: ${last_error()}") }
+    true
 }
 
 /// Un clic sobre un enlace: con `Ctrl` lo abre en cualquier vista, y sin nada, en la de lectura. Falso si ahí
@@ -1311,6 +1351,96 @@ priv fn Editor.link(mut e: Editor) {
     text.push_str("](url)")
     let end = wide.start() + text.len()
     e.edit_alone(wide.start(), wide.end() - wide.start(), text, bemd_core.Selection { anchor: end - 4, head: end - 1 })
+}
+
+// ---- Menú `/` ----
+
+/// El `/filtro` que acaba en el cursor, si ahí se puede insertar un bloque: dónde está el `/` y qué filtro lleva.
+/// Tiene que ocupar la línea entera, en la vista viva y fuera de código, frontmatter, tablas y HTML.
+priv fn Editor.slash_here(mut e: Editor) -> Option<(u64, str)> {
+    if e.view.mode() != .Live || e.view.typing() != .Document || e.view.help.open || e.view.diff_open() || !e.selection.is_empty() { return .None }
+    let head = e.selection.head
+    // Hacia atrás y sin leer la línea entera, que puede ser enorme: esto se mira con cada letra.
+    let slash = head
+    while slash > 0 && head - slash < SLASH_REACH && e.doc.buffer.byte(slash - 1) > ' ' { slash -= 1 }
+    if slash == head || e.doc.buffer.byte(slash) != '/' { return .None }
+    let from = slash
+    while from > 0 && (e.doc.buffer.byte(from - 1) == ' ' || e.doc.buffer.byte(from - 1) == '\t') { from -= 1 }
+    if from > 0 && e.doc.buffer.byte(from - 1) != '\n' { return .None }
+    let to = head
+    while to < e.doc.buffer.len() && e.doc.buffer.byte(to) != '\n' {
+        if e.doc.buffer.byte(to) > ' ' { return .None }
+        to += 1
+    }
+    let .Some((at, query)) = bemd_render.slash_query_at(e.bytes(from, head)) else { return .None }
+    if e.doc.blocks.get(e.doc.blocks.find(head).index).kind is .Code | .Frontmatter | .Table | .Html { return .None }
+    if e.view.table_at(e.doc, head).is_some() || e.view.code_indent(e.doc, head).is_some() { return .None }
+    .Some((from + at, query))
+}
+
+/// Bytes que se miran hacia atrás buscando el `/`: los de su filtro más largo, y el `/`.
+const SLASH_REACH: u64 = 26
+
+/// Abre, filtra o cierra el menú según lo que hay ahora delante del cursor. Solo lo abre lo que se escribe o se
+/// borra (`typed`), no pasar por encima de un `/`.
+priv fn Editor.follow_slash(mut e: Editor, typed: bool) {
+    if !typed && !e.view.slash_open() { return }
+    let .Some((at, query)) = e.slash_here() else {
+        e.slash_off = .None
+        e.view.slash_close()
+        return
+    }
+    if e.slash_off != .Some(at) { e.view.sync_slash(at, query) }
+}
+
+/// Con el menú abierto, las flechas, `Enter`, `Esc` y los clics son suyos. Falso si el evento sigue su camino.
+priv fn Editor.slash_takes(mut e: Editor, ev: Event) -> bool {
+    let action = match ev.kind {
+        EV_KEY if (ev.mods & (MOD_CTRL | MOD_ALT | MOD_SHIFT)) == 0 => {
+            let key: bemd_render.PaletteKey = match ev.key {
+                KEY_UP => .Up
+                KEY_DOWN => .Down
+                KEY_ESCAPE => .Esc
+                KEY_ENTER if e.view.slash_len() > 0 => .Enter
+                _ => { return false }
+            }
+            e.disarm()
+            if key is .Esc { e.slash_off = if e.slash_here() is .Some((at, _)) { .Some(at) } else { .None } }
+            e.view.slash_key(key)
+        }
+        EV_MOUSE_DOWN => {
+            let hit = e.view.slash_hit(ev.x, ev.y)
+            // Fuera del menú, el clic lo cierra y además hace lo de siempre.
+            if hit is .Close { return false }
+            e.on_panel = true
+            hit
+        }
+        _ => { return false }
+    }
+    if action is .Insert { kind } { e.insert_block(kind) }
+    true
+}
+
+/// Cambia el `/filtro` del cursor por un bloque, en una edición que se deshace de una vez.
+priv fn Editor.insert_block(mut e: Editor, kind: bemd_render.SlashKind) {
+    // Se mira otra vez: el texto pudo cambiar desde que se abrió el menú.
+    let .Some((at, query)) = e.slash_here() else { return }
+    let tpl = bemd_render.slash_template(kind, e.crlf)
+    let line = bemd_core.Selection.line_at(e.doc.buffer, at).start()
+    let indent = std.text.from_utf8_lossy(e.bytes(line, at))
+    // Pegado a la línea de arriba, `---` la haría título, y un aviso se uniría a la cita que lo precede.
+    let glued = !(kind is .TaskList) && line > 0 && !is_blank_line(e.doc.buffer, bemd_core.Selection.line_at(e.doc.buffer, line - 1))
+    let text = if glued { "${e.newline()}$indent" } else { "" }
+    // Todas sus líneas llevan la sangría de la primera, para no salirse de un elemento de lista.
+    let caret = at + text.len() + tpl.caret
+    for i in 0..tpl.caret { if tpl.text.byte(i) == '\n' { caret += indent.len() } }
+    text.push(tpl.text.replace("\n", "\n$indent"))
+    e.edit_alone(at, 1 + query.len(), text, bemd_core.Selection.at(caret))
+}
+
+priv fn is_blank_line(b: bemd_core.Buffer, line: bemd_core.Selection) -> bool {
+    for i in line.start()..line.end() { if b.byte(i) > ' ' { return false } }
+    true
 }
 
 // ---- Listas ----

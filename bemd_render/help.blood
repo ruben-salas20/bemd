@@ -50,7 +50,8 @@ const VIEW_SHORTCUTS: [Shortcut; 11] = [
     Shortcut { keys: "F1 / Ctrl+/", action: "Esta ayuda" }
 ]
 
-const EDIT_SHORTCUTS: [Shortcut; 13] = [
+const EDIT_SHORTCUTS: [Shortcut; 14] = [
+    Shortcut { keys: "/", action: "Insertar bloque, en línea vacía" }
     Shortcut { keys: "Ctrl+B", action: "Negrita" }
     Shortcut { keys: "Ctrl+I", action: "Cursiva" }
     Shortcut { keys: "Ctrl+K", action: "Enlace" }
