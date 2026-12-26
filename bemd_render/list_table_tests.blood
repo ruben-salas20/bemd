@@ -1,0 +1,184 @@
+/// Tablas con sangría dentro de un elemento de lista: el reparto en hojas y lo que se dibuja.
+namespace bemd_render
+
+/// Las hojas de un bloque de lista: lo que se lee de cada una, su marca y su nivel.
+priv fn list_parts(text: str) -> Vec<str> {
+    let parts: Vec<Part> = []
+    let levels: Vec<u64> = []
+    let d = bemd_core.Document.from_bytes(text)
+    split_list(text, d.blocks.get(0).body, mut levels, mut parts)
+    let out: Vec<str> = []
+    for p in parts {
+        let mark = match p.mark {
+            .None => "·"
+            .Bullet => "-"
+            .Number { value } => "$value."
+        }
+        out.push("$mark${p.depth} ${text[p.from + p.prefix..p.from + p.body]}")
+    }
+    out
+}
+
+test "una tabla con sangría se reparte en filas, sin repetir la marca del elemento" {
+    for (text, want) in [
+        ("1. uno\n\n   | A | B |\n   |---|---|\n   | 1 | 2 |\n", "1.1 uno¦·1 | A | B |\n   |---|---|¦·1 | 1 | 2 |")
+        ("- uno\n\n  | A | B |\n  |---|---|\n  | 1 | 2 |\n", "-1 uno¦·1 | A | B |\n  |---|---|¦·1 | 1 | 2 |")
+        ("1. uno\n\n   | A |\n   |---|\n   | 1 |\n\n   sigue\n\n   y más\n\n2. dos\n", "1.1 uno¦·1 | A |\n   |---|¦·1 | 1 |¦·1 sigue\n\n   y más¦2.1 dos")
+        ("1. uno\n   | A |\n   |---|\n   | 1 |\n2. dos\n", "1.1 uno¦·1 | A |\n   |---|¦·1 | 1 |¦2.1 dos")
+        // Dos tablas en un elemento, y otra en una sublista. La de fuera no se queda con el nivel de dentro.
+        ("- a\n\n  |x|\n  |-|\n\n  |y|\n  |-|\n  - b\n\n    |z|\n    |-|\n\n  |w|\n  |-|\n", "-1 a¦·1 |x|\n  |-|¦·1 |y|\n  |-|¦-2 b¦·2 |z|\n    |-|¦·1 |w|\n  |-|")
+        // Sin guiones, con otras columnas, sin barras o dentro de una valla no hay tabla.
+        ("- a\n\n  | b |\n  | - | - |\n", "-1 a\n\n  | b |\n  | - | - |")
+        ("- a\n\n  b\n  :--\n", "-1 a\n\n  b\n  :--")
+        ("- a\n\n      | b |\n      |---|\n", "-1 a\n\n      | b |\n      |---|")
+        ("- ```\n  | b |\n  |---|\n  ```\n", "-1 ```\n  | b |\n  |---|\n  ```")
+        // Lo que abre otro bloque no es una fila.
+        ("- a\n\n  | b |\n  |---|\n  > c\n", "-1 a¦·1 | b |\n  |---|¦·1 > c")
+        ("- a\n\n  | b |\n  |---|\n  sin barras\n", "-1 a¦·1 | b |\n  |---|¦·1 sin barras"),
+    ] {
+        let now = std.text.join(list_parts(text), "¦")
+        if now != want { dbg(now.clone()) }
+        assert now == want
+    }
+}
+
+test "una tabla dentro de un elemento de lista se dibuja como tabla" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        for text in [
+            "1. uno\n\n   | A | B |\n   |---|---|\n   | 1 | 2 |\n\nFin"
+            "- uno\n\n  | A | B |\n  |---|---|\n  | 1 | 2 |\n\nFin"
+            "1. uno\n\n   | A | B |\n   |---|---|\n   | 1 | 2 |\n\n   sigue\n\n2. dos\n\nFin",
+        ] {
+            let d = bemd_core.Document.from_bytes(text)
+            let v = in_mode(d, 0, 920.0, 900.0, .Live)
+            assert v.table_at(d, place_of(d, "A |")).is_some() && v.table_at(d, place_of(d, "2 |")).is_some()
+            assert v.table_at(d, place_of(d, "uno")).is_none()
+            v.render(d, place_of(d, "2 |"), "")
+            assert v.gutter.text == "" && v.table_bar.labels().len() == 4
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+/// El caso de verdad: dos pasos, una tabla en el primero y otro párrafo detrás.
+const STEPS: str = "1. uno **dos**\n\n   | Alfa | Beta |\n   |---|---|\n   | **c** | [d](https://e.org/x) |\n   | e | f |\n\n   sigue\n\n2. otro\n\nFin"
+
+test "la tabla de una lista respeta su sangría y no deja huecos entre filas" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(STEPS)
+        for mode in [ViewMode.Live, .Read] {
+            let v = in_mode(d, STEPS.len(), 920.0, 900.0, mode)
+            // Texto, cabecera, dos filas, el párrafo y el segundo paso.
+            assert v.groups[0].leaves.len() == 6
+            for n in 1..4u64 { assert is_grid(v, 0, n) }
+            assert !is_grid(v, 0, 0) && !is_grid(v, 0, 4) && !is_grid(v, 0, 5)
+            for n in 1..3u64 { assert leaf_y(v, 0, n + 1) == leaf_y(v, 0, n) + v.groups[0].leaves[n].height.to_f32() }
+            let line = boxes(v, COAGULO)
+            // La raya de la cabecera empieza donde el texto del paso: 100 de margen y 32 de sangría.
+            let found = false
+            for b in line { if b.x == 132.0 && b.w == v.groups[0].tables[0].grid[0].layout.width() { found = true } }
+            assert found
+        }
+        // Una tabla ancha se reparte lo que deja la sangría.
+        let wide = bemd_core.Document.from_bytes("- a\n  - b\n\n    | ${repeated("largo ", 60)}| ${repeated("ancho ", 60)}|\n    |---|---|\n\nFin")
+        let w = in_mode(wide, wide.buffer.len(), 920.0, 900.0, .Live)
+        assert w.groups[0].tables[0].grid[0].layout.width() <= 720.0 - 64.0
+    }
+    let _ = desk.into_inner()
+}
+
+test "en Doble, la tabla de una lista se ve cruda a la izquierda, con sus barras en color, y dibujada a la derecha" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(STEPS)
+        let v = in_mode(d, STEPS.len(), 1400.0, 900.0, .Split)
+        assert v.raw && !is_grid(v, 0, 1) && v.groups[0].leaves.len() == v.twin.groups[0].leaves.len()
+        compose(mut v, SLOT_LEAF, d, 0, 2, v.groups[0].leaves[2].part.from, 0, "")
+        assert text_in(desk, SLOT_LEAF) == "   | **c** | [d](https://e.org/x) |"
+        let bars: u64 = 0
+        for r in v.runs { if r.color == DARK.marcador && r.to == r.from + 1 { bars += 1 } }
+        assert bars >= 3
+        flip(mut v)
+        assert !v.raw && is_grid(v, 0, 1) && is_grid(v, 0, 3)
+        flip(mut v)
+    }
+    let _ = desk.into_inner()
+}
+
+test "con el cursor en la tabla de una lista no cuelga la marca del elemento" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(STEPS)
+        let v = in_mode(d, 5, 920.0, 900.0, .Live)
+        assert v.gutter.text == "1."
+        let height = v.groups[0].height
+        for word in ["Alfa", "c**", "f |", "sigue"] {
+            v.render(d, place_of(d, word), "")
+            assert v.gutter.text == ""
+        }
+        // Al salir, la celda deja de estar resaltada y nada se ha movido.
+        assert v.groups[0].height == height && boxes(v, SUPERFICIE).len() == 0
+        v.render(d, place_of(d, "otro"), "")
+        assert v.gutter.text == "2." && v.groups[0].height == height
+    }
+    let _ = desk.into_inner()
+}
+
+test "pasar de una tabla a otra de la misma lista resalta solo la celda del cursor" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes("- x\n\n  | **a** |\n  |---|\n  | b |\n\n  | **c** |\n  |---|\n  | d |\n\nFin")
+        let v = in_mode(d, place_of(d, "a**"), 920.0, 900.0, .Live)
+        // La celda y los cuatro botones.
+        assert boxes(v, SUPERFICIE).len() == 5
+        let wide = v.groups[0].tables[0].grid[0].layout.width()
+        v.render(d, place_of(d, "c**"), "")
+        assert boxes(v, SUPERFICIE).len() == 5
+        assert v.groups[0].tables[0].grid[0].layout.width() < wide && v.groups[0].tables[1].grid[0].layout.width() == wide
+        assert v.table_bar.labels()[0].clip.y == leaf_y(v, 0, 3) - 26.0
+    }
+    let _ = desk.into_inner()
+}
+
+test "teclear en el texto de un elemento no vuelve a medir las tablas de la lista" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(STEPS)
+        for word in ["dos", "otro"] {
+            let at = place_of(d, word)
+            let v = in_mode(d, at, 920.0, 900.0, .Live)
+            v.splice(mut d, at, 0, "x", at + 1)
+            sync_leaves(mut v, d)
+            assert v.groups[0].tables[0].grid.len() == 1 && v.groups[0].tables[0].grid[0].fitted
+            v.render(d, at + 1, "")
+            // Y siguen llevando a su sitio.
+            let cell = place_of(d, "e | f")
+            assert v.table_at(d, cell) is .Some(t) && v.table(t).snap(cell - t.start) == cell - t.start
+        }
+    }
+    let _ = desk.into_inner()
+}
+
+test "lo que se copia en Lectura de la tabla de una lista no lleva barras" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let d = bemd_core.Document.from_bytes(STEPS)
+        let v = in_mode(d, 0, 920.0, 900.0, .Read)
+        assert std.text.from_utf8_lossy(v.plain_text(d, 0, STEPS.len())) == "uno dos\nAlfa\tBeta\nc\td\ne\tf\nsigue\notro\n\nFin"
+    }
+    let _ = desk.into_inner()
+}
+
+test "una tabla enorme dentro de una lista se queda en Markdown, y el resto sigue" {
+    let desk = Mutex.new(new_desk())
+    provide { Book(desk), CountPaints(desk) } {
+        let text = "- x\n\n  | a |\n  |---|\n  | ${repeated("palabra ", 900)} |\n\n  | b |\n  |---|\n\nFin"
+        let d = bemd_core.Document.from_bytes(text)
+        let v = in_mode(d, 0, 920.0, 900.0, .Live)
+        assert v.groups[0].tables[0].flat && !is_grid(v, 0, 1) && is_grid(v, 0, 3)
+        for at in [place_of(d, "palabra"), place_of(d, "b |"), 2] { v.render(d, at, "") }
+    }
+    let _ = desk.into_inner()
+}

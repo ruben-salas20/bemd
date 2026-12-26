@@ -122,10 +122,8 @@ pub struct Group {
     priv note: bool
     /// Estado del coloreado al empezar cada hoja, hasta donde se ha leído. Ver `learn_tones`.
     priv tones: Vec<bemd_core.SyntaxState>
-    /// La tabla, si ya se ha leído. Es un `Vec` porque así no ocupa nada en los demás bloques.
-    priv grid: Vec<Grid>
-    /// Es una tabla, pero no se puede dibujar: se ve en Markdown.
-    priv flat: bool
+    /// Sus tablas, en orden.
+    priv tables: Vec<TableRows>
     /// Lo que el plegado enseña de él: ver `folds.blood`.
     priv cover: Cover
     /// El `-` o el `+` de un callout.
@@ -133,11 +131,12 @@ pub struct Group {
 }
 
 priv fn Group.new() -> Group {
-    Group { kind: .Blank, leaves: [Leaf.new()], stale: true, height: 0, rows: Heights.new(), note: false, tones: [], grid: [], flat: false, cover: .Shown, sign: .None }
+    Group { kind: .Blank, leaves: [Leaf.new()], stale: true, height: 0, rows: Heights.new(), note: false, tones: [], tables: [], cover: .Shown, sign: .None }
 }
 
 /// Hoja que contiene `offset`, contado desde el principio del bloque.
-priv fn Group.leaf_at(g: Group, offset: u64) -> u64 {
+priv fn Group.leaf_at(g: Group, offset: u64) -> u64 { leaf_holding(g, offset) }
+priv fn leaf_holding(g: Group, offset: u64) -> u64 {
     let lo: u64 = 0
     let hi = g.leaves.len()
     while lo + 1 < hi {
@@ -463,8 +462,10 @@ priv fn View.fit_pane(mut v: View, x: f32, width: f32, column: f32, force: bool)
     v.active = .None
     // Las alturas estimadas y los márgenes dependen de la escala.
     for i in 0..v.groups.len() {
-        if v.groups[i].grid.len() == 1 { v.groups[i].grid[0].fitted = false }
-        if std.mem.replace(mut v.groups[i].flat, false) { redo_grid(mut v, i) }
+        for k in 0..v.groups[i].tables.len() {
+            for grid in mut v.groups[i].tables[k].grid { grid.fitted = false }
+            if std.mem.replace(mut v.groups[i].tables[k].flat, false) { redo_grid(mut v, i, k) }
+        }
         measure(mut v, i)
     }
     v.restack = true
@@ -668,7 +669,7 @@ pub fn View.set_light(mut v: View, light: bool) {
 
 priv fn tint_grids(mut groups: Vec<Group>, pal: Palette) {
     for g in mut groups {
-        for grid in mut g.grid { grid.layout.set_palette(pal) }
+        for t in mut g.tables { for grid in mut t.grid { grid.layout.set_palette(pal) } }
     }
 }
 
@@ -787,7 +788,7 @@ priv fn View.release_focus(mut v: View) {
     v.active = .None
     let .Some(f) = old else { return }
     v.groups[f.group].leaves[f.leaf].dirty = true
-    unfocus_grid(mut v, f.group)
+    unfocus_grid(mut v, f.group, f.leaf)
     v.redo_block(f.group)
 }
 
@@ -837,12 +838,12 @@ priv fn View.extend_last(mut v: View, d: bemd_core.Document) {
 /// Suma las alturas de las hojas de un grupo.
 priv fn measure(mut v: View, index: u64) {
     let style = v.style(index)
-    let gap = v.pixels(style.gap)
-    let height = v.pixels(style.before) + v.pixels(style.after) - gap
+    // La última hoja no lleva hueco detrás.
+    let height = v.pixels(style.before) + v.pixels(style.after) - v.pixels(style.gap)
     let several = v.groups[index].leaves.len() > 1
     v.groups[index].rows.clear()
     for n in 0..v.groups[index].leaves.len() {
-        let row = leaf_height(v, v.groups[index].leaves[n], style) + gap
+        let row = leaf_height(v, v.groups[index].leaves[n], style) + gap_after(v, index, n, style)
         height += row
         if several { v.groups[index].rows.push(row) }
     }
@@ -859,7 +860,8 @@ priv fn View.grow(mut v: View, index: u64, leaf: u64, delta: i64) {
     v.blocks.grow(index, delta)
 }
 
-priv fn View.pixels(v: View, logical: f32) -> i64 { std.f32.round(logical * v.scale).to_i64() }
+priv fn View.pixels(v: View, logical: f32) -> i64 { to_pixels(v, logical) }
+priv fn to_pixels(v: View, logical: f32) -> i64 { std.f32.round(logical * v.scale).to_i64() }
 
 /// Dónde empieza la primera hoja de un grupo, contando desde el principio del documento.
 priv fn View.group_top(v: View, index: u64) -> f32 {
@@ -885,7 +887,6 @@ priv fn leaf_above(v: View, y: f32) -> (u64, u64) {
 priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.Block, start: u64) {
     let note = is_note(d.buffer, b, start)
     let same_kind = v.groups[index].kind == b.kind && v.groups[index].note == note
-    let was_grid = is_grid(v, index)
     v.parts.clear()
     if b.kind is .Paragraph && b.body > PARAGRAPH_MAX {
         v.block_text.clear()
@@ -923,11 +924,21 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
     while tail < most - head && looks_like(v.groups[index].leaves[old - 1 - tail].part, v.parts[new - 1 - tail]) { tail += 1 }
 
     if old != new { v.replace_leaves(index, head, old - head - tail, new - head - tail) }
+    // Sus hojas ya no son las de antes: a partir de aquí no vale preguntar por ellas.
+    let before = std.mem.take(mut v.groups[index].tables)
     // Lo pintado con otro estilo no sirve para repintar solo las líneas cambiadas.
     if !same_kind && v.focus is .Some(f) && f.group == index { v.release_focus() }
     // El panel crudo no tiene `focus`, y el color base de una línea puede cambiar sin que cambien sus tramos.
     if !same_kind && v.raw && v.active is .Some(a) && a.group == index { v.active = .None }
     for i in 0..new {
+        // Una hoja que pasa de texto a fila de tabla, o al revés, no conserva nada de lo medido.
+        if !v.raw && (v.groups[index].leaves[i].part.row == .None) != (v.parts[i].row == .None) {
+            if v.focus is .Some(f) && f.group == index && f.leaf == i { v.release_focus() }
+            if v.active is .Some(a) && a.group == index && a.leaf == i { v.active = .None }
+            release_strips(mut v.atlas, v.groups[index].leaves[i])
+            forget_leaf(mut v.groups[index].leaves[i])
+            v.groups[index].leaves[i].guess = guess_of(v.parts[i].row)
+        }
         v.groups[index].leaves[i].part = v.parts[i]
         if i >= head && i < new - tail { v.groups[index].leaves[i].dirty = true }
     }
@@ -948,10 +959,21 @@ priv fn View.split(mut v: View, d: bemd_core.Document, index: u64, b: bemd_core.
     v.groups[index].stale = false
     if !same_kind { v.groups[index].tones.clear() }
     if has_tones(b.kind) { retone(mut v, d, index, start, head, old - head - tail, new - head - tail) }
-    v.groups[index].grid.clear()
-    v.groups[index].flat = false
-    // Las filas nuevas aún no tienen altura prevista.
-    if is_grid(v, index) != was_grid || b.kind is .Table && old != new { redo_grid(mut v, index) }
+    find_tables(v.parts, head, new - tail, mut before, mut v.groups[index].tables)
+    if !v.raw {
+        for k in 0..v.groups[index].tables.len() {
+            let first = v.groups[index].tables[k].first
+            // Una tabla que se conserva pudo perder el cursor en el reparto.
+            let here = v.focus is .Some(f) && f.group == index && f.leaf >= first && f.leaf < first + v.groups[index].tables[k].count
+            if !here { for g in mut v.groups[index].tables[k].grid { if g.layout.clear_focus() { g.fitted = false } } }
+            // Se veía en Markdown y ahora se intenta dibujar otra vez.
+            let composed = false
+            for n in first..first + v.groups[index].tables[k].count {
+                if !v.groups[index].leaves[n].whole && v.groups[index].leaves[n].height > 0 { composed = true }
+            }
+            if composed && !v.groups[index].tables[k].flat { redo_grid(mut v, index, k) }
+        }
+    }
     measure(mut v, index)
 }
 
@@ -1014,9 +1036,10 @@ pub fn View.caret_rect(v: View) -> Rect {
 }
 
 /// Sangría de una hoja en píxeles físicos. Un anidado muy hondo no pasa de media columna.
-priv fn View.indent(v: View, group: u64, leaf: u64) -> f32 {
+priv fn View.indent(v: View, group: u64, leaf: u64) -> f32 { leaf_indent(v, group, leaf) }
+priv fn leaf_indent(v: View, group: u64, leaf: u64) -> f32 {
     let g = v.groups[group]
-    let raw = v.style(group).indent * g.leaves[leaf].part.depth.to_f32() * v.scale
+    let raw = style_of(v, group).indent * g.leaves[leaf].part.depth.to_f32() * v.scale
     std.f32.round(std.num.min(raw, v.column / 2.0))
 }
 
@@ -1116,7 +1139,7 @@ priv fn View.refocus(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, 
         return .None
     }
     let line = v.refocus_leaf(d, group, leaf, start, offset, edited)
-    focus_grid(mut v, d, group, start - v.groups[group].leaves[leaf].part.from, start + offset, preedit)
+    focus_grid(mut v, d, group, leaf, start - v.groups[group].leaves[leaf].part.from, start + offset, preedit)
     line
 }
 
@@ -1131,7 +1154,7 @@ priv fn View.refocus_leaf(mut v: View, d: bemd_core.Document, group: u64, leaf: 
     let old = v.focus
     if old == .Some(next) { return .None }
     let moved = !is_focus(v, group, leaf)
-    let same = old is .Some(f) && !moved && f.body == next.body && f.fences == next.fences && !is_grid(v, group) && !v.reveals_more(next)
+    let same = old is .Some(f) && !moved && f.body == next.body && f.fences == next.fences && !is_grid(v, group, leaf) && !v.reveals_more(next)
     let line: Option<f32> = if same || edited || v.active.is_none() { .None } else { v.line_on_screen(d, group, leaf, start, offset) }
 
     v.focus = .Some(next)
@@ -1141,15 +1164,21 @@ priv fn View.refocus_leaf(mut v: View, d: bemd_core.Document, group: u64, leaf: 
         return line
     }
     if f.group != group {
-        unfocus_grid(mut v, f.group)
         v.redo_block(f.group)
         v.redo_block(group)
-        // Como abajo: el alto de la tabla que se deja decide dónde queda lo demás.
-        if ready_grid(mut v, d, f.group) || is_grid(v, f.group) { return line }
     } else if f.fences != next.fences {
         v.redo_block(group)
     }
-    if moved && !is_grid(v, f.group) {
+    let table = grid_of(v, f.group, f.leaf)
+    if table.is_some() {
+        if f.group != group || grid_of(v, group, leaf) != table {
+            unfocus_grid(mut v, f.group, f.leaf)
+            // Como abajo: el alto de la tabla que se deja decide dónde queda lo demás.
+            let _ = ready_grid(mut v, d, f.group)
+        }
+        return line
+    }
+    if moved {
         // Se compone ya, aunque no se vea: su altura decide dónde queda todo lo de debajo.
         v.groups[f.group].leaves[f.leaf].dirty = true
         let from = d.blocks.start_of(f.group) + v.groups[f.group].leaves[f.leaf].part.from
@@ -1170,8 +1199,8 @@ priv fn View.line_on_screen(mut v: View, d: bemd_core.Document, group: u64, leaf
     let part = v.groups[group].leaves[leaf].part
     let body = if v.focus is .Some(f) && is_focus(v, group, leaf) { f.body } else { part.body }
     if v.groups[group].leaves[leaf].dirty || offset > body { return .None }
-    let inside = if is_grid(v, group) {
-        if ready_grid(mut v, d, group) { return .None }
+    let inside = if is_grid(v, group, leaf) {
+        if ready_grid(mut v, d, group) || !is_grid(v, group, leaf) { return .None }
         caret_in_grid(mut v, group, leaf, part.from + offset, "")
     } else if v.active is .Some(a) && a.group == group && a.leaf == leaf {
         Shaper.caret(SLOT_ACTIVE, v.active_map.to_visible(offset).to_u32())
@@ -1188,7 +1217,7 @@ priv fn View.compose_active(mut v: View, d: bemd_core.Document, group: u64, leaf
     if v.active is .Some(a) && (a.group != group || a.leaf != leaf) { v.active = .None }
     let part = v.groups[group].leaves[leaf].part
     let _ = ready_grid(mut v, d, group)
-    if is_grid(v, group) {
+    if is_grid(v, group, leaf) {
         v.active = .Some(Active { group, leaf, caret: caret_in_grid(mut v, group, leaf, part.from + offset, preedit) })
         set_label(mut v.gutter, "")
         return
@@ -1306,8 +1335,8 @@ priv fn compose(mut v: View, slot: u32, d: bemd_core.Document, group: u64, index
 /// Deja en `text` una hoja tal como está en el archivo, y en `runs` su resaltado.
 priv fn View.raw_text(mut v: View, d: bemd_core.Document, group: u64, index: u64, start: u64, para: Para, mut map: TextMap) {
     let pal = v.pal
-    let kind = v.groups[group].kind
     let part = v.groups[group].leaves[index].part
+    let kind = if part.row == .None { v.groups[group].kind } else { bemd_core.BlockKind.Table }
     v.text.clear()
     d.buffer.copy_into(start, start + part.body, mut v.text)
     normalize(mut v.text.slice_mut(0, v.text.len()), true)
@@ -1419,7 +1448,6 @@ pub fn View.plain_text(mut v: View, d: bemd_core.Document, from: u64, to: u64) -
     while group < v.groups.len() && block < to {
         let kind = v.groups[group].kind
         let style = v.style(group)
-        let grid = is_grid(v, group) && load_grid(mut v, d, group)
         if spot_at(v, group) is .Some(s) && v.spots[s].details && from <= block {
             if out.len() > 0 { out.push_bytes("\n\n") }
             out.push_str(v.spots[s].summary)
@@ -1429,10 +1457,10 @@ pub fn View.plain_text(mut v: View, d: bemd_core.Document, from: u64, to: u64) -
             let start = block + part.from
             if start >= to { break }
             if start + part.len <= from { continue }
-            if grid {
+            if grid_of(v, group, n) is .Some(k) && load_grid(mut v, d, group, k) {
                 if out.len() > 0 { out.push_bytes(if group == last { "\n" } else { "\n\n" }) }
                 last = group
-                grid_plain(mut v.groups[group].grid[0], n, from.saturating_sub(block), to - block, mut out)
+                plain_in_grid(mut v, group, k, n, from.saturating_sub(block), to - block, mut out)
                 continue
             }
             let map = TextMap { hidden: part.prefix }
@@ -1670,11 +1698,9 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
             continue
         }
         let _ = ready_grid(mut v, d, i)
-        let grid = is_grid(v, i)
         let y = leaf_y(v, i, skip)
         if y > far { break }
         let style = v.style(i)
-        let gap = v.pixels(style.gap).to_f32()
         // La caja va debajo del texto, pero su altura se sabe después de componerlo.
         let panel = v.draws.len()
         let boxed = style.decor is .Panel | .Card { .. }
@@ -1691,23 +1717,24 @@ priv fn View.emit(mut v: View, d: bemd_core.Document) -> bool needs { Shaper, Pa
             let est = leaf_height(v, v.groups[i].leaves[n], style).to_f32()
             if y + est + near > 0.0 {
                 // Una fila de tabla nunca está en la ranura del cursor.
-                let active = !grid && v.active is .Some(a) && a.group == i && a.leaf == n
+                let table = grid_of(v, i, n)
+                let active = table.is_none() && v.active is .Some(a) && a.group == i && a.leaf == n
                 if !active { refresh_pictures(mut v, i, n) }
                 let stale = v.groups[i].leaves[n].dirty
                 for k in 0..v.groups[i].leaves[n].strips.len() {
                     if wants_strip(mut v, i, n, k, y, 0.0) { stale = true }
                 }
                 let from = start + v.groups[i].leaves[n].part.from
-                if stale && !active && !grid { compose(mut v, SLOT_LEAF, d, i, n, from, 0, "") }
+                if stale && !active && table.is_none() { compose(mut v, SLOT_LEAF, d, i, n, from, 0, "") }
                 y = v.settle(y, leaf_height(v, v.groups[i].leaves[n], style).to_f32() - est)
-                let fits = if grid { paint_row(mut v, i, n, y, 0.0) } else { v.paint_leaf(if active { SLOT_ACTIVE } else { SLOT_LEAF }, i, n, y, 0.0) }
+                let fits = if table is .Some(t) { paint_row(mut v, i, t, n, y, 0.0) } else { v.paint_leaf(if active { SLOT_ACTIVE } else { SLOT_LEAF }, i, n, y, 0.0) }
                 if !fits { return false }
                 let shaped = v.mark_leaf(d, i, n, from, active, stale) || stale
                 find_in_leaf(mut v, d, i, n, from, active, shaped)
                 if !v.emit_leaf(i, n, y) { return false }
             }
             bottom = y + leaf_height(v, v.groups[i].leaves[n], style).to_f32()
-            y = bottom + gap
+            y = bottom + gap_after(v, i, n, style).to_f32()
         }
         if boxed && v.focus is .Some(f) && f.group == i && bottom < far {
             // Las líneas vacías que enseña el cursor detrás del bloque quedan fuera de la caja.
@@ -1752,7 +1779,6 @@ priv fn View.prepare_pane(mut v: View, d: bemd_core.Document) -> bool needs { Sh
         }
         if ready_grid(mut v, d, group) { return true }
         let style = v.style(group)
-        let gap = v.pixels(style.gap).to_f32()
         while leaf < v.groups[group].leaves.len() && y < v.height + reach {
             if v.groups[group].leaves[leaf].gone {
                 leaf += 1
@@ -1766,7 +1792,7 @@ priv fn View.prepare_pane(mut v: View, d: bemd_core.Document) -> bool needs { Sh
             }
             v.near.push(LeafSpan { top: y + v.placed, height, ready })
             v.near_ids.push((group, leaf))
-            y += height + gap
+            y += height + gap_after(v, group, leaf, style).to_f32()
             leaf += 1
         }
         group += 1
@@ -1779,7 +1805,7 @@ priv fn View.prepare_pane(mut v: View, d: bemd_core.Document) -> bool needs { Sh
     let style = v.style(i)
     let y = leaf_y(v, i, n)
     // La del cursor sigue compuesta en su ranura.
-    if is_grid(v, i) { return paint_row(mut v, i, n, y, reach) }
+    if grid_of(v, i, n) is .Some(t) { return paint_row(mut v, i, t, n, y, reach) }
     if v.active is .Some(a) && a.group == i && a.leaf == n { return v.paint_leaf(SLOT_ACTIVE, i, n, y, reach) }
     let est = leaf_height(v, v.groups[i].leaves[n], style)
     compose(mut v, SLOT_LEAF, d, i, n, d.blocks.start_of(i) + v.groups[i].leaves[n].part.from, 0, "")
@@ -1800,16 +1826,16 @@ priv fn View.mark_leaf(mut v: View, d: bemd_core.Document, group: u64, index: u6
     let to = std.num.min(v.lit_to, start + v.groups[group].leaves[index].part.len)
     let want = if from < to { (from - start, to - start) } else { (0u64, 0u64) }
     if v.groups[group].leaves[index].marked == want { return false }
-    let grid = is_grid(v, group)
-    let composes = from < to && !active && !shaped && !grid
+    let grid = grid_of(v, group, index)
+    let composes = from < to && !active && !shaped && grid.is_none()
     if composes { compose(mut v, SLOT_LEAF, d, group, index, start, 0, "") }
     v.groups[group].leaves[index].marked = want
     v.groups[group].leaves[index].marks.clear()
     if from >= to { return false }
-    if grid {
+    if grid is .Some(k) {
         let base = v.groups[group].leaves[index].part.from
         v.rects.clear()
-        grid_rects(mut v.groups[group].grid[0], index, base + want.0, base + want.1, mut v.rects)
+        rects_in_grid(mut v, group, k, index, base + want.0, base + want.1)
         v.groups[group].leaves[index].marks.append_copy(v.rects)
         return false
     }
@@ -1917,7 +1943,7 @@ priv fn View.emit_leaf(mut v: View, i: u64, index: u64, y: f32) -> bool needs { 
     let x = v.left() + v.indent(i, index)
     let task: Option<TaskCheckbox> = if v.raw { .None } else { v.groups[i].leaves[index].part.task }
     if task is .Some(t) { t.place(x, y, k).emit(pal, mut v.draws) }
-    if is_grid(v, i) { v.groups[i].grid[0].layout.emit_row(index, x, y, mut v.draws) }
+    if grid_of(v, i, index) is .Some(t) { v.groups[i].tables[t].grid[0].layout.emit_row(index - v.groups[i].tables[t].first, x, y, mut v.draws) }
     match if v.raw || task.is_some() { Mark.None } else { v.groups[i].leaves[index].part.mark } {
         .None => {}
         // Centrada en la altura de las minúsculas de la primera línea.
@@ -2052,24 +2078,29 @@ priv fn View.emit_bars(mut v: View) -> bool needs { Shaper, Painter } {
     emit_panels(mut v, frame)
 }
 
-/// La tabla dibujada que tiene el cursor, tal como está en pantalla.
-priv fn active_table(v: View) -> Option<u64> {
+/// La tabla dibujada que tiene el cursor, tal como está en pantalla: su grupo y cuál es dentro de él.
+priv fn active_table(v: View) -> Option<(u64, u64)> {
     if v.view_mode != .Live || v.stale || v.restack { return .None }
     let .Some(f) = v.focus else { return .None }
-    if is_grid(v, f.group) && v.groups[f.group].grid.len() == 1 { .Some(f.group) } else { .None }
+    let .Some(k) = grid_of(v, f.group, f.leaf) else { return .None }
+    if v.groups[f.group].tables[k].grid.len() == 1 { .Some((f.group, k)) } else { .None }
 }
 
 /// La esquina superior izquierda de una tabla en la ventana.
-priv fn View.table_corner(v: View, group: u64) -> (f32, f32) { (v.left() + v.indent(group, 0), leaf_y(v, group, 0)) }
+priv fn View.table_corner(v: View, group: u64, table: u64) -> (f32, f32) {
+    let first = v.groups[group].tables[table].first
+    (v.left() + v.indent(group, first), leaf_y(v, group, first))
+}
 
 /// Los botones de la tabla del cursor. Van encima del documento y debajo de las barras.
 priv fn View.emit_table_bar(mut v: View) -> bool needs { Shaper, Painter } {
     v.table_bar.draws.clear()
     v.table_bar.pool.clear()
-    if active_table(v) is .Some(g) {
-        let (x, y) = v.table_corner(g)
+    if active_table(v) is .Some(found) {
+        let (g, k) = found
+        let (x, y) = v.table_corner(g, k)
         let above = (ACTION_HEIGHT + ACTION_GAP) * v.scale
-        if y > 0.0 && y - above < v.height { v.groups[g].grid[0].layout.action_bar_emit(x, y, mut v.table_bar.draws, mut v.table_bar.pool) }
+        if y > 0.0 && y - above < v.height { v.groups[g].tables[k].grid[0].layout.action_bar_emit(x, y, mut v.table_bar.draws, mut v.table_bar.pool) }
     }
     v.table_bar.used = v.table_bar.pool.len()
     emit_paint(v.table_bar, mut v.panels.table, mut v.atlas, mut v.cost, mut v.draws, v.scale, false)
@@ -2078,9 +2109,10 @@ priv fn View.emit_table_bar(mut v: View) -> bool needs { Shaper, Painter } {
 /// El botón de la tabla del cursor que hay bajo un punto. `.None` si lo tapa una barra o un panel.
 pub fn View.table_action_at(v: View, x: f32, y: f32) -> TableAction {
     if !contains(frame_of(v).body, x, y) || has_palette(v) || v.search_bar.open && contains(v.search_bar.area, x, y) { return .None }
-    let .Some(g) = active_table(v) else { return .None }
-    let (left, top) = v.table_corner(g)
-    v.groups[g].grid[0].layout.hit_action(x - left, y - top)
+    let .Some(found) = active_table(v) else { return .None }
+    let (g, k) = found
+    let (left, top) = v.table_corner(g, k)
+    v.groups[g].tables[k].grid[0].layout.hit_action(x - left, y - top)
 }
 
 priv fn is_figures(slot: ChromeSlot) -> bool { slot is .Position | .Stats }
@@ -2239,7 +2271,8 @@ priv fn View.link_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Op
     let (before, after) = v.hit_leaf(d, group, leaf, block, px, py)
     // Lo que hay bajo el puntero acaba en `before` o empieza en uno de los dos.
     for at in [before.saturating_sub(1), before, after] {
-        let .Some(l) = bemd_core.target_link_at(d, at) else { continue }
+        let found = if is_grid(v, group, leaf) { bemd_core.cell_link_at(d, at) } else { bemd_core.target_link_at(d, at) }
+        let .Some(l) = found else { continue }
         if v.is_over(group, leaf, block, l.from, l.to, px, py) { return .Some(l.target) }
     }
     .None
@@ -2248,8 +2281,8 @@ priv fn View.link_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Op
 /// Si un punto de una hoja recién pulsada con `hit_leaf` cae sobre el texto de `[from, to)`.
 priv fn View.is_over(mut v: View, group: u64, leaf: u64, block: u64, from: u64, to: u64, x: f32, y: f32) -> bool needs { Shaper } {
     v.rects.clear()
-    if is_grid(v, group) {
-        grid_rects(mut v.groups[group].grid[0], leaf, from - block, to - block, mut v.rects)
+    if grid_of(v, group, leaf) is .Some(k) {
+        rects_in_grid(mut v, group, k, leaf, from - block, to - block)
     } else {
         let start = block + v.groups[group].leaves[leaf].part.from
         let a = from.saturating_sub(start)
@@ -2292,9 +2325,9 @@ priv fn View.checkbox_here(mut v: View, d: bemd_core.Document, x: f32, y: f32) -
 priv fn View.hit_leaf(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, block: u64, x: f32, y: f32) -> (u64, u64) needs { Shaper } {
     let start = block + v.groups[group].leaves[leaf].part.from
     let _ = ready_grid(mut v, d, group)
-    if is_grid(v, group) {
-        if below_grid(v, group, leaf, y) is .Some(at) { return (block + at, block + at) }
-        let (a, b) = grid_hit(mut v.groups[group].grid[0], leaf, x, y)
+    if grid_of(v, group, leaf) is .Some(k) {
+        if below_grid(v, group, k, leaf, y) is .Some(at) { return (block + at, block + at) }
+        let (a, b) = hit_grid(mut v, group, k, leaf, x, y)
         return (block + a, block + b)
     }
     // En el sitio de lo que se dibujó encima no hay letras que pulsar.
@@ -2358,7 +2391,7 @@ priv fn View.spot(mut v: View, d: bemd_core.Document, caret: u64) -> Spot needs 
         ready = false
     }
     let _ = ready_grid(mut v, d, group)
-    if is_grid(v, group) {
+    if is_grid(v, group, leaf) {
         let r = caret_in_grid(mut v, group, leaf, start - pos.start + offset, "")
         return Spot { group, leaf, block: pos.start, slot: SLOT_LEAF, caret: r }
     }
@@ -2386,17 +2419,19 @@ pub fn View.vertical(mut v: View, d: bemd_core.Document, caret: u64, down: bool)
     let block = a.block
     let goal = v.goal_x ?? (v.indent(group, leaf) + a.caret.x)
     v.goal_x = .Some(goal)
-    let line = v.style(group).para.scaled(v.scale, 0.0).line
+    let table = grid_of(v, group, leaf)
+    let line = if table.is_some() { grid_line(v) } else { v.style(group).para.scaled(v.scale, 0.0).line }
     let y = a.caret.y + a.caret.h / 2.0 + if down { line } else { 0.0 - line }
-    if is_grid(v, group) {
-        let below = lines_below(v, group, caret - block)
+    if table is .Some(k) {
+        let x = goal - v.indent(group, leaf)
+        let below = lines_below(v, group, k, caret - block)
         if below > 0 && !down {
             let up = v.groups[group].leaves[leaf].height.to_f32() + (below.to_f32() - 1.5) * grid_line(v)
-            return bemd_core.floor_boundary(d.buffer, v.hit_leaf(d, group, leaf, block, goal, up).1)
+            return bemd_core.floor_boundary(d.buffer, v.hit_leaf(d, group, leaf, block, x, up).1)
         }
         // Dentro de una celda de varias líneas se pasa de una a otra; en su borde, a la fila de al lado.
         if below == 0 {
-            let at = v.hit_leaf(d, group, leaf, block, goal, y).1
+            let at = v.hit_leaf(d, group, leaf, block, x, y).1
             let r = caret_in_grid(mut v, group, leaf, at - block, "")
             if if down { r.y > a.caret.y } else { r.y < a.caret.y } { return bemd_core.floor_boundary(d.buffer, at) }
         }

@@ -213,7 +213,7 @@ Tampoco cambian los márgenes de la página.
 - **Ventana estrecha:** por debajo de 900 px se oculta el panel lateral; después se reduce la columna.
   - `☰` avisa si el panel no cabe.
   - Si falta sitio para la ruta, los botones se esconden en este orden: `Carpeta`, `Buscar`, `?`, `Abrir`, `☰`, modo y `Guardar`.
-- **Botones de tabla:** el que no cambiaría nada va en `ceniza`. El margen de 20 px sobre la tabla, sumado al del bloque anterior, les deja sitio sin tapar nada.
+- **Botones de tabla:** el que no cambiaría nada va en `ceniza`. El margen de 20 px sobre la tabla, sumado al del bloque anterior, les deja sitio sin tapar nada. Dentro de una lista hay 26 px entre el texto y la tabla, y 18 px después de ella.
 
 ### 2.4 Efectos de sangre
 
@@ -250,6 +250,9 @@ En Doble, la izquierda enseña todos los bytes del archivo en letra monoespaciad
 - **Bloques de código:** las vallas ```` ``` ```` ocupan su línea siempre, invisibles hasta entrar.
 - **Frontmatter:** siempre visible y completo, porque en un `SKILL.md` es contenido.
 - **Tablas:** se ven siempre dibujadas, también con el cursor dentro. La celda del cursor lleva fondo y borde, y solo ella enseña los marcadores que toca.
+- **Tablas dentro de una lista:** se ven y se editan igual, a la altura del texto de su elemento y con el ancho que deja la sangría.
+  - Una fila nueva repite la sangría de la fila de al lado, para no salirse del elemento.
+  - Con el cursor en la tabla no cuelga la marca del elemento (`1.`, `-`) en el margen.
 - **Editar una celda:** nada de lo que se teclea en ella mueve las columnas.
   - `|` se guarda como `\|`, y un salto de línea pegado, como un espacio.
   - `Retroceso` y `Supr` se detienen en los bordes de la celda. `\|` se borra entero.
@@ -666,6 +669,7 @@ Con otros programas cargando la máquina, alguna ronda suelta superó el límite
 | Cerrar con cambios avisa en la barra y exige una segunda pulsación, sin diálogo | Resuelto en la fase 2 |
 | Las tablas se ven como texto monoespaciado | Resuelto en la fase 3 |
 | En la cabecera de una tabla, un `` ` `` sin cerrar con otro en una celda posterior deja de verse como tabla hasta cerrarlo. `pkg/md` no separa columnas entre dos `` ` `` | Sin plan: depende de `pkg/md` |
+| Una tabla que empieza en la misma línea que la marca de su elemento, como `- \| a \| b \|`, se ve en Markdown. También las que van dentro de una cita o de un callout | Sin plan |
 | Teclear en una tabla mide todas sus celdas: unos 1.3 ms por tecla con 20 filas y 10 ms con 500. `--bench` no lo mide | Sin plan |
 | Editar dentro de un `<details>`, o crear y quitar bloques, vuelve a buscar los `<details>` en todos los bloques HTML. Teclear en un párrafo de fuera no | Sin plan |
 | En claro, sobre una coincidencia de búsqueda (`hallazgo`) pasan de 4.5:1 el cuerpo, los títulos y el código sin color. Un enlace se queda en 4.3, un marcador en 3.9 y `ceniza` en 3.7. En oscuro ocurre igual | Sin plan: depende del color elegido para `hallazgo` |

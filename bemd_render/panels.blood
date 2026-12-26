@@ -162,12 +162,12 @@ priv fn find_in_leaf(mut v: View, d: bemd_core.Document, group: u64, index: u64,
     if v.groups[group].leaves[index].found_at == v.found_now { return }
     let len = v.groups[group].leaves[index].part.len
     let some = v.search.matches_in_range(start, start + len).len() > 0
-    let grid = is_grid(v, group)
-    if some && !active && !shaped && !grid { compose(mut v, SLOT_LEAF, d, group, index, start, 0, "") }
+    let grid = grid_of(v, group, index)
+    if some && !active && !shaped && grid.is_none() { compose(mut v, SLOT_LEAF, d, group, index, start, 0, "") }
     v.groups[group].leaves[index].found_at = v.found_now
     v.groups[group].leaves[index].found.clear()
     if !some { return }
-    if !grid {
+    let .Some(k) = grid else {
         if active {
             mark_matches(v.search, v.active_map, SLOT_ACTIVE, start, len, mut v.groups[group].leaves[index].found)
         } else {
@@ -180,7 +180,7 @@ priv fn find_in_leaf(mut v: View, d: bemd_core.Document, group: u64, index: u64,
     for i in 0..v.search.matches_in_range(start, start + len).len() {
         let m = v.search.matches_in_range(start, start + len)[i]
         v.rects.clear()
-        grid_rects(mut v.groups[group].grid[0], index, m.start.saturating_sub(block), m.end - block, mut v.rects)
+        rects_in_grid(mut v, group, k, index, m.start.saturating_sub(block), m.end - block)
         for rect in v.rects { v.groups[group].leaves[index].found.push(MatchMark { rect, active: now == .Some(m) }) }
     }
 }

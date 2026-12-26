@@ -505,15 +505,8 @@ pub fn TableLayout.parse(mut t: TableLayout, text: [u8]) -> bool {
         if line != 1 { t.lines.push(RowSpan { from: start, to: end }) }
         if line == 1 {
             for i in first..t.cells.len() {
-                let mark = t.cells[i]
-                let left = mark.from < mark.to && text[mark.from] == ':'
-                let right = mark.to > mark.from + 1 && text[mark.to - 1] == ':'
-                let from = if left { mark.from + 1 } else { mark.from }
-                let to = if right { mark.to - 1 } else { mark.to }
-                let dashes = from < to
-                for k in from..to { if text[k] != '-' { dashes = false } }
-                if !dashes { break }
-                t.aligns.push(if left && right { .Center } else if right { .Right } else { .Left })
+                let .Some(align) = delimiter_align(text, t.cells[i]) else { break }
+                t.aligns.push(align)
             }
             let same = t.aligns.len() == first && t.cells.len() == first * 2
             t.cells.truncate(first)
@@ -532,6 +525,20 @@ pub fn TableLayout.parse(mut t: TableLayout, text: [u8]) -> bool {
     t.lines.clear()
     false
 }
+
+/// La alineación que pide una celda de la línea de guiones: `:--`, `:-:` o `--:`. `.None` si no es de guiones.
+priv fn delimiter_align(text: [u8], mark: TableCell) -> Option<Align> {
+    let left = mark.from < mark.to && text[mark.from] == ':'
+    let right = mark.to > mark.from + 1 && text[mark.to - 1] == ':'
+    let from = if left { mark.from + 1 } else { mark.from }
+    let to = if right { mark.to - 1 } else { mark.to }
+    if from >= to { return .None }
+    for k in from..to { if text[k] != '-' { return .None } }
+    .Some(if left && right { .Center } else if right { .Right } else { .Left })
+}
+
+/// La sangría de la línea que empieza en `from`. Una fila nueva la repite, para no salirse de su lista.
+priv fn indent_of(source: [u8], from: u64) -> str { std.text.from_utf8_lossy(source[from..skip_spaces(source, from, source.len())]) }
 
 /// Añade las celdas de una línea. Un `\|` no separa, tampoco dentro de código.
 priv fn split_row(text: [u8], start: u64, end: u64, mut out: Vec<TableCell>) {
@@ -1125,7 +1132,12 @@ pub fn TableLayout.vertical_cell(t: TableLayout, offset: u64, down: bool) -> Opt
     .Some(t.cell(row, col).from)
 }
 
-/// Una fila vacía, para insertarla al principio de una línea. Su primera celda empieza dos bytes
+/// La sangría de la última fila.
+pub fn TableLayout.indent(t: TableLayout, source: [u8]) -> str {
+    indent_of(source, if t.rows() < 2 { t.rule(source).from } else { t.lines[t.rows() - 1].from })
+}
+
+/// Una fila vacía, para insertarla al principio de una línea, detrás de su sangría. Su primera celda empieza dos bytes
 /// después. Si la última línea del archivo no acaba en salto, hay que ponerlo antes.
 pub fn TableLayout.empty_row_markdown(cols: u64, crlf: bool) -> str {
     let out = if cols == 0 { "" } else { "|" }
@@ -1189,7 +1201,8 @@ pub struct TableEdit {
 pub fn TableLayout.insert_row_after(t: TableLayout, source: [u8], row: u64, crlf: bool) -> TableEdit {
     if t.rows() == 0 { return TableEdit { text: std.text.from_utf8_lossy(source), caret: 0 } }
     let above = std.num.min(row, t.rows() - 1)
-    let at = line_after(source, if above == 0 { t.rule(source).to } else { t.lines[above].to })
+    let near = if above == 0 { t.rule(source) } else { t.lines[above] }
+    let at = line_after(source, near.to)
     let blank = TableLayout.empty_row_markdown(t.columns(), crlf)
     let out = std.bytes.Bytes.with_capacity(source.len() + blank.len() + 2)
     out.push_bytes(source[0..at])
@@ -1197,6 +1210,7 @@ pub fn TableLayout.insert_row_after(t: TableLayout, source: [u8], row: u64, crlf
     let open = source[at - 1] != '\n'
     let newline: u64 = if crlf { 2 } else { 1 }
     if open { out.push_str(if crlf { "\r\n" } else { "\n" }) }
+    out.push_str(indent_of(source, near.from))
     let caret = out.len() + 2
     out.push_str(blank[0..blank.len() - (if open { newline } else { 0 })])
     out.push_bytes(source[at..source.len()])

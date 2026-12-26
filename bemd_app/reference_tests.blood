@@ -281,6 +281,13 @@ test "código, tablas, notas, casillas e imágenes se ven como dice la sección 
         let lit = picture_with("tabla-seleccion", table, .Some(bemd_core.Selection { anchor: 2, head: table.len() + 5 }), dir)?
         assert lit.find(bemd_render.SELECCION).count > 1000 && lit.find(bemd_render.COAGULO) == rule
 
+        // Dentro de una lista, la tabla empieza donde el texto del elemento, sin barras ni otra marca.
+        let steps = "1. **Elige la prueba.**\n\n   | Pieza | Nota |\n   |:--|:-:|\n   | Búfer | **fijo** |\n   | Pango | con `runs` |\n\n   Sigue el paso.\n\n2. Otro paso."
+        let nested = picture_of("lista-tabla", steps, dir)?
+        let top = nested.find(bemd_render.COAGULO)
+        assert top.x == LEFT + 40 && top.h == 1 && nested.find(bemd_render.MARCADOR).count == 0
+        let _ = picture_with("lista-tabla-activa", steps, .Some(bemd_core.Selection.at((steps.find("fijo") ?? 0) + 2)), dir)?
+
         // Notas: la llamada en `enlace`, y la definición más pequeña, sin corchetes ni dos puntos.
         let notes = picture_of("notas", "Un dato con llamada[^1] y otra[^fuente].\n\n[^1]: Medido en la **máquina** de desarrollo.\n[^fuente]: Ver `--bench`.", dir)?
         assert notes.find(bemd_render.ENLACE).count > 0 && notes.find(bemd_render.MARCADOR).count == 0

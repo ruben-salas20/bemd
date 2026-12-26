@@ -1858,7 +1858,7 @@ test "teclas al azar en una tabla: conserva sus columnas y deja los píxeles de 
                     assert false
                     return
                 }
-                assert t.start == 0 && e.view.table(t.group).columns() == 3
+                assert t.start == 0 && e.view.table(t).columns() == 3
                 assert e.doc.blocks.len() == 2
             }
             // La marca de «sin guardar» es lo único que tiene que cambiar.
@@ -1866,6 +1866,123 @@ test "teclas al azar en una tabla: conserva sus columnas y deja los píxeles de 
             e.render()
             let kept = snapshot(dir.join("a.png")?)?
             let fresh = Editor.new(text_of(e), .None, window_size())
+            fresh.selection = e.selection
+            fresh.render()
+            fresh.view.scroll_by(e.view.scroll - fresh.view.scroll)
+            fresh.render()
+            assert fresh.view.scroll == e.view.scroll
+            assert std.slice.eq(kept.view_of(), snapshot(dir.join("b.png")?)?.view_of())
+        }
+        Platform.close()
+    }
+}
+
+// ---- Tablas dentro de una lista ----
+
+test "la tabla de una lista se edita por celdas, y lo que se añade conserva su sangría" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("lista", 900, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        for (mark, pad) in [("1.", "   "), ("-", "  "), ("- x\n  -", "    ")] {
+            let top = "$mark uno\n\n$pad| a | b |\n$pad|---|---|\n"
+            for tail in ["", "\n", "\n\n${pad}sigue\n\nFin", "\n$mark dos\n"] {
+                let here = "$top$pad| c | d¦ |$tail"
+                let row = "$top$pad| c | d |\n$pad| ¦ |  |$tail"
+                // Como en las demás tablas, `Tab` y `Enter` acaban en salto de línea también al final del archivo.
+                let last = if tail == "" { "$row\n" } else { row.clone() }
+                assert table_key(here, KEY_TAB, 0) == last
+                assert table_key(here, KEY_ENTER, 0) == last
+                assert table_key(here, KEY_ENTER, MOD_CTRL) == row
+                assert table_button(here, "+ Fila") == row
+                assert table_button(here, "− Fila") == here
+                assert table_button("$top$pad| c | d |\n$pad| e | f¦ |$tail", "− Fila") == "$top$pad| c | ¦d |$tail"
+                assert table_button("$top$pad| c¦ | d |\n$pad| e | f |$tail", "− Fila") == "$top$pad| ¦e | f |$tail"
+                assert table_button(here, "+ Col") == "$mark uno\n\n$pad| a | b |  |\n$pad|---|---|---|\n$pad| c | d | ¦ |$tail"
+                assert table_button(here, "− Col") == "$mark uno\n\n$pad| a |\n$pad|---|\n$pad| ¦c |$tail"
+                assert table_text_in(here, "|x") == "$top$pad| c | d\\|x¦ |$tail"
+                assert table_key("$top$pad| c | ¦d |$tail", KEY_BACKSPACE, 0) == "$top$pad| c | ¦d |$tail"
+                assert table_key(here, KEY_BACKSPACE, 0) == "$top$pad| c | ¦ |$tail"
+                assert table_key(here, KEY_DELETE, 0) == here
+                assert table_key(here, KEY_TAB, MOD_SHIFT) == "$top$pad| ¦c | d |$tail"
+                assert table_key(here, KEY_UP, 0) == "$mark uno\n\n$pad| a | b¦ |\n$pad|---|---|\n$pad| c | d |$tail"
+                assert table_key("$top$pad| ‹c | d¦ |$tail", KEY_DELETE, 0) == "$top$pad| ¦ |  |$tail"
+            }
+        }
+        // Desde la cabecera, la fila nueva va detrás de los guiones. Y con `\r\n`.
+        assert table_button("- x\r\n\r\n  | a¦ |\r\n  |---|\r\n  | b |\r\n", "+ Fila") == "- x\r\n\r\n  | a |\r\n  |---|\r\n  | ¦ |\r\n  | b |\r\n"
+        // Sin barra delante, lo tecleado abriría una lista: se le pone, detrás de la sangría.
+        assert table_text_in("- x\n\n  a | b\n  ---|---\n  ¦c | d\n", "- ") == "- x\n\n  a | b\n  ---|---\n  | - ¦c | d\n"
+        Platform.close()
+    }
+}
+
+test "un clic en la tabla de una lista cae en su celda, y los botones no tapan el texto de encima" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("lista", 900, 700, 1.25, HIDDEN | OFFSCREEN) == 0
+        let text = "1. uno\n\n   | alfa | beta |\n   |---|---|\n   | **gamma** | [delta](https://e.org/t) |\n\n2. dos\n   - tres\n\n     | epsilon |\n     |---|\n     | zeta |\n\nFin"
+        let e = Editor.new(text, .None, window_size())
+        e.render()
+        let above = e.view.caret_rect()
+        for word in ["lfa", "eta |", "amma", "elta", "psilon", "eta |\n\nFin"] {
+            let at = text.find(word) ?? 0
+            let p = point_of(mut e, at)
+            click(mut e, p.0, p.1, 1)
+            assert e.selection == bemd_core.Selection.at(at) && in_a_table(mut e)
+            assert e.view.table_bar.labels()[0].clip.y >= above.y + above.h - 1.0
+        }
+        forget_opened()
+        let p = letter_of(mut e, text.find("elta") ?? 0)
+        mouse(mut e, EV_MOUSE_DOWN, p.0, p.1, 1, MOD_CTRL)
+        assert last_opened() == "https://e.org/t"
+        mouse(mut e, EV_MOUSE_UP, p.0, p.1, 1, MOD_CTRL)
+        Platform.close()
+    }
+}
+
+test "teclas al azar en la tabla de una lista: no se sale del elemento y deja los píxeles de abrirla de nuevo" (seed: u64) {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("lista", 700, 500, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let texts = ["a", "|", "\\", "**", " ", "ñ|", "\n", "palabra larga ", "- ", "[x](y)", "1. ", "#"]
+        let keys = [KEY_BACKSPACE, KEY_DELETE, KEY_LEFT, KEY_RIGHT, KEY_TAB, KEY_ENTER, KEY_UP, KEY_DOWN]
+        let rng = seed * 7919 + 29
+        let head = "1. uno\n\n"
+        let tail = "\n\n   sigue\n2. dos\n\nFin"
+        for table in ["   | a | b\\|c | |\n   |:-:|--:|---|\n   | **d** | e | g |\n   | h |", "   a | b | c\n   ---|---|---\n   d | e | f"] {
+            let e = Editor.new("$head$table$tail", .None, window_size())
+            e.view.blood_fx = false
+            e.selection = bemd_core.Selection.at(head.len() + 4)
+            e.render()
+            for step in 0..50u64 {
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let pick = rng / 64 % 26
+                if pick < 12 {
+                    send(mut e, EV_TEXT, 0, 0, texts[pick])
+                } else if pick < 20 {
+                    tap(mut e, keys[pick - 12], if rng / 7 % 4 == 0 { MOD_SHIFT } else { 0 })
+                } else if pick < 22 && in_a_table(mut e) {
+                    click_table(mut e, if pick == 20 { "+ Fila" } else { "− Fila" }, 1)
+                }
+                e.render()
+                let inside = in_a_table(mut e) && e.view.table_at(e.doc, e.selection.anchor).is_some()
+                if !inside { e.selection = bemd_core.Selection.at(bemd_core.floor_boundary(e.doc.buffer, head.len() + 4 + step % 30)) }
+                e.render()
+                let now = text_of(e)
+                assert now.starts_with(head) && now.ends_with(tail)
+                let rows = now[head.len()..now.len() - tail.len()].clone()
+                for l in rows.split("\n") { assert l.starts_with("   ") && !l.starts_with("    ") }
+                let .Some(t) = e.view.table_at(e.doc, head.len() + 3) else {
+                    assert false
+                    return
+                }
+                assert t.start == head.len() && t.start + t.body == now.len() - tail.len() && e.view.table(t).columns() == 3
+                assert e.doc.blocks.len() == 2
+            }
+            e.view.set_title("", false)
+            e.render()
+            let kept = snapshot(dir.join("a.png")?)?
+            let fresh = Editor.new(text_of(e), .None, window_size())
+            fresh.view.blood_fx = false
             fresh.selection = e.selection
             fresh.render()
             fresh.view.scroll_by(e.view.scroll - fresh.view.scroll)
@@ -2160,7 +2277,7 @@ test "los botones de la tabla y sus atajos añaden y quitan filas y columnas, y 
         // Pulsar deprisa añade una fila cada vez.
         let e = load_table(here)
         for i in 1..4u32 { click_table(mut e, "+ Fila", i) }
-        assert e.view.table((e.view.table_at(e.doc, e.selection.head) ?? bemd_render.TableSpot { group: 0, start: 0 }).group).rows() == 6
+        assert e.view.table_at(e.doc, e.selection.head) is .Some(t) && e.view.table(t).rows() == 6
 
         // Fuera de la tabla, y en Lectura y Doble, no hay botones, y los atajos hacen lo de siempre.
         for mode in [bemd_render.ViewMode.Read, .Split] {

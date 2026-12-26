@@ -1,6 +1,6 @@
-/// Las tablas dibujadas dentro del documento. Cada fila es una hoja: se compone, se pinta y se pulsa
-/// con `TableLayout`, no como un texto seguido. Con el cursor dentro se sigue viendo dibujada: solo su
-/// celda enseña los marcadores que toca.
+/// Las tablas dibujadas dentro del documento, también las de un elemento de lista. Cada fila
+/// es una hoja: se compone, se pinta y se pulsa con `TableLayout`, no como un texto seguido. Con el cursor
+/// dentro se sigue viendo dibujada: solo su celda enseña los marcadores que toca.
 namespace bemd_render
 
 /// Una fila más alta, en píxeles físicos, no se dibuja: la tabla se queda en Markdown.
@@ -34,74 +34,185 @@ priv fn grid_plain(mut g: Grid, row: u64, from: u64, to: u64, mut out: Vec<u8>) 
 priv fn Grid.sum(g: Grid, row: u64) -> u64 { g.layout.row_sum(g.source, row) }
 priv fn Grid.paint(mut g: Grid, row: u64, s: Strip) needs { Shaper, Painter } { g.layout.paint_row(g.source, row, s.page, s.y, s.w) }
 
-/// El bloque se dibuja como tabla.
-priv fn is_grid(v: View, group: u64) -> bool { v.groups[group].kind is .Table && !v.raw && !v.groups[group].flat }
+/// Las hojas de una tabla dentro de su bloque: todas en un bloque `Table`, y un tramo en una lista.
+priv struct TableRows {
+    first: u64
+    count: u64
+    /// Huella de su texto.
+    sum: u64
+    /// No se puede dibujar: se ve en Markdown.
+    flat: bool
+    /// La tabla, si ya se ha leído. Es un `Vec` porque así las que no se ven casi no ocupan.
+    grid: Vec<Grid>
+}
 
-/// Una tabla dibujada: su bloque y dónde empieza en el archivo.
+/// Apunta qué hojas de `parts` son de cada tabla. Las de `old` que siguen igual conservan lo leído y medido;
+/// las hojas que han cambiado son `[head, tail)`.
+priv fn find_tables(parts: Vec<Part>, head: u64, tail: u64, mut old: Vec<TableRows>, mut out: Vec<TableRows>) {
+    out.clear()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        match p.row {
+            .None => {}
+            .Head => { out.push(TableRows { first: i, count: 1, sum: mix(0, p.sum), flat: false, grid: [] }) }
+            .Data => {
+                let k = out.len() - 1
+                out[k].count += 1
+                out[k].sum = mix(out[k].sum, p.sum)
+            }
+        }
+    }
+    let now = out.len()
+    let was = old.len()
+    for k in 0..now {
+        if out[k].first < tail && out[k].first + out[k].count > head { continue }
+        for j in [k, (was + k).saturating_sub(now)] {
+            if j >= was || old[j].sum != out[k].sum || old[j].count != out[k].count { continue }
+            out[k].flat = old[j].flat
+            std.mem.swap(mut out[k].grid, mut old[j].grid)
+            old[j].count = 0
+            break
+        }
+    }
+}
+
+/// La tabla dibujada que tiene la hoja `leaf`, como posición en `Group.tables`.
+priv fn grid_of(v: View, group: u64, leaf: u64) -> Option<u64> {
+    if v.raw || v.groups[group].tables.len() == 0 { return .None }
+    let k = v.groups[group].tables.view_of().partition_point({ t => t.first <= leaf })
+    if k == 0 { return .None }
+    let first = v.groups[group].tables[k - 1].first
+    if v.groups[group].tables[k - 1].flat || leaf >= first + v.groups[group].tables[k - 1].count { return .None }
+    .Some(k - 1)
+}
+
+/// La hoja se dibuja como fila de una tabla.
+priv fn is_grid(v: View, group: u64, leaf: u64) -> bool { grid_of(v, group, leaf).is_some() }
+
+/// Dónde empieza una tabla, contando desde el principio de su bloque.
+priv fn table_from(v: View, group: u64, table: u64) -> u64 { v.groups[group].leaves[v.groups[group].tables[table].first].part.from }
+
+/// Su última hoja.
+priv fn last_row(v: View, group: u64, table: u64) -> u64 { v.groups[group].tables[table].first + v.groups[group].tables[table].count - 1 }
+
+/// Una tabla dibujada: su bloque, cuál es dentro de él y qué bytes del archivo ocupa.
 @derive(Copy, Eq, Show)
 pub struct TableSpot {
     pub group: u64
+    pub index: u64
+    /// Donde empieza su primera línea, con la sangría.
     pub start: u64
+    /// Hasta el final de la última fila.
+    pub body: u64
+    /// Con las líneas vacías que la siguen.
+    pub len: u64
 }
 
 /// La tabla dibujada que tiene `offset` en una de sus filas. `.None` también en las líneas vacías que la
 /// siguen, aunque para `bemd_core` sean del mismo bloque.
 pub fn View.table_at(mut v: View, d: bemd_core.Document, offset: u64) -> Option<TableSpot> {
     let pos = d.blocks.find(offset)
-    if v.raw || !(d.blocks.get(pos.index).kind is .Table) { return .None }
+    if v.raw || !(d.blocks.get(pos.index).kind is .Table | .List) { return .None }
     sync_leaves(mut v, d)
-    if !is_grid(v, pos.index) || !load_grid(mut v, d, pos.index) || lines_below(v, pos.index, offset - pos.start) > 0 { return .None }
-    .Some(TableSpot { group: pos.index, start: pos.start })
+    let group = pos.index
+    let .Some(index) = grid_of(v, group, leaf_holding(v.groups[group], offset - pos.start)) else { return .None }
+    if !load_grid(mut v, d, group, index) || lines_below(v, group, index, offset - pos.start) > 0 { return .None }
+    let from = table_from(v, group, index)
+    let last = v.groups[group].leaves[last_row(v, group, index)].part
+    .Some(TableSpot { group, index, start: pos.start + from, body: last.from + last.body - from, len: last.from + last.len - from })
 }
 
-/// Sus celdas. `group` viene de `table_at`, sin editar entre medias. Los offsets cuentan desde `start`.
-pub fn View.table(v: View, group: u64) -> view TableLayout { grid_layout(v.groups[group].grid[0]) }
+/// Sus celdas. `t` viene de `table_at`, sin editar entre medias. Los offsets cuentan desde `t.start`.
+pub fn View.table(v: View, t: TableSpot) -> view TableLayout { grid_layout(v.groups[t.group].tables[t.index].grid[0]) }
 priv fn grid_layout(g: Grid) -> view TableLayout { g.layout }
 
 /// Líneas que hay desde el final de la tabla ya leída hasta `offset`; 0 si está en una fila.
-priv fn lines_below(v: View, group: u64, offset: u64) -> u64 {
-    let last = v.groups[group].leaves[v.groups[group].leaves.len() - 1].part
+priv fn lines_below(v: View, group: u64, table: u64, offset: u64) -> u64 {
+    let last = v.groups[group].leaves[last_row(v, group, table)].part
+    let from = table_from(v, group, table)
     let n: u64 = 0
-    for i in last.from + last.body..offset { if v.groups[group].grid[0].source.byte(i) == '\n' { n += 1 } }
+    for i in last.from + last.body..offset { if v.groups[group].tables[table].grid[0].source.byte(i - from) == '\n' { n += 1 } }
     n
+}
+
+/// Entre el texto de un elemento y la tabla que lleva debajo: lo que ocupan los botones de la tabla.
+const NESTED_ABOVE: f32 = ACTION_HEIGHT + ACTION_GAP
+/// Entre una tabla y lo que la sigue dentro de su lista.
+const NESTED_BELOW: f32 = 18.0
+
+/// El hueco que sigue a una hoja. Entre las filas de una tabla no hay ninguno.
+priv fn gap_after(v: View, group: u64, leaf: u64, style: BlockStyle) -> i64 {
+    if style.gap == 0.0 || v.groups[group].tables.len() == 0 || leaf + 1 == v.groups[group].leaves.len() { return to_pixels(v, style.gap) }
+    to_pixels(v, match v.groups[group].leaves[leaf + 1].part.row {
+        .Data => 0.0
+        .Head => NESTED_ABOVE
+        .None => if v.groups[group].leaves[leaf].part.row == .None { style.gap } else { NESTED_BELOW }
+    })
 }
 
 priv fn grid_line(v: View) -> f32 { std.f32.round(table_para(false, v.pal).line * v.scale) }
 
-/// Dónde se dibuja el cursor, desde la esquina de la fila `row`. En las líneas vacías que siguen a la
-/// tabla va debajo de ella.
-priv fn caret_in_grid(mut v: View, group: u64, row: u64, offset: u64, preedit: [u8]) -> Rect needs { Shaper } {
-    let below = lines_below(v, group, offset)
-    if below == 0 { return grid_caret(mut v.groups[group].grid[0], row, offset, preedit) }
+/// Dónde se dibuja el cursor, desde la esquina de la fila que ocupa `leaf`. En las líneas vacías que siguen
+/// a la tabla va debajo de ella. `offset` cuenta desde el principio del bloque.
+priv fn caret_in_grid(mut v: View, group: u64, leaf: u64, offset: u64, preedit: [u8]) -> Rect needs { Shaper } {
+    let .Some(k) = grid_of(v, group, leaf) else { return Rect {} }
+    let below = lines_below(v, group, k, offset)
+    if below == 0 {
+        let from = table_from(v, group, k)
+        return grid_caret(mut v.groups[group].tables[k].grid[0], leaf - v.groups[group].tables[k].first, offset - from, preedit)
+    }
     let line = grid_line(v)
-    Rect { x: 0.0, y: v.groups[group].leaves[row].height.to_f32() + (below - 1).to_f32() * line, w: 0.0, h: line }
+    Rect { x: 0.0, y: v.groups[group].leaves[leaf].height.to_f32() + (below - 1).to_f32() * line, w: 0.0, h: line }
 }
 
-/// El offset de la línea vacía que hay a la altura `y` de la última fila. `.None` si ahí no se ve ninguna.
-priv fn below_grid(v: View, group: u64, row: u64, y: f32) -> Option<u64> {
+/// Los offsets del bloque bajo un punto de una fila, a los dos lados de lo oculto.
+priv fn hit_grid(mut v: View, group: u64, table: u64, leaf: u64, x: f32, y: f32) -> (u64, u64) needs { Shaper } {
+    let from = table_from(v, group, table)
+    let (a, b) = grid_hit(mut v.groups[group].tables[table].grid[0], leaf - v.groups[group].tables[table].first, x, y)
+    (from + a, from + b)
+}
+
+/// Añade a `rects` los del texto de `[from, to)` en una fila. Los offsets cuentan desde el principio del bloque.
+priv fn rects_in_grid(mut v: View, group: u64, table: u64, leaf: u64, from: u64, to: u64) needs { Shaper } {
+    let base = table_from(v, group, table)
+    grid_rects(mut v.groups[group].tables[table].grid[0], leaf - v.groups[group].tables[table].first, from.saturating_sub(base), to.saturating_sub(base), mut v.rects)
+}
+
+/// Lo que se lee de `[from, to)` en una fila, en offsets del bloque.
+priv fn plain_in_grid(mut v: View, group: u64, table: u64, leaf: u64, from: u64, to: u64, mut out: Vec<u8>) {
+    let base = table_from(v, group, table)
+    grid_plain(mut v.groups[group].tables[table].grid[0], leaf - v.groups[group].tables[table].first, from.saturating_sub(base), to.saturating_sub(base), mut out)
+}
+
+/// El offset, desde el principio del bloque, de la línea vacía que hay a la altura `y` de la última fila.
+/// `.None` si ahí no se ve ninguna.
+priv fn below_grid(v: View, group: u64, table: u64, row: u64, y: f32) -> Option<u64> {
     let leaf = v.groups[group].leaves[row]
     let down = y - leaf.height.to_f32()
     if leaf.extra == 0 || down < 0.0 { return .None }
     let left = (std.num.min(down, leaf.extra.to_f32() - 1.0) / grid_line(v)).to_u64() + 1
-    let source: [u8] = v.groups[group].grid[0].source
-    let at = leaf.part.from + leaf.part.body
+    let source: [u8] = v.groups[group].tables[table].grid[0].source
+    let from = table_from(v, group, table)
+    let at = leaf.part.from + leaf.part.body - from
     while left > 0 && at < source.len() {
         if source[at] == '\n' { left -= 1 }
         at += 1
     }
-    .Some(at)
+    .Some(from + at)
 }
 
 /// Pone el cursor en una tabla dibujada: resalta su celda o, si está en las líneas vacías de debajo, les
-/// hace sitio. `block` es donde empieza la tabla y `caret`, el cursor, los dos en offsets del archivo.
-priv fn focus_grid(mut v: View, d: bemd_core.Document, group: u64, block: u64, caret: u64, preedit: [u8]) needs { Shaper } {
-    if !is_grid(v, group) || !load_grid(mut v, d, group) { return }
-    let below = lines_below(v, group, caret - block)
-    let from = v.lit_from.saturating_sub(block)
-    let to = v.lit_to.saturating_sub(block)
-    if set_grid_focus(mut v.groups[group].grid[0], below == 0, caret - block, from, to, preedit) { v.groups[group].grid[0].fitted = false }
+/// hace sitio. `block` es donde empieza el bloque y `caret`, el cursor, los dos en offsets del archivo.
+priv fn focus_grid(mut v: View, d: bemd_core.Document, group: u64, leaf: u64, block: u64, caret: u64, preedit: [u8]) needs { Shaper } {
+    let .Some(k) = grid_of(v, group, leaf) else { return }
+    if !load_grid(mut v, d, group, k) { return }
+    let below = lines_below(v, group, k, caret - block)
+    let start = block + table_from(v, group, k)
+    let from = v.lit_from.saturating_sub(start)
+    let to = v.lit_to.saturating_sub(start)
+    if set_grid_focus(mut v.groups[group].tables[k].grid[0], below == 0, caret - start, from, to, preedit) { v.groups[group].tables[k].grid[0].fitted = false }
     let _ = ready_grid(mut v, d, group)
-    if is_grid(v, group) { make_room_below(mut v, group, below) }
+    if is_grid(v, group, leaf) { make_room_below(mut v, group, k, below) }
 }
 
 /// Verdadero si hay que repartir otra vez las columnas.
@@ -109,15 +220,15 @@ priv fn set_grid_focus(mut g: Grid, on: bool, caret: u64, from: u64, to: u64, pr
     if on { g.layout.set_focus(g.source, caret, from, to, preedit) } else { g.layout.clear_focus() }
 }
 
-/// El cursor sale de la tabla.
-priv fn unfocus_grid(mut v: View, group: u64) {
-    if !is_grid(v, group) { return }
-    if v.groups[group].grid.len() == 1 && v.groups[group].grid[0].layout.clear_focus() { v.groups[group].grid[0].fitted = false }
-    make_room_below(mut v, group, 0)
+/// El cursor sale de la tabla que tiene `leaf`, si hay alguna.
+priv fn unfocus_grid(mut v: View, group: u64, leaf: u64) {
+    let .Some(k) = grid_of(v, group, leaf) else { return }
+    if v.groups[group].tables[k].grid.len() == 1 && v.groups[group].tables[k].grid[0].layout.clear_focus() { v.groups[group].tables[k].grid[0].fitted = false }
+    make_room_below(mut v, group, k, 0)
 }
 
-priv fn make_room_below(mut v: View, group: u64, lines: u64) {
-    let last = v.groups[group].leaves.len() - 1
+priv fn make_room_below(mut v: View, group: u64, table: u64, lines: u64) {
+    let last = last_row(v, group, table)
     let extra = (grid_line(v) * lines.to_f32()).to_u32()
     if v.groups[group].leaves[last].extra == extra { return }
     v.groups[group].leaves[last].extra = extra
@@ -125,27 +236,36 @@ priv fn make_room_below(mut v: View, group: u64, lines: u64) {
 }
 
 /// Lee la tabla, sin medirla. Falso si no se puede dibujar: entonces pasa a verse en Markdown.
-priv fn load_grid(mut v: View, d: bemd_core.Document, group: u64) -> bool {
-    if v.groups[group].grid.len() == 1 { return true }
+priv fn load_grid(mut v: View, d: bemd_core.Document, group: u64, table: u64) -> bool {
+    if v.groups[group].tables[table].grid.len() == 1 { return true }
     let start = d.blocks.start_of(group)
+    let last = v.groups[group].leaves[last_row(v, group, table)].part
     let g = Grid { layout: TableLayout.new(), source: std.bytes.Bytes.new(), fitted: false }
     g.layout.set_palette(v.pal)
-    d.buffer.copy_into(start, start + d.blocks.get(group).len, mut g.source)
-    let good = g.layout.parse(g.source) && g.layout.rows() == v.groups[group].leaves.len() && g.layout.cells.len() <= GRID_CELLS_MAX
-    if good { v.groups[group].grid.push(g) } else { v.flatten(group) }
+    d.buffer.copy_into(start + table_from(v, group, table), start + last.from + last.len, mut g.source)
+    let good = g.layout.parse(g.source) && g.layout.rows() == v.groups[group].tables[table].count && g.layout.cells.len() <= GRID_CELLS_MAX
+    if good { v.groups[group].tables[table].grid.push(g) } else { v.flatten(group, table) }
     good
 }
 
-priv fn View.flatten(mut v: View, group: u64) {
-    v.groups[group].flat = true
-    redo_grid(mut v, group)
+priv fn View.flatten(mut v: View, group: u64, table: u64) {
+    v.groups[group].tables[table].flat = true
+    redo_grid(mut v, group, table)
 }
 
-/// Mide la tabla si hace falta. Lo que se ve en la ventana no se mueve. Verdadero si cambió alguna
-/// altura.
+/// No queda nada que medir en la tabla.
+priv fn is_measured(g: Group, table: u64) -> bool {
+    let t = g.tables[table]
+    t.flat || t.grid.len() == 1 && t.grid[0].fitted && g.leaves[t.first].whole
+}
+
+/// Mide las tablas del bloque que hagan falta. Lo que se ve en la ventana no se mueve. Verdadero si cambió
+/// alguna altura.
 priv fn ready_grid(mut v: View, d: bemd_core.Document, group: u64) -> bool needs { Shaper } {
-    if !is_grid(v, group) { return false }
-    if v.groups[group].grid.len() == 1 && v.groups[group].grid[0].fitted && v.groups[group].leaves[0].whole { return false }
+    if v.raw { return false }
+    let due = false
+    for k in 0..v.groups[group].tables.len() { if !is_measured(v.groups[group], k) { due = true } }
+    if !due { return false }
     let (g, n) = leaf_above(v, 0.0)
     if leaf_y(v, g, n) < 0.0 {
         if n + 1 < v.groups[g].leaves.len() {
@@ -156,62 +276,80 @@ priv fn ready_grid(mut v: View, d: bemd_core.Document, group: u64) -> bool needs
         }
     }
     let was = leaf_y(v, g, n)
-    if load_grid(mut v, d, group) {
-        let t0 = std.perf.now_ns()
-        v.groups[group].grid[0].fit(v.column, v.scale)
-        v.cost.shape_ns += std.perf.now_ns() - t0
-        let tallest: f32 = 0.0
-        for row in 0..v.groups[group].leaves.len() { tallest = std.num.max(tallest, v.groups[group].grid[0].layout.row_height(row)) }
-        if tallest > GRID_ROW_MAX {
-            v.flatten(group)
-        } else {
-            for row in 0..v.groups[group].leaves.len() {
-                v.groups[group].leaves[row].height = v.groups[group].grid[0].layout.row_height(row).to_u32()
-                v.groups[group].leaves[row].whole = true
-                v.groups[group].leaves[row].dirty = true
-            }
-            measure(mut v, group)
-        }
-    }
+    for k in 0..v.groups[group].tables.len() { if !is_measured(v.groups[group], k) { fit_grid(mut v, d, group, k) } }
+    measure(mut v, group)
     let moved = leaf_y(v, g, n) - was
     v.scroll += moved
     v.placed += moved
     true
 }
 
-/// El bloque pasa de tabla dibujada a texto, o al revés: lo pintado y medido no vale.
-priv fn redo_grid(mut v: View, group: u64) {
-    let grid = is_grid(v, group)
-    for row in 0..v.groups[group].leaves.len() {
-        release_strips(mut v.atlas, v.groups[group].leaves[row])
-        forget_leaf(mut v.groups[group].leaves[row])
-        v.groups[group].leaves[row].guess = if !grid { 0.0 } else if row == 0 { GRID_HEADER } else { GRID_ROW }
+/// Reparte las columnas de una tabla y da a sus hojas la altura de cada fila. Después hay que llamar a `measure`.
+priv fn fit_grid(mut v: View, d: bemd_core.Document, group: u64, table: u64) needs { Shaper } {
+    if !load_grid(mut v, d, group, table) { return }
+    let first = v.groups[group].tables[table].first
+    let count = v.groups[group].tables[table].count
+    let width = v.column - leaf_indent(v, group, first)
+    let t0 = std.perf.now_ns()
+    v.groups[group].tables[table].grid[0].fit(width, v.scale)
+    v.cost.shape_ns += std.perf.now_ns() - t0
+    let tallest: f32 = 0.0
+    for row in 0..count { tallest = std.num.max(tallest, v.groups[group].tables[table].grid[0].layout.row_height(row)) }
+    if tallest > GRID_ROW_MAX { return v.flatten(group, table) }
+    for row in 0..count {
+        v.groups[group].leaves[first + row].height = v.groups[group].tables[table].grid[0].layout.row_height(row).to_u32()
+        v.groups[group].leaves[first + row].whole = true
+        v.groups[group].leaves[first + row].dirty = true
+        // Solo la última hace sitio a las líneas vacías de debajo, y puede que antes lo fuera otra.
+        if row + 1 < count { v.groups[group].leaves[first + row].extra = 0 }
     }
-    if v.active is .Some(a) && a.group == group { v.active = .None }
+}
+
+/// La altura prevista de una hoja que aún no se ha medido; 0 si se calcula con su texto.
+priv fn guess_of(row: TableRow) -> f32 {
+    match row {
+        .None => 0.0
+        .Head => GRID_HEADER
+        .Data => GRID_ROW
+    }
+}
+
+/// La tabla pasa de dibujada a texto, o al revés: lo pintado y medido no vale.
+priv fn redo_grid(mut v: View, group: u64, table: u64) {
+    let flat = v.groups[group].tables[table].flat
+    let first = v.groups[group].tables[table].first
+    let end = first + v.groups[group].tables[table].count
+    for n in first..end {
+        release_strips(mut v.atlas, v.groups[group].leaves[n])
+        forget_leaf(mut v.groups[group].leaves[n])
+        v.groups[group].leaves[n].guess = if flat { 0.0 } else { guess_of(v.groups[group].leaves[n].part.row) }
+    }
+    if v.active is .Some(a) && a.group == group && a.leaf >= first && a.leaf < end { v.active = .None }
     measure(mut v, group)
 }
 
 /// Pinta la franja de una fila si se ve a menos de `reach` píxeles de la ventana y falta. Falso si no
 /// cabe en el atlas.
-priv fn paint_row(mut v: View, group: u64, row: u64, y: f32, reach: f32) -> bool needs { Shaper, Painter } {
-    if v.groups[group].leaves[row].dirty {
-        let sum = v.groups[group].grid[0].sum(row)
-        if sum != v.groups[group].leaves[row].picture || v.groups[group].leaves[row].strips.len() != 1 {
-            release_strips(mut v.atlas, v.groups[group].leaves[row])
-            v.groups[group].leaves[row].strips.clear()
-            v.groups[group].leaves[row].strips.push(.None)
-            v.groups[group].leaves[row].picture = sum
+priv fn paint_row(mut v: View, group: u64, table: u64, leaf: u64, y: f32, reach: f32) -> bool needs { Shaper, Painter } {
+    let row = leaf - v.groups[group].tables[table].first
+    if v.groups[group].leaves[leaf].dirty {
+        let sum = v.groups[group].tables[table].grid[0].sum(row)
+        if sum != v.groups[group].leaves[leaf].picture || v.groups[group].leaves[leaf].strips.len() != 1 {
+            release_strips(mut v.atlas, v.groups[group].leaves[leaf])
+            v.groups[group].leaves[leaf].strips.clear()
+            v.groups[group].leaves[leaf].strips.push(.None)
+            v.groups[group].leaves[leaf].picture = sum
         }
-        v.groups[group].leaves[row].dirty = false
-        forget_marks(mut v.groups[group].leaves[row])
+        v.groups[group].leaves[leaf].dirty = false
+        forget_marks(mut v.groups[group].leaves[leaf])
     }
-    if !wants_strip(mut v, group, row, 0, y, reach) { return true }
+    if !wants_strip(mut v, group, leaf, 0, y, reach) { return true }
     let pad = std.f32.round(PAD * v.scale)
-    let w = (v.groups[group].grid[0].layout.width() + 2.0 * pad).to_u32()
-    let .Some(s) = v.atlas.alloc(w, v.groups[group].leaves[row].height) else { return false }
+    let w = (v.groups[group].tables[table].grid[0].layout.width() + 2.0 * pad).to_u32()
+    let .Some(s) = v.atlas.alloc(w, v.groups[group].leaves[leaf].height) else { return false }
     let t0 = std.perf.now_ns()
-    v.groups[group].grid[0].paint(row, s)
+    v.groups[group].tables[table].grid[0].paint(row, s)
     v.cost.paint_ns += std.perf.now_ns() - t0
-    v.groups[group].leaves[row].strips[0] = .Some(s)
+    v.groups[group].leaves[leaf].strips[0] = .Some(s)
     true
 }

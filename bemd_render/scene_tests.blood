@@ -200,7 +200,7 @@ priv fn check_stack(v: View) needs { std.test.Asserts } {
         let style = block_style(v.groups[i].kind, DARK)
         if i > 0 { y += std.f32.round(style.before * v.scale) }
         for n in 0..v.groups[i].leaves.len() {
-            if n > 0 { y += std.f32.round(style.gap * v.scale) }
+            if n > 0 { y += gap_after(v, i, n - 1, style).to_f32() }
             assert leaf_y(v, i, n) == y
             assert leaf_above(v, y - 1.0) == last && leaf_above(v, y) == (i, n)
             y += leaf_height(v, v.groups[i].leaves[n], style).to_f32()
@@ -213,17 +213,17 @@ priv fn check_stack(v: View) needs { std.test.Asserts } {
 }
 
 test "el reparto en hojas cubre el bloque exacto tras ediciones al azar" (seed: u64) {
-    let pieces = ["\n", "- ", "> ", "  ", "```\n", "x", "1. ", "\n\n", "* a\n", "~~~\n", "\t", "\r\n"]
+    let pieces = ["\n", "- ", "> ", "  ", "```\n", "x", "1. ", "\n\n", "* a\n", "~~~\n", "\t", "\r\n", "|", "  | x | y |\n"]
     let rng = seed * 7919 + 13
     provide { GridShaper, NoPainter } {
-        for base in ["```\n${repeated("linea\n", 150)}```\n", repeated("- a\n  1. b\n     c\n", 30), "> [!TIP]\n${repeated("> t\n", 90)}", "---\n${repeated("k: v\n", 90)}---\n"] {
+        for base in ["```\n${repeated("linea\n", 150)}```\n", repeated("- a\n  1. b\n     c\n", 30), repeated("- a\n\n  | b | c |\n  |---|---|\n  | d | e |\n  | f | g |\n\n  h\n", 12), "> [!TIP]\n${repeated("> t\n", 90)}", "---\n${repeated("k: v\n", 90)}---\n"] {
             let d = bemd_core.Document.from_bytes(base)
             let v = View.new(920.0, 900.0, 1.0)
             for _ in 0..60 {
                 rng = (rng * 1103515245 + 12345) % 2147483648
                 let at = rng / 64 % (d.buffer.len() + 1)
                 let removed = std.num.min(rng / 7 % 9 * (rng / 3 % 2), d.buffer.len() - at)
-                v.apply(d.splice(at, removed, pieces[rng / 32 % 12]))
+                v.apply(d.splice(at, removed, pieces[rng / 32 % pieces.len()]))
                 rng = (rng * 1103515245 + 12345) % 2147483648
                 v.render(d, rng / 16 % (d.buffer.len() + 1), "")
                 if rng % 5 == 0 { v.scroll_by((rng / 32 % 2000).to_f32() - 1000.0) }
@@ -567,6 +567,7 @@ priv fn hard_cases() -> Vec<str> {
         "a\r\n**b**\r\n\r\n- c *d*\r\n  e\r\n",
         "**${repeated("palabra ", 20)}fin** y *${repeated("otra ", 30)}fin* `x`",
         "Dato[^1] y [^b] **c**\n\n[^1]: Una *nota*\n[^b]: Otra\n\n- [x] hecho **a**\n- [ ] no\n\n![pie](foto.png)\n\nx ![pie](foto.png) y\n\n![pie](falta.png)",
+        "1. a **b**\n\n   | c | **d** |\n   |---|:-:|\n   | e | `f` |\n\n   *g*\n   - h\n\n     | i |\n     |---|\n     | j |\n2. k"
         "| a | **b** |\n|:-:|--:|\n| c \\| `d` | e |\n| f |\n\n```rust\nlet a = \"b\"; /* c\n*/ 1\n```\n\n| g |\n|---|\n",
     ]
 }
@@ -576,7 +577,7 @@ priv fn click_everywhere(mut v: View, d: bemd_core.Document, desk: Mutex<Desk>) 
     let block: u64 = 0
     for g in 0..v.groups.len() {
         for n in 0..v.groups[g].leaves.len() {
-            if is_grid(v, g) {
+            if is_grid(v, g, n) {
                 click_row(mut v, d, g, n, block)
                 continue
             }
@@ -602,19 +603,22 @@ priv fn click_everywhere(mut v: View, d: bemd_core.Document, desk: Mutex<Desk>) 
 }
 
 /// Lo mismo en las celdas de una fila de tabla.
-priv fn click_row(mut v: View, d: bemd_core.Document, g: u64, row: u64, block: u64) needs { Shaper, std.test.Asserts } {
+priv fn click_row(mut v: View, d: bemd_core.Document, g: u64, leaf: u64, block: u64) needs { Shaper, std.test.Asserts } {
     let _ = ready_grid(mut v, d, g)
-    let x = v.pane_x + std.f32.round((v.pane_width - v.column) / 2.0)
-    let y = leaf_y(v, g, row)
-    let source = v.groups[g].grid[0].source.clone()
-    for k in 0..v.groups[g].grid[0].layout.columns() {
-        let c = v.groups[g].grid[0].layout.cell(row, k)
-        read_cell(mut v.groups[g].grid[0].layout.cell, source, c)
-        let map = map_cell(mut v.groups[g].grid[0].layout.cell, source, c)
+    let t = grid_of(v, g, leaf) ?? 0
+    let row = leaf - v.groups[g].tables[t].first
+    let from = block + table_from(v, g, t)
+    let x = v.pane_x + std.f32.round((v.pane_width - v.column) / 2.0) + leaf_indent(v, g, leaf)
+    let y = leaf_y(v, g, leaf)
+    let source = v.groups[g].tables[t].grid[0].source.clone()
+    for k in 0..v.groups[g].tables[t].grid[0].layout.columns() {
+        let c = v.groups[g].tables[t].grid[0].layout.cell(row, k)
+        read_cell(mut v.groups[g].tables[t].grid[0].layout.cell, source, c)
+        let map = map_cell(mut v.groups[g].tables[t].grid[0].layout.cell, source, c)
         for i in 0..map.shown {
             let at = map.to_source(i)
-            let r = grid_caret(mut v.groups[g].grid[0], row, at, "")
-            assert v.locate(d, x + r.x, y + r.y + r.h / 2.0) == block + at
+            let r = grid_caret(mut v.groups[g].tables[t].grid[0], row, at, "")
+            assert v.locate(d, x + r.x, y + r.y + r.h / 2.0) == from + at
         }
     }
 }
@@ -644,10 +648,10 @@ test "el cursor se dibuja en su byte también dentro de un marcador" {
             for caret in 0..text.len() + 1 {
                 v.render(d, caret, "")
                 let pos = d.blocks.find(caret)
-                if is_grid(v, pos.index) {
+                if is_grid(v, pos.index, leaf_holding(v.groups[pos.index], caret - pos.start)) {
                     // En una celda, donde se dibuja el cursor es donde un clic lo pone. En sus bordes vale la más cercana.
                     let r = v.caret_rect()
-                    let exact = if v.table_at(d, caret) is .Some(t) { t.start + v.table(t.group).snap(caret - t.start) } else { caret }
+                    let exact = if v.table_at(d, caret) is .Some(t) { t.start + v.table(t).snap(caret - t.start) } else { caret }
                     assert v.locate(d, r.x, r.y + r.h / 2.0) == exact
                     continue
                 }
@@ -1226,9 +1230,10 @@ test "con cualquier letra, nada se sale de la columna ni del atlas" {
                         for s in leaf.strips { if s is .Some(strip) { assert strip.w <= v.atlas.width } }
                         for p in leaf.pictures { assert p.area.w > 0.0 && p.area.x + p.area.w <= v.column }
                     }
-                    if v.groups[g].grid.len() == 1 {
-                        assert v.groups[g].grid[0].layout.width() <= v.column
-                        assert v.groups[g].grid[0].layout.width() + 2.0 * pad <= v.atlas.width.to_f32()
+                    for t in v.groups[g].tables {
+                        let edge = leaf_indent(v, g, t.first) + t.grid[0].layout.width()
+                        assert edge <= v.column
+                        assert edge + 2.0 * pad <= v.atlas.width.to_f32()
                     }
                 }
                 for color in [SUPERFICIE, DARK.callout_bg(.Note), COAGULO] {

@@ -1,8 +1,8 @@
 /// Reparto de un bloque en hojas: los trozos que se componen y pintan de una vez.
 ///
-/// Una lista da una hoja por elemento, y una tabla, una por fila. El código, el frontmatter, las citas
-/// y demás bloques que conservan sus líneas se parten cada `LEAF_LINES`. Un párrafo se parte si pasa de
-/// `PARAGRAPH_MAX`. El resto es una sola hoja.
+/// Una lista da una hoja por elemento, y una tabla, una por fila, también si está dentro de un elemento.
+/// El código, el frontmatter, las citas y demás bloques que conservan sus líneas se parten cada
+/// `LEAF_LINES`. Un párrafo se parte si pasa de `PARAGRAPH_MAX`. El resto es una sola hoja.
 namespace bemd_render
 
 priv const LEAF_LINES: u64 = 64
@@ -23,6 +23,10 @@ priv enum Mark {
     Number { value: u32 }
 }
 
+/// La fila de una tabla que ocupa una hoja. La cabecera lleva también la línea de guiones.
+@derive(Copy, Eq)
+priv enum TableRow { None, Head, Data }
+
 /// Qué parte del bloque ocupa una hoja. Los offsets cuentan desde el principio del bloque.
 @derive(Copy, Eq)
 priv struct Part {
@@ -42,6 +46,7 @@ priv struct Part {
     depth: u32 = 1
     /// Columnas de sangría ocultas en las líneas que siguen a la primera de un elemento.
     margin: u32 = 0
+    row: TableRow = .None
     /// La casilla que abre el elemento, contando desde el principio de la hoja. Está en `prefix`.
     task: Option<TaskCheckbox> = .None
     /// Huella del texto; 0 si no se calculó.
@@ -351,6 +356,17 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
             fence = 0
             after_blank = true
         }
+        // Un párrafo de una sublista sigue aunque la línea tenga menos sangría.
+        let own = depth > 0 && (depth == levels.len() || !in_paragraph)
+        if fence == 0 && own && table_opens(text, body, i, end, col, levels[depth - 1], at) {
+            levels.truncate(depth)
+            close_part(mut out, start, filled)
+            filled = split_rows(text, body, start, depth, levels[depth - 1], mut at, mut out)
+            last_end = filled
+            after_blank = false
+            in_paragraph = false
+            continue
+        }
         let content = i
         let opened = false
         if fence == 0 {
@@ -386,6 +402,13 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
                 }
             }
         }
+        if !opened && out.len() > 0 && out[out.len() - 1].row != .None {
+            // Lo que sigue a una tabla es del elemento, pero no de su última fila.
+            levels.truncate(std.num.max(depth, 1))
+            close_part(mut out, start, filled)
+            out.push(continued(text, start, end, levels.len(), levels[levels.len() - 1]))
+            opened = true
+        }
         if !opened && (out.len() == 0 || out[out.len() - 1].lines.to_u64() >= LEAF_LINES) {
             close_part(mut out, start, last_end)
             out.push(continued(text, start, end, std.num.max(levels.len(), 1), if levels.len() > 0 { levels[levels.len() - 1] } else { 0 }))
@@ -419,6 +442,56 @@ priv fn split_list(text: [u8], body: u64, mut levels: Vec<u64>, mut out: Vec<Par
     }
 }
 
+/// La línea `[from, end)` es la cabecera de una tabla GFM con la sangría `margin`: lleva `|`, y la línea
+/// que empieza en `next` son sus guiones. `from` ya no cuenta la sangría, que llega a la columna `col`.
+priv fn table_opens(text: [u8], body: u64, from: u64, end: u64, col: u64, margin: u64, next: u64) -> bool {
+    if next >= body || col < margin || col - margin > 3 { return false }
+    let at = next
+    let stop = std.bytes.next_line(text[0..body], mut at)
+    let (below, i) = indentation(text, next, stop, 0)
+    if i == stop || below < margin || below - margin > 3 { return false }
+    if text[i] != '|' && text[i] != '-' && text[i] != ':' { return false }
+    if std.bytes.find_byte(text, from, end, '|') == end || opens_block(text, from, end) { return false }
+    let cells: Vec<TableCell> = []
+    split_row(text, from, end, mut cells)
+    let columns = cells.len()
+    split_row(text, i, stop, mut cells)
+    if columns == 0 || cells.len() != columns * 2 { return false }
+    for k in columns..cells.len() { if delimiter_align(text, cells[k]).is_none() { return false } }
+    true
+}
+
+/// La línea abre otro bloque, así que no puede ser una fila.
+priv fn opens_block(text: [u8], from: u64, end: u64) -> bool {
+    let c = text[from]
+    if c == '>' || fence_at(text, from, end) > 0 || opener_at(text, from, end).is_some() { return true }
+    if (c == '-' || c == '*' || c == '_') && is_rule(text, from, end) { return true }
+    if c == '<' { return std.bytes.find_byte(text, from, end, '|') == end }
+    let i = from
+    while i < end && text[i] == '#' { i += 1 }
+    i > from && i - from <= 6 && (i == end || is_blank(text[i]))
+}
+
+/// Añade una hoja por fila a la tabla cuya cabecera empieza en `start`. `at` pasa de la línea de guiones a
+/// la que sigue a la tabla. Devuelve dónde acaba el texto de la última fila.
+priv fn split_rows(text: [u8], body: u64, start: u64, depth: u64, margin: u64, mut at: u64, mut out: Vec<Part>) -> u64 {
+    out.push(Part { row: .Head, lines: 2, ..continued(text, start, at, depth, margin) })
+    let filled = std.bytes.next_line(text[0..body], mut at)
+    while at < body {
+        let from = at
+        let end = std.bytes.next_line(text[0..body], mut at)
+        let (col, i) = indentation(text, from, end, 0)
+        if i == end || col < margin || col - margin > 3 || opens_block(text, i, end) {
+            at = from
+            break
+        }
+        close_part(mut out, from, filled)
+        out.push(Part { row: .Data, ..continued(text, from, end, depth, margin) })
+        filled = end
+    }
+    filled
+}
+
 /// Parte una tabla en sus filas. La línea de guiones va con la cabecera.
 priv fn split_table(text: [u8], body: u64, mut out: Vec<Part>) {
     let at: u64 = 0
@@ -431,7 +504,7 @@ priv fn split_table(text: [u8], body: u64, mut out: Vec<Part>) {
             out[0].body = end
             out[0].lines = 2
         } else {
-            out.push(Part { from: start, len: at - start, body: end - start, first: start == 0 })
+            out.push(Part { from: start, len: at - start, body: end - start, first: start == 0, row: if line == 0 { .Head } else { .Data } })
         }
         line += 1
     }

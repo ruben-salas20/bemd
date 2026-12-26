@@ -1395,17 +1395,16 @@ priv fn Editor.cells_of(mut e: Editor, s: bemd_core.Selection) -> Option<bemd_re
     let .Some(t) = e.view.table_at(e.doc, s.end()) else { return .None }
     if s.is_empty() { return .Some(t) }
     if s.start() < t.start { return .None }
-    let b = e.doc.blocks.get(t.group)
-    if s.start() == t.start && s.end() >= t.start + b.body { .None } else { .Some(t) }
+    if s.start() == t.start && s.end() >= t.start + t.body { .None } else { .Some(t) }
 }
 
-/// El texto del bloque de la tabla: donde `TableLayout` cuenta sus offsets.
-priv fn Editor.table_text(e: Editor, t: bemd_render.TableSpot) -> Vec<u8> { e.bytes(t.start, t.start + e.doc.blocks.get(t.group).len) }
+/// El texto de la tabla: donde `TableLayout` cuenta sus offsets.
+priv fn Editor.table_text(e: Editor, t: bemd_render.TableSpot) -> Vec<u8> { e.bytes(t.start, t.start + t.len) }
 
 /// La celda de `at` y el sitio exacto dentro de ella, contando desde el principio de la tabla.
 priv fn Editor.cell_at(e: Editor, t: bemd_render.TableSpot, at: u64) -> (bemd_render.TableCell, u64) {
-    let .Some(p) = e.view.table(t.group).cell_at_offset(at) else { return (bemd_render.TableCell { from: at, to: at, start: at, end: at }, at) }
-    let c = e.view.table(t.group).cell(p.row, p.col)
+    let .Some(p) = e.view.table(t).cell_at_offset(at) else { return (bemd_render.TableCell { from: at, to: at, start: at, end: at }, at) }
+    let c = e.view.table(t).cell(p.row, p.col)
     (c, c.from + p.local_offset)
 }
 
@@ -1455,7 +1454,7 @@ priv fn Editor.write_cells(mut e: Editor, t: bemd_render.TableSpot, text: [u8], 
     let b = e.selection.end() - t.start
     let cuts: Vec<CellCut> = []
     if a < b {
-        for c in e.view.table(t.group).cells {
+        for c in e.view.table(t).cells {
             let from = std.num.max(a, c.from)
             let to = std.num.min(b, c.to)
             if !c.missing && from < to { cuts.push(cut_of(source, c, from, to)) }
@@ -1519,14 +1518,16 @@ priv fn Editor.erase_in_cell(mut e: Editor, t: bemd_render.TableSpot, back: bool
 
 /// Añade una fila vacía al final de la tabla y pone el cursor en su primera celda.
 priv fn Editor.add_row(mut e: Editor, t: bemd_render.TableSpot) {
-    let row = bemd_render.TableLayout.empty_row_markdown(e.view.table(t.group).columns(), e.crlf)
-    let at = t.start + e.doc.blocks.get(t.group).body
+    let indent = e.view.table(t).indent(e.table_text(t))
+    let row = bemd_render.TableLayout.empty_row_markdown(e.view.table(t).columns(), e.crlf)
+    let at = t.start + t.body
     let end = e.doc.buffer.len()
     let text = ""
     if at < end && e.doc.buffer.byte(at) == '\r' { at += 1 }
     if at < end && e.doc.buffer.byte(at) == '\n' { at += 1 } else { text.push(e.newline()) }
     // La primera celda empieza detrás de `| `.
-    let caret = at + text.len() + 2
+    let caret = at + text.len() + indent.len() + 2
+    text.push(indent)
     text.push(row)
     e.edit_alone(at, 0, text, bemd_core.Selection.at(caret))
 }
@@ -1537,12 +1538,11 @@ priv fn Editor.step_in_cells(mut e: Editor, t: bemd_render.TableSpot, right: boo
     let (c, at) = e.cell_at(t, e.selection.head - t.start)
     if right {
         if at < c.to { return std.num.min(bemd_core.next_boundary(e.doc.buffer, t.start + at), t.start + c.to) }
-        if e.view.table(t.group).next_cell(at) is .Some(next) { return t.start + next }
-        let row_end = t.start + e.doc.blocks.get(t.group).body
-        return bemd_core.next_boundary(e.doc.buffer, row_end)
+        if e.view.table(t).next_cell(at) is .Some(next) { return t.start + next }
+        return bemd_core.next_boundary(e.doc.buffer, t.start + t.body)
     }
     if at > c.from { return std.num.max(bemd_core.prev_boundary(e.doc.buffer, t.start + at), t.start + c.from) }
-    if e.view.table(t.group).prev_cell(at) is .Some(prev) { return t.start + e.cell_at(t, prev).0.to }
+    if e.view.table(t).prev_cell(at) is .Some(prev) { return t.start + e.cell_at(t, prev).0.to }
     bemd_core.prev_boundary(e.doc.buffer, t.start)
 }
 
@@ -1567,9 +1567,9 @@ priv fn Editor.cell_key(mut e: Editor, ev: Event, shift: bool) -> bool {
     let head = s.head - t.start
     match ev.key {
         KEY_BACKSPACE | KEY_DELETE => { if s.is_empty() { e.erase_in_cell(t, ev.key == KEY_BACKSPACE) } else { e.write_cells(t, "", false) } }
-        KEY_TAB if shift => { if e.view.table(t.group).prev_cell(head) is .Some(at) { e.move_to(t.start + at, false) } }
+        KEY_TAB if shift => { if e.view.table(t).prev_cell(head) is .Some(at) { e.move_to(t.start + at, false) } }
         _ => {
-            let next = if ev.key == KEY_TAB { e.view.table(t.group).next_cell(head) } else { e.view.table(t.group).vertical_cell(head, true) }
+            let next = if ev.key == KEY_TAB { e.view.table(t).next_cell(head) } else { e.view.table(t).vertical_cell(head, true) }
             if next is .Some(at) { e.move_to(t.start + at, false) } else { e.add_row(t) }
         }
     }
@@ -1581,14 +1581,14 @@ priv fn Editor.cell_key(mut e: Editor, ev: Event, shift: bool) -> bool {
 priv fn Editor.change_table(mut e: Editor, action: bemd_render.TableAction) -> bool {
     let head = e.selection.head
     let .Some(t) = e.view.table_at(e.doc, head) else { return false }
-    let .Some(p) = e.view.table(t.group).cell_at_offset(head - t.start) else { return false }
+    let .Some(p) = e.view.table(t).cell_at_offset(head - t.start) else { return false }
     let source = e.table_text(t)
     let change: Option<bemd_render.TableEdit> = match action {
         .None => .None
-        .AddRow => .Some(e.view.table(t.group).insert_row_after(source, p.row, e.crlf))
-        .DelRow => e.view.table(t.group).delete_row(source, p.row)
-        .AddCol => .Some(e.view.table(t.group).insert_col_after(source, p.col, e.crlf))
-        .DelCol => e.view.table(t.group).delete_col(source, p.col)
+        .AddRow => .Some(e.view.table(t).insert_row_after(source, p.row, e.crlf))
+        .DelRow => e.view.table(t).delete_row(source, p.row)
+        .AddCol => .Some(e.view.table(t).insert_col_after(source, p.col, e.crlf))
+        .DelCol => e.view.table(t).delete_col(source, p.col)
     }
     if change is .Some(c) { e.edit_alone(t.start, source.len(), c.text, bemd_core.Selection.at(t.start + c.caret)) }
     true

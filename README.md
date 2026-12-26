@@ -44,7 +44,7 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 - **Estética Blood.** Hueso y carmesí sobre negro, con Noto Serif en una columna de libro. El rojo siempre significa algo: foco, acción o estructura.
 - **Modo claro «Pergamino y Sangre».** Tinta oscura sobre papel hueso. `bemd` sigue el tema de tu sistema y cambia en vivo, sin reiniciar. En Omarchy lee el tema que tengas puesto; en otros escritorios, su preferencia de claro u oscuro.
 - **Sangre que reacciona.** Caen gotas al teclear y un pulso recorre la barra al guardar. Duran menos de un segundo y se apagan con `blood_fx = false`.
-- **Tablas siempre dibujadas.** Se editan celda a celda, como en Obsidian, sin ver las barras del Markdown. Cuatro botones añaden y quitan filas y columnas.
+- **Tablas siempre dibujadas.** Se editan celda a celda, como en Obsidian, sin ver las barras del Markdown. También dentro de una lista. Cuatro botones añaden y quitan filas y columnas.
 - **Avisos como tarjetas.** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` y `[!CAUTION]`, cada uno con su color y su icono.
 - **Lo largo se pliega.** Los avisos y los `<details>` se abren y se cierran con un clic en su cabecera. `> [!NOTE]-` empieza plegado.
 - **Hecho para `SKILL.md`, GitHub y Linear.** Frontmatter visible y editable, casillas que se marcan con un clic y notas al pie.

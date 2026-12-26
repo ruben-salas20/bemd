@@ -43,6 +43,22 @@ pub struct TargetLink {
 /// Como `link_target_at`, y además dónde está el enlace.
 pub fn target_link_at(doc: Document, offset: u64) -> Option<TargetLink> {
     let .Some(f) = found_at(doc, offset) else { return .None }
+    aimed(f)
+}
+
+/// Como `target_link_at`, con `offset` en una fila de tabla. En una lista solo la vista sabe qué líneas lo son.
+pub fn cell_link_at(doc: Document, offset: u64) -> Option<TargetLink> {
+    if offset >= doc.buffer.len() { return .None }
+    let pos = doc.blocks.find(offset)
+    let body = doc.blocks.get(pos.index).body
+    if offset - pos.start >= body { return .None }
+    let text = std.bytes.Bytes.new()
+    doc.buffer.copy_into(pos.start, pos.start + body, mut text)
+    let .Some(f) = link_in_table(doc, pos.start, text, offset - pos.start) else { return .None }
+    aimed(f)
+}
+
+priv fn aimed(f: Found) -> Option<TargetLink> {
     let found: Option<LinkTarget> = if safe_url(f.dest) is .Some(url) { .Some(.Url { url }) } else if f.web_only { .None } else { local_target(f.dest) }
     let .Some(target) = found else { return .None }
     .Some(TargetLink { from: f.from, to: f.to, target })
