@@ -13,35 +13,42 @@ priv fn files_panel() -> FilesSidebar {
     s
 }
 
-test "la cabecera lleva dos pestañas y la fila de la carpeta, y subraya la activa" {
+test "la cabecera lleva tres pestañas, la carpeta y las acciones, y subraya la activa" {
     let l = ov_frame_of(1536.0, 960.0, 1.0)
     let s = files_panel()
     s.update(l, "skills", files_of(2, .None))
     assert ov_is_box(s.paint.draws[0], PANEL, 0.0, 36.0, 248.0, 896.0)
     assert ov_is_box(s.paint.draws[1], LINEA, 247.0, 36.0, 1.0, 896.0)
     let line = painted(s.paint, CARMESI)
-    assert line.len() == 1 && ov_is_box(line[0], CARMESI, 124.0, 66.0, 123.0, 2.0)
-    // La fila de la carpeta no lleva recuadro.
+    assert line.len() == 1 && ov_is_box(line[0], CARMESI, 82.0, 66.0, 83.0, 2.0)
+    // Ni la fila de la carpeta ni las acciones llevan recuadro.
     assert painted(s.paint, COAGULO).len() == 0 && painted(s.paint, SUPERFICIE).len() == 0
 
-    let names = ["Títulos", "Archivos", "skills", "Cambiar", "a0.md", "a1.md"]
+    let names = ["Títulos", "Archivos", "Buscar", "skills", "Cambiar", "+ Arch", "+ Carp", "Renom", "Papelera", "a0.md", "a1.md"]
     assert s.paint.labels().len() == names.len()
     for i in 0..names.len() { assert label_text(s.paint, i) == names[i] }
     let t = s.paint.labels()
-    assert t[0].para.color == CENIZA && t[1].para.color == HUESO_VIVO && t[2].para.color == HUESO && t[3].para.color == CENIZA
+    assert t[0].para.color == CENIZA && t[1].para.color == HUESO_VIVO && t[2].para.color == CENIZA
+    assert t[3].para.color == HUESO && t[4].para.color == CENIZA
+    for i in 5..9u64 { assert t[i].para.color == CENIZA && t[i].band.y == 96.0 && t[i].band.h == 26.0 }
     // El nombre no pisa el botón, y los dos van a la misma altura.
-    assert t[2].band == Rect { x: 12.0, y: 68.0, w: 167.0, h: 28.0 } && t[3].band == Rect { x: 179.0, y: 68.0, w: 56.0, h: 28.0 }
-    assert s.body == Rect { x: 0.0, y: 96.0, w: 248.0, h: 836.0 }
+    assert t[3].band == Rect { x: 12.0, y: 68.0, w: 167.0, h: 28.0 } && t[4].band == Rect { x: 179.0, y: 68.0, w: 56.0, h: 28.0 }
+    assert s.body == Rect { x: 0.0, y: 122.0, w: 248.0, h: 810.0 }
 
-    // Sin carpeta queda el botón, y con «Títulos» no hay fila.
+    // Sin carpeta queda el botón y no hay acciones.
     s.update(l, "", [])
-    assert s.paint.labels().len() == 3 && label_text(s.paint, 2) == "Cambiar"
-    s.tab = .Outline
-    s.update(l, "skills", files_of(2, .None))
-    let other = painted(s.paint, CARMESI)
-    assert other.len() == 1 && ov_is_box(other[0], CARMESI, 0.0, 66.0, 124.0, 2.0)
-    assert s.paint.labels().len() == 2
-    assert s.paint.labels()[0].para.color == HUESO_VIVO && s.paint.labels()[1].para.color == CENIZA
+    assert s.paint.labels().len() == 4 && label_text(s.paint, 3) == "Cambiar"
+    assert s.body.y == 96.0 && s.hit(20.0, 100.0) == .None
+
+    // Las otras pestañas no llevan filas debajo.
+    for (tab, on, x, w) in [(SidebarTab.Outline, 0u64, 0.0f32, 82.0f32), (SidebarTab.Search, 2, 165.0, 82.0)] {
+        s.tab = tab
+        s.update(l, "skills", files_of(2, .None))
+        let other = painted(s.paint, CARMESI)
+        assert other.len() == 1 && ov_is_box(other[0], CARMESI, x, 66.0, w, 2.0)
+        assert s.paint.labels().len() == 3 && s.body == Rect { x: 0.0, y: 68.0, w: 248.0, h: 864.0 }
+        for i in 0..3u64 { assert s.paint.labels()[i].para.color == if i == on { HUESO_VIVO } else { CENIZA } }
+    }
 }
 
 /// Lo que separa el centro de lo pintado del centro de `r`, a lo ancho y a lo alto.
@@ -51,64 +58,140 @@ priv fn off_center(l: OverlayLabel, text_width: u32, scale: f32, r: Rect) -> (f3
     (std.f32.abs(d.x + d.w / 2.0 - r.x - r.w / 2.0), std.f32.abs(d.y + d.h / 2.0 - r.y - r.h / 2.0))
 }
 
-test "cada pestaña centra su texto en su mitad, a lo ancho y sobre el subrayado" {
+test "cada pestaña y cada acción centra su texto en su parte, a lo ancho y a lo alto" {
     // Los anchos son los que da Pango a cada escala.
-    for (scale, outline, files) in [(1.0f32, 40u32, 52u32), (1.25, 50, 65), (1.5, 60, 78), (2.0, 79, 101)] {
+    for (scale, tabs, actions) in [
+        (1.0f32, [40u32, 52, 42], [37u32, 38, 38, 49]), (1.25, [50, 65, 52], [46, 47, 48, 61])
+        (1.5, [60, 78, 62], [55, 56, 57, 73]), (2.0, [79, 101, 81], [72, 74, 75, 95])
+    ] {
         let l = ov_frame_of(1536.0 * scale, 960.0 * scale, scale)
-        for tab in [SidebarTab.Outline, SidebarTab.Files] {
+        for tab in [SidebarTab.Outline, SidebarTab.Files, SidebarTab.Search] {
             let s = FilesSidebar.new()
             s.tab = tab
             s.update(l, "docs", files_of(2, .None))
-            let half = l.side.w / 2.0
             let h = s.tabs.h - std.f32.round(TAB_UNDERLINE * scale)
-            for (i, wide, x) in [(0u64, outline, 0.0f32), (1, files, half)] {
-                let (dx, dy) = off_center(s.paint.labels()[i], wide, scale, Rect { x, y: s.tabs.y, w: half, h })
+            for i in 0..3u64 {
+                let third = Rect { x: l.side.w * i.to_f32() / 3.0, y: s.tabs.y, w: l.side.w / 3.0, h }
+                let (dx, dy) = off_center(s.paint.labels()[i], tabs[i], scale, third)
                 // La línea del borde, el redondeo y lo que la fuente se estrecha al crecer.
-                assert dx <= 1.25 * scale && dy <= 1.0
+                assert dx <= 1.75 * scale && dy <= 1.0
+                // Queda aire a los lados.
+                assert tabs[i].to_f32() + 16.0 * scale <= third.w
             }
-            assert s.paint.labels()[0].band.y == s.paint.labels()[1].band.y
+            if tab != .Files { continue }
+            for i in 0..4u64 {
+                let quarter = Rect { x: l.side.w * i.to_f32() / 4.0, w: l.side.w / 4.0, ..s.actions }
+                let (dx, dy) = off_center(s.paint.labels()[5 + i], actions[i], scale, quarter)
+                assert dx <= 1.75 * scale && dy <= 1.0
+                assert actions[i].to_f32() + 10.0 * scale <= quarter.w
+            }
         }
     }
 }
 
-test "cada punto de la cabecera da su pestaña o la fila de la carpeta" {
+test "cada punto de la cabecera da su pestaña, la carpeta o su acción" {
     let s = FilesSidebar.new()
     assert s.hit(0.0, 0.0) == .None
     let l = ov_frame_of(1536.0, 960.0, 1.0)
-    for tab in [SidebarTab.Outline, SidebarTab.Files] {
+    for tab in [SidebarTab.Outline, SidebarTab.Files, SidebarTab.Search] {
         s.tab = tab
         s.update(l, "docs", files_of(3, .None))
         assert s.hit(20.0, 35.0) == .None
-        assert s.hit(0.0, 36.0) == .TabOutline && s.hit(123.0, 67.0) == .TabOutline
-        assert s.hit(124.0, 36.0) == .TabFiles && s.hit(246.0, 67.0) == .TabFiles
+        assert s.hit(0.0, 36.0) == .TabOutline && s.hit(81.0, 67.0) == .TabOutline
+        assert s.hit(82.0, 36.0) == .TabFiles && s.hit(164.0, 67.0) == .TabFiles
+        assert s.hit(165.0, 36.0) == .TabSearch && s.hit(246.0, 67.0) == .TabSearch
         assert s.hit(248.0, 80.0) == .None
         // «Cambiar», y el resto de su fila.
-        let row: SidebarHit = if tab == .Files { .OpenFolder } else { .None }
+        let files = tab == .Files
+        let row: SidebarHit = if files { .OpenFolder } else { .None }
         assert s.hit(210.0, 82.0) == row && s.hit(0.0, 68.0) == row && s.hit(246.0, 95.0) == row
+        // Las cuatro acciones, de borde a borde.
+        for (from, to, action) in [
+            (0.0f32, 61.0f32, SidebarHit.NewFile), (62.0, 123.0, SidebarHit.NewFolder)
+            (124.0, 184.0, SidebarHit.RenameEntry), (185.0, 246.0, SidebarHit.TrashEntry)
+        ] {
+            let want: SidebarHit = if files { action } else { .None }
+            assert s.hit(from, 96.0) == want && s.hit(to, 121.0) == want
+        }
     }
-    assert s.hit(210.0, 96.0) == .FileIndex(0)
+    s.tab = .Files
+    s.update(l, "docs", files_of(3, .None))
+    assert s.hit(210.0, 122.0) == .FileIndex(0)
+}
+
+test "la pregunta de un nombre va bajo las acciones, empuja la lista y se quita sin dejar rastro" {
+    let s = files_panel()
+    let l = ov_frame_of(1536.0, 960.0, 1.0)
+    s.ask_name("Nuevo archivo", "")
+    s.update(l, "docs", files_of(3, .None))
+    // El campo es la primera etiqueta aunque esté vacío: detrás de ella va el cursor.
+    let t = s.paint.labels()
+    assert label_text(s.paint, 0) == "" && t[0].align == .Tail && label_text(s.paint, 1) == "Nuevo archivo" && label_text(s.paint, 2) == "Enter · Esc"
+    assert ov_is_box(t[0].caret(.None, 1.0), ARTERIAL, 20.0, 150.0, 2.0, 20.0)
+    let border = painted(s.paint, COAGULO)
+    assert border.len() == 1 && ov_is_box(border[0], COAGULO, 12.0, 146.0, 223.0, 28.0)
+    let inner = painted(s.paint, SUPERFICIE)
+    assert inner.len() == 1 && ov_is_box(inner[0], SUPERFICIE, 13.0, 147.0, 221.0, 26.0)
+    // Lo que se pide no pisa la pista, que mide 58 px, y el campo cabe en su caja.
+    assert t[1].band.x + t[1].band.w == t[2].band.x && t[2].band.w >= 58.0 && t[2].band.x + t[2].band.w == 235.0
+    assert t[0].band.x > 12.0 && t[0].band.x + t[0].band.w < 235.0
+
+    assert s.body == Rect { x: 0.0, y: 182.0, w: 248.0, h: 750.0 }
+    assert s.hit(60.0, 160.0) == .None && s.hit(60.0, 181.0) == .None && s.hit(60.0, 182.0) == .FileIndex(0)
+    // Las acciones siguen en su sitio.
+    assert s.hit(20.0, 100.0) == .NewFile
+
+    s.prompt_text = "ñandú"
+    s.update(l, "docs", files_of(3, .None))
+    assert label_text(s.paint, 0) == "ñandú"
+
+    // Fuera de «Archivos» no se ve, y al volver sigue ahí.
+    s.tab = .Search
+    s.update(l, "docs", files_of(3, .None))
+    assert s.paint.labels().len() == 3 && painted(s.paint, COAGULO).len() == 0
+    s.tab = .Files
+    s.update(l, "docs", files_of(3, .None))
+    assert label_text(s.paint, 0) == "ñandú"
+
+    s.close_prompt()
+    s.update(l, "docs", files_of(3, .None))
+    assert s.prompt == .None && s.prompt_label == "" && s.prompt_text == ""
+    assert s.body.y == 122.0 && painted(s.paint, COAGULO).len() == 0 && label_text(s.paint, 0) == "Títulos"
+}
+
+test "confirmar enseña a qué afecta, sin campo donde escribir" {
+    let s = files_panel()
+    let l = ov_frame_of(1536.0, 960.0, 1.0)
+    s.ask_confirm("¿Enviar a la papelera?", "notas.md")
+    s.update(l, "docs", files_of(3, .None))
+    assert s.prompt == .Confirm && s.body.y == 182.0
+    assert label_text(s.paint, 0) == "notas.md" && s.paint.labels()[0].para.color == HUESO_VIVO && s.paint.labels()[0].align == .Start
+    assert label_text(s.paint, 1) == "¿Enviar a la papelera?" && label_text(s.paint, 2) == "Enter · Esc"
+    // La pregunta mide 119 px.
+    assert s.paint.labels()[1].band.w >= 119.0
+    assert painted(s.paint, COAGULO).len() == 0 && painted(s.paint, SUPERFICIE).len() == 0
 }
 
 test "un clic en la lista da su fila, también desplazada" {
     let s = files_panel()
-    let l = ov_frame_of(1000.0, 404.0, 1.0)
-    // Caben 10 filas justas en 280 px, desde y = 96.
+    let l = ov_frame_of(1000.0, 430.0, 1.0)
+    // Caben 10 filas justas en 280 px, desde y = 122.
     s.update(l, "docs", files_of(100, .None))
-    assert s.body.h == 280.0 && s.paint.labels().len() == 14
-    assert s.hit(20.0, 96.0) == .FileIndex(0) && s.hit(20.0, 124.0) == .FileIndex(1)
+    assert s.body.h == 280.0 && s.paint.labels().len() == 19
+    assert s.hit(20.0, 122.0) == .FileIndex(0) && s.hit(20.0, 150.0) == .FileIndex(1)
     s.scroll_by(42.0)
     s.update(l, "docs", files_of(100, .None))
-    assert s.hit(20.0, 96.0) == .FileIndex(1) && s.hit(20.0, 110.0) == .FileIndex(2)
+    assert s.hit(20.0, 122.0) == .FileIndex(1) && s.hit(20.0, 136.0) == .FileIndex(2)
     // Lo desplazado bajo la cabecera no roba sus clics.
-    assert s.hit(20.0, 95.0) == .OpenFolder && s.hit(20.0, 60.0) == .TabOutline
+    assert s.hit(20.0, 121.0) == .NewFile && s.hit(20.0, 60.0) == .TabOutline
     s.scroll_by(99999.0)
-    assert s.hit(20.0, 375.0) == .FileIndex(99) && s.hit(20.0, 376.0) == .None
+    assert s.hit(20.0, 401.0) == .FileIndex(99) && s.hit(20.0, 402.0) == .None
     s.scroll_by(-99999.0)
-    assert s.hit(20.0, 96.0) == .FileIndex(0)
+    assert s.hit(20.0, 122.0) == .FileIndex(0)
     // Con menos archivos no queda desplazada de más, y bajo la última fila no hay nada.
     s.scroll_by(99999.0)
     s.update(l, "docs", files_of(2, .None))
-    assert s.hit(20.0, 96.0) == .FileIndex(0) && s.hit(20.0, 152.0) == .None
+    assert s.hit(20.0, 122.0) == .FileIndex(0) && s.hit(20.0, 178.0) == .None
 }
 
 test "la lista sangra por carpeta y resalta el archivo abierto" {
@@ -121,31 +204,31 @@ test "la lista sangra por carpeta y resalta el archivo abierto" {
     let s = files_panel()
     s.update(ov_frame_of(1536.0, 960.0, 1.0), "docs", items)
     // La carpeta lleva delante su flecha, y su nombre queda a la altura de su contenido.
-    assert label_text(s.paint, 4) == "▾" && s.paint.labels()[4].band.x == 12.0 && s.paint.labels()[4].para.color == CARMESI
-    let rows = s.paint.labels()[5..9]
+    assert label_text(s.paint, 9) == "▾" && s.paint.labels()[9].band.x == 12.0 && s.paint.labels()[9].para.color == CARMESI
+    let rows = s.paint.labels()[10..14]
     assert rows[0].band.x == 24.0 && rows[1].band.x == 24.0 && rows[2].band.x == 12.0 && rows[3].band.w == 0.0
     assert rows[0].para.color == CENIZA && rows[1].para.color == ARTERIAL && rows[2].para.color == HUESO_MEDIO
     let lit = painted(s.paint, SELECCION)
-    assert lit.len() == 1 && ov_is_box(lit[0], SELECCION, 0.0, 124.0, 247.0, 28.0)
+    assert lit.len() == 1 && ov_is_box(lit[0], SELECCION, 0.0, 150.0, 247.0, 28.0)
 }
 
 test "la lista sigue al archivo abierto solo cuando cambia, y corta las filas a medias" {
     let s = files_panel()
-    let l = ov_frame_of(1000.0, 404.0, 1.0)
+    let l = ov_frame_of(1000.0, 430.0, 1.0)
     s.update(l, "docs", files_of(100, .Some(50)))
     let lit = painted(s.paint, SELECCION)
-    assert lit.len() == 1 && lit[0].y >= 96.0 && lit[0].y + lit[0].h <= 376.0
+    assert lit.len() == 1 && lit[0].y >= 122.0 && lit[0].y + lit[0].h <= 402.0
     assert s.hit(20.0, lit[0].y) == .FileIndex(50)
     s.scroll_by(-99999.0)
     s.update(l, "docs", files_of(100, .Some(50)))
-    assert s.hit(20.0, 96.0) == .FileIndex(0) && painted(s.paint, SELECCION).len() == 0
+    assert s.hit(20.0, 122.0) == .FileIndex(0) && painted(s.paint, SELECCION).len() == 0
 
     s.update(l, "docs", files_of(100, .Some(0)))
     s.scroll_by(14.0)
     s.update(l, "docs", files_of(100, .Some(0)))
     let cut = painted(s.paint, SELECCION)
-    assert cut.len() == 1 && ov_is_box(cut[0], SELECCION, 0.0, 96.0, 247.0, 14.0)
-    assert s.paint.labels()[4].draw(strip_of(60, 20), 1.0) is .Some(d) && d.y == 96.0 && d.h == 10.0
+    assert cut.len() == 1 && ov_is_box(cut[0], SELECCION, 0.0, 122.0, 247.0, 14.0)
+    assert s.paint.labels()[9].draw(strip_of(60, 20), 1.0) is .Some(d) && d.y == 122.0 && d.h == 10.0
 }
 
 test "con «Títulos» el índice cabe bajo la cabecera y la rueda no mueve los archivos" {
@@ -166,7 +249,7 @@ test "con «Títulos» el índice cabe bajo la cabecera y la rueda no mueve los 
 
     s.tab = .Files
     s.update(ov_frame_of(1536.0, 960.0, 1.0), "docs", files_of(100, .None))
-    assert s.hit(20.0, 96.0) == .FileIndex(2)
+    assert s.hit(20.0, 122.0) == .FileIndex(2)
 }
 
 test "sin sitio no dibuja nada, y en una ventana baja no se sale del panel" {
@@ -185,6 +268,8 @@ test "sin sitio no dibuja nada, y en una ventana baja no se sale del panel" {
         s.update(l, "docs", items)
         index.update(ChromeLayout { side: s.body, ..l }, many(5), .Some(step % 5))
         s.tab = .Files
+        // También con una pregunta a medias.
+        if step % 2 == 1 { s.ask_name("Nuevo archivo", "notas") } else { s.close_prompt() }
         s.update(l, "docs", items)
         let end = l.side.y + l.side.h
         assert s.body.h >= 0.0 && s.body.y + s.body.h == end
@@ -198,9 +283,14 @@ test "sin sitio no dibuja nada, y en una ventana baja no se sale del panel" {
 
 test "a escala 1.25 el explorador cae en píxeles enteros" {
     let s = files_panel()
+    s.ask_name("Nuevo archivo", "")
     s.update(ov_frame_of(1920.0, 1200.0, 1.25), "docs", files_of(60, .Some(40)))
     for d in s.paint.draws { assert whole_pixels(d) }
-    assert s.hit(20.0, 50.0) == .TabOutline && s.hit(300.0, 50.0) == .TabFiles && s.hit(280.0, 100.0) == .OpenFolder
+    s.close_prompt()
+    s.update(ov_frame_of(1920.0, 1200.0, 1.25), "docs", files_of(60, .Some(40)))
+    for d in s.paint.draws { assert whole_pixels(d) }
+    assert s.hit(20.0, 50.0) == .TabOutline && s.hit(150.0, 50.0) == .TabFiles && s.hit(300.0, 50.0) == .TabSearch
+    assert s.hit(280.0, 100.0) == .OpenFolder && s.hit(300.0, 130.0) == .TrashEntry
 }
 
 /// Dos carpetas llamadas `api`, una dentro de otra, y archivos a todos los niveles.
@@ -219,7 +309,7 @@ priv fn nested(active: Option<u64>) -> Vec<FileItem> {
 priv fn shown_rows(s: FilesSidebar) -> str {
     let out: Vec<str> = []
     let mark = ""
-    for i in 4..s.paint.labels().len() {
+    for i in 9..s.paint.labels().len() {
         let text = label_text(s.paint, i)
         if text == "▸" || text == "▾" {
             mark = text
@@ -249,21 +339,21 @@ test "plegar una carpeta esconde todo lo que cuelga de ella, y el clic sigue dan
     s.update(l, "docs", items)
     assert shown_rows(s) == "▾guías ▸api b.md ▾api c.md fin.md"
     for (row, index) in [(0u64, 0u64), (1, 1), (2, 3), (3, 4), (4, 5), (5, 6)] {
-        assert s.hit(20.0, 96.0 + row.to_f32() * 28.0) == .FileIndex(index)
+        assert s.hit(20.0, 122.0 + row.to_f32() * 28.0) == .FileIndex(index)
     }
-    assert s.hit(20.0, 96.0 + 6.0 * 28.0) == .None
+    assert s.hit(20.0, 122.0 + 6.0 * 28.0) == .None
 
     // Plegar la de fuera también esconde la de dentro, que al volver sigue plegada.
     s.toggle_dir("guías")
     s.update(l, "docs", items)
     assert shown_rows(s) == "▸guías ▾api c.md fin.md"
-    assert s.hit(20.0, 124.0) == .FileIndex(4) && s.hit(20.0, 180.0) == .FileIndex(6)
+    assert s.hit(20.0, 150.0) == .FileIndex(4) && s.hit(20.0, 206.0) == .FileIndex(6)
     s.toggle_dir("guías")
     s.update(l, "docs", items)
     assert shown_rows(s) == "▾guías ▸api b.md ▾api c.md fin.md"
     s.toggle_dir("guías/api")
     s.update(l, "docs", items)
-    assert shown_rows(s) == "▾guías ▾api a.md b.md ▾api c.md fin.md" && s.hit(20.0, 152.0) == .FileIndex(2)
+    assert shown_rows(s) == "▾guías ▾api a.md b.md ▾api c.md fin.md" && s.hit(20.0, 178.0) == .FileIndex(2)
 }
 
 test "un archivo abierto dentro de una carpeta plegada no se resalta ni mueve la lista" {
@@ -275,7 +365,7 @@ test "un archivo abierto dentro de una carpeta plegada no se resalta ni mueve la
     // El resalte va a la fila que se ve, no a la posición en la lista.
     s.update(l, "docs", nested(.Some(5)))
     let lit = painted(s.paint, SELECCION)
-    assert lit.len() == 1 && ov_is_box(lit[0], SELECCION, 0.0, 152.0, 247.0, 28.0)
+    assert lit.len() == 1 && ov_is_box(lit[0], SELECCION, 0.0, 178.0, 247.0, 28.0)
 }
 
 test "plegar ajusta el desplazamiento a lo que queda, y el clic cuenta con los dos" {
@@ -283,27 +373,27 @@ test "plegar ajusta el desplazamiento a lo que queda, y el clic cuenta con los d
     let items: Vec<FileItem> = [FileItem { label: "grande", depth: 0, is_dir: true, active: false }]
     for i in 0..70u64 { items.push(FileItem { label: "f$i.md", depth: if i < 50 { 1 } else { 0 }, is_dir: false, active: false }) }
     let s = files_panel()
-    let l = ov_frame_of(1000.0, 404.0, 1.0)
+    let l = ov_frame_of(1000.0, 430.0, 1.0)
     s.update(l, "docs", items)
     s.scroll_by(99999.0)
-    assert s.scroll == 61.0 * 28.0 && s.hit(20.0, 375.0) == .FileIndex(70)
+    assert s.scroll == 61.0 * 28.0 && s.hit(20.0, 401.0) == .FileIndex(70)
 
     s.toggle_dir("grande")
     s.update(l, "docs", items)
     assert s.scroll == 11.0 * 28.0
-    assert s.hit(20.0, 96.0) == .FileIndex(61) && s.hit(20.0, 375.0) == .FileIndex(70)
+    assert s.hit(20.0, 122.0) == .FileIndex(61) && s.hit(20.0, 401.0) == .FileIndex(70)
     s.scroll_by(99999.0)
     assert s.scroll == 11.0 * 28.0
     s.scroll_by(-10.0 * 28.0)
     s.update(l, "docs", items)
-    assert s.hit(20.0, 96.0) == .FileIndex(51)
+    assert s.hit(20.0, 122.0) == .FileIndex(51)
     s.scroll_by(-28.0)
-    assert s.hit(20.0, 96.0) == .FileIndex(0) && s.hit(20.0, 124.0) == .FileIndex(51)
+    assert s.hit(20.0, 122.0) == .FileIndex(0) && s.hit(20.0, 150.0) == .FileIndex(51)
 
     // Desplegar deja la carpeta donde estaba.
     s.toggle_dir("grande")
     s.update(l, "docs", items)
-    assert s.scroll == 0.0 && s.hit(20.0, 124.0) == .FileIndex(1)
+    assert s.scroll == 0.0 && s.hit(20.0, 150.0) == .FileIndex(1)
 }
 
 test "plegar todo deja solo las carpetas de fuera, y las de dentro también quedan plegadas" {
@@ -351,13 +441,13 @@ test "desplegar hasta un archivo escondido lleva la lista hasta él, aunque ya s
     items.push(FileItem { label: "hondo", depth: 0, is_dir: true, active: false })
     items.push(FileItem { label: "meta.md", depth: 1, is_dir: false, active: true })
     let s = files_panel()
-    let l = ov_frame_of(1000.0, 404.0, 1.0)
+    let l = ov_frame_of(1000.0, 430.0, 1.0)
     s.collapse_all(items)
     s.update(l, "docs", items)
     assert painted(s.paint, SELECCION).len() == 0 && s.scroll == 0.0
     s.expand_ancestors(items, 51)
     s.update(l, "docs", items)
-    assert painted(s.paint, SELECCION).len() == 1 && s.hit(20.0, 375.0) == .FileIndex(51)
+    assert painted(s.paint, SELECCION).len() == 1 && s.hit(20.0, 401.0) == .FileIndex(51)
     // Si ya se veía, no se pierde el desplazamiento de la persona.
     s.scroll_by(-99999.0)
     s.expand_ancestors(items, 51)

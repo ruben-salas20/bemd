@@ -1,0 +1,443 @@
+namespace bemd_app
+
+/// Cómo acabó una operación: la ruta, o el nombre del error.
+priv fn outcome(move r: Result<str, FileOpError>) -> str {
+    match r {
+        .Ok(path) => path
+        .Err(.InvalidName) => "nombre"
+        .Err(.AlreadyExists) => "existe"
+        .Err(.NotFound) => "falta"
+        .Err(.Io { detail }) => "disco: $detail"
+    }
+}
+
+priv fn created(dir: str, name: str) -> str needs { std.sys.Fs } { outcome(try create_markdown_file(dir, name)) }
+
+priv fn foldered(dir: str, name: str) -> str needs { std.sys.Fs } { outcome(try create_subfolder(dir, name)) }
+
+priv fn renamed(path: str, name: str) -> str needs { std.sys.Fs } { outcome(try rename_path(path, name)) }
+
+/// Con la papelera en `data`, nunca en la de la persona.
+priv fn trashed(data: str, path: str) -> str needs { std.sys.Fs } {
+    let map = std.sys.EnvMap.from([("XDG_DATA_HOME", data.clone()), ("HOME", "/no/existe")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move map) } { outcome(try trash_path(path)) }
+}
+
+priv fn contents_of(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "<no se lee>" } }
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { out.push(e.name.clone()) }
+    std.text.join(out, " ")
+}
+
+const BAD_NAMES: [str; 10] = ["", " ", "\t ", ".", "..", "a/b", "/", "../a", "a\0b", "/etc/passwd"]
+
+test "ningún nombre imposible llega al disco" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("a.md")?
+        put(file, "a")?
+        let long = std.text.repeat("ñ", 128)
+        for name in BAD_NAMES {
+            assert created(dir.path(), name) == "nombre" && foldered(dir.path(), name) == "nombre" && renamed(file, name) == "nombre"
+        }
+        assert created(dir.path(), long) == "nombre" && foldered(dir.path(), long) == "nombre" && renamed(file, long) == "nombre"
+        // Cabe, pero no con `.md`.
+        assert created(dir.path(), std.text.repeat("a", 253)) == "nombre"
+        assert names_in(dir.path())? == "a.md"
+    }
+}
+
+test "crear un archivo le pone .md solo si no trae extensión, y nunca pisa otro" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (name, want) in [
+            ("notas", "notas.md"), ("ideas.md", "ideas.md"), ("LÉEME.MD", "LÉEME.MD"), ("lista.txt", "lista.txt"), ("v1.2", "v1.2.md")
+            ("1. Inicio", "1. Inicio.md"), ("punto.", "punto.md"), (".oculto", ".oculto.md"), ("ñandú 🩸", "ñandú 🩸.md"), ("$(rm) 'x'", "$(rm) 'x'.md")
+        ] {
+            let path = dir.join(want)?
+            assert created(dir.path(), name) == path
+            assert contents_of(path) == ""
+        }
+        let file = dir.join("notas.md")?
+        put(file, "lo mío")?
+        assert created(dir.path(), "notas") == "existe" && created(dir.path(), "notas.md") == "existe"
+        assert contents_of(file) == "lo mío"
+
+        // Ni una carpeta ni un enlace roto, que al crearlo escribiría en otro sitio.
+        std.sys.Fs.create_dir(dir.join("c.md")?)?
+        std.os.symlink("lejos.md", dir.join("roto.md")?)?
+        assert created(dir.path(), "c") == "existe" && created(dir.path(), "roto") == "existe"
+        assert !std.sys.Fs.exists(dir.join("lejos.md")?)?
+        assert created(dir.join("no")?, "a") == "falta"
+        assert created(file, "a").starts_with("disco: ")
+    }
+}
+
+test "crear una carpeta no pisa nada" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sub = dir.join("guías")?
+        assert foldered(dir.path(), "guías") == sub
+        assert std.sys.Fs.lstat(sub)?.kind == .Dir
+        put(dir.join("guías/a.md")?, "a")?
+        put(dir.join("suelto")?, "s")?
+        assert foldered(dir.path(), "guías") == "existe" && foldered(dir.path(), "suelto") == "existe"
+        assert contents_of(dir.join("guías/a.md")?) == "a" && contents_of(dir.join("suelto")?) == "s"
+        assert foldered(dir.join("no")?, "a") == "falta"
+    }
+}
+
+test "renombrar conserva el contenido y nunca pisa el destino" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = dir.join("a.md")?
+        let b = dir.join("b.md")?
+        put(a, "de a")?
+        put(b, "de b")?
+        assert renamed(a, "b.md") == "existe"
+        assert contents_of(a) == "de a" && contents_of(b) == "de b"
+
+        let id = std.sys.Fs.lstat(a)?.file_id()
+        let c = dir.join("c ñ.txt")?
+        assert renamed(a, "c ñ.txt") == c
+        assert contents_of(c) == "de a" && std.sys.Fs.lstat(c)?.file_id() == id
+        assert names_in(dir.path())? == "b.md c ñ.txt"
+        // Con el mismo nombre no hace nada.
+        assert renamed(c, "c ñ.txt") == c && contents_of(c) == "de a"
+        assert renamed(a, "d.md") == "falta" && renamed(a, "a.md") == "falta"
+
+        // Una carpeta, con lo que lleva dentro, y con la `/` final o sin ella.
+        let sub = dir.join("guías")?
+        std.sys.Fs.create_dir(sub)?
+        put(dir.join("guías/x.md")?, "x")?
+        std.sys.Fs.create_dir(dir.join("vacía")?)?
+        assert renamed(sub, "vacía") == "existe" && renamed(sub, "b.md") == "existe" && renamed(b, "guías") == "existe"
+        assert renamed("$sub/", "manual") == dir.join("manual")?
+        assert contents_of(dir.join("manual/x.md")?) == "x" && !std.sys.Fs.exists(sub)?
+
+        // De un enlace cambia el enlace, y uno roto también ocupa su nombre.
+        let link = dir.join("enlace.md")?
+        std.os.symlink("b.md", link)?
+        std.os.symlink("nada", dir.join("roto")?)?
+        assert renamed(b, "roto") == "existe"
+        let moved = dir.join("otro.md")?
+        assert renamed(link, "otro.md") == moved
+        assert std.sys.Fs.lstat(moved)?.kind == .Symlink && contents_of(b) == "de b"
+        assert renamed("/", "x") == "nombre" && renamed("", "x") == "nombre" && renamed("$sub/..", "x") == "nombre"
+    }
+}
+
+/// El disco real, sin enlaces duros, como una memoria USB.
+priv layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
+    ..
+}
+
+/// La papelera está en otro disco.
+priv layer OtherDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(_from: str, to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EXDEV, to) }
+    ..
+}
+
+test "sin enlaces duros también se renombra sin pisar" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = dir.join("a.md")?
+        put(a, "de a")?
+        put(dir.join("b.md")?, "de b")?
+        provide { NoLinks } {
+            assert renamed(a, "b.md") == "existe"
+            assert renamed(a, "c.md") == dir.join("c.md")?
+        }
+        assert contents_of(dir.join("c.md")?) == "de a" && names_in(dir.path())? == "b.md c.md"
+    }
+}
+
+test "la papelera guarda el archivo y de dónde vino" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // La carpeta temporal puede colgar de un enlace: la papelera apunta la ruta real.
+        let root = std.path.resolve(dir.path())?
+        let data = dir.join("datos/hondo")?
+        std.sys.Fs.create_dir(dir.join("mis notas")?)?
+        let file = dir.join("mis notas/año 100%.md")?
+        put(file, "contenido")?
+        let kept = dir.join("datos/hondo/Trash/files/año 100%.md")?
+        assert trashed(data, file) == kept
+        assert !std.sys.Fs.exists(file)? && contents_of(kept) == "contenido"
+
+        let info = contents_of(dir.join("datos/hondo/Trash/info/año 100%.md.trashinfo")?)
+        let lines = info.lines()
+        assert lines.len() == 3 && info.ends_with("\n") && lines[0] == "[Trash Info]"
+        assert lines[1] == "Path=$root/mis%20notas/a%C3%B1o%20100%25.md"
+        let back = ""
+        std.enc.push_percent_decode(mut back, lines[1][5..lines[1].len()])?
+        assert back == "$root/mis notas/año 100%.md"
+        // `DeletionDate=2026-12-26T10:40:48`, y es de ahora.
+        assert lines[2].starts_with("DeletionDate=") && lines[2].len() == 32
+        let at = std.time.parse_rfc3339("${lines[2][13..32]}Z")?
+        // El archivo se acaba de escribir: su fecha sirve de reloj.
+        let age = std.time.between(std.sys.Fs.lstat(kept)?.modified, at).ns
+        assert age > -2_000_000_000 && age < 60_000_000_000
+
+        // Solo puede entrar su dueño.
+        for d in ["datos/hondo/Trash", "datos/hondo/Trash/files", "datos/hondo/Trash/info"] {
+            assert std.sys.Fs.lstat(dir.join(d)?)?.mode.to_u32() & 0o7777 == 0o700
+        }
+
+        // Una ruta relativa se apunta entera, y de un enlace se tira el enlace.
+        let target = dir.join("destino.md")?
+        put(target, "sigue")?
+        std.os.symlink("destino.md", dir.join("enlace.md")?)?
+        assert trashed(data, "$root/mis notas/../enlace.md") == dir.join("datos/hondo/Trash/files/enlace.md")?
+        assert contents_of(dir.join("datos/hondo/Trash/info/enlace.md.trashinfo")?).contains("\nPath=$root/enlace.md\n")
+        assert contents_of(target) == "sigue"
+    }
+}
+
+test "la papelera no pisa lo que ya guardaba" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("datos")?
+        let file = dir.join("a.md")?
+        for (text, kept) in [("uno", "a.md"), ("dos", "a.2.md"), ("tres", "a.3.md")] {
+            put(file, text)?
+            assert trashed(data, file) == dir.join("datos/Trash/files/$kept")?
+        }
+        // Restos de otro programa: una ficha sin archivo y un archivo sin ficha.
+        put(dir.join("datos/Trash/info/a.4.md.trashinfo")?, "ajena")?
+        put(dir.join("datos/Trash/files/a.5.md")?, "ajeno")?
+        put(file, "seis")?
+        assert trashed(data, file) == dir.join("datos/Trash/files/a.6.md")?
+        assert contents_of(dir.join("datos/Trash/info/a.4.md.trashinfo")?) == "ajena" && contents_of(dir.join("datos/Trash/files/a.5.md")?) == "ajeno"
+        assert contents_of(dir.join("datos/Trash/files/a.md")?) == "uno" && contents_of(dir.join("datos/Trash/files/a.2.md")?) == "dos"
+
+        // Una carpeta va entera.
+        for kept in ["v1.2", "v1.2.2"] {
+            std.sys.Fs.make_dir_all(dir.join("v1.2/dentro")?)?
+            put(dir.join("v1.2/dentro/x.md")?, "x")?
+            assert trashed(data, dir.join("v1.2")?) == dir.join("datos/Trash/files/$kept")?
+            assert contents_of(dir.join("datos/Trash/files/$kept/dentro/x.md")?) == "x"
+        }
+
+        // El nombre más largo posible no cabe con `.trashinfo`: se recorta sin partir letras.
+        let long = "${std.text.repeat("ñ", 126)}.md"
+        for _ in 0..2u64 {
+            put(dir.join(long)?, "largo")?
+            let kept = trashed(data, dir.join(long)?)
+            assert contents_of(kept) == "largo" && kept.ends_with(".md") && !std.sys.Fs.exists(dir.join(long)?)?
+        }
+    }
+}
+
+test "si la papelera falla, el archivo sigue en su sitio y no queda una ficha suelta" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("datos")?
+        let file = dir.join("a.md")?
+        put(file, "a")?
+        provide { OtherDisk } { assert trashed(data, file) == "disco: está en otro disco que la papelera" }
+        assert contents_of(file) == "a" && names_in(dir.join("datos/Trash/info")?)? == ""
+
+        // La papelera no cabe dentro de sí misma.
+        assert trashed(data, data).starts_with("disco: ")
+        assert names_in(dir.join("datos/Trash/info")?)? == ""
+        assert trashed(data, dir.join("no.md")?) == "falta" && trashed(data, dir.join("no/a.md")?) == "falta"
+        assert trashed(data, "/") == "nombre" && trashed(data, "") == "nombre" && trashed(data, "$data/..") == "nombre"
+
+        // Donde debería ir la papelera hay un archivo.
+        std.sys.Fs.create_dir(dir.join("tapada")?)?
+        put(dir.join("tapada/Trash")?, "no soy una carpeta")?
+        assert trashed(dir.join("tapada")?, file).starts_with("disco: ")
+        assert contents_of(file) == "a"
+    }
+}
+
+test "la papelera sigue la norma XDG" {
+    for (vars, want) in [
+        ([("XDG_DATA_HOME", "/x"), ("HOME", "/h")], Option.Some("/x/Trash"))
+        ([("XDG_DATA_HOME", ""), ("HOME", "/h")], .Some("/h/.local/share/Trash"))
+        ([("XDG_DATA_HOME", "relativa"), ("HOME", "/h")], .Some("/h/.local/share/Trash"))
+        ([("XDG_DATA_HOME", ""), ("HOME", "h")], .None)
+    ] {
+        let map = std.sys.EnvMap.from(vars)?
+        let got = provide { std.sys.Env.Fixed(move map) } { trash_dir() }
+        assert got == want
+    }
+}
+
+// ---- con inotify de verdad ----
+
+/// Lee eventos hasta que llega uno de `kind` o pasan `ms`.
+priv fn next_of(kind: u32, ms: u64) -> bool needs { Platform } {
+    let ev = Event {}
+    let end = std.perf.now_ns() + ms * 1_000_000
+    loop {
+        let now = std.perf.now_ns()
+        if now >= end { return false }
+        if Platform.next_event(mut ev, ((end - now) / 1_000_000 + 1).to_i32()) == 1 && ev.kind == kind { return true }
+    }
+}
+
+/// Llega un aviso, y no otro rezagado.
+priv fn dir_told() -> bool needs { Platform } { next_of(EV_DIR_CHANGED, 3000) && dir_silent() }
+
+priv fn dir_silent() -> bool needs { Platform } { !next_of(EV_DIR_CHANGED, 180) }
+
+test "inotify de carpeta: crear, borrar y renombrar avisan, y escribir no" {
+    provide { Platform, std.sys.Host } {
+        assert Platform.open("carpeta", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move data)
+        assert Platform.watch_dir(dir.path()) == 0
+        assert dir_silent()
+        let file = create_markdown_file(dir.path(), "a")?
+        assert dir_told()
+        put(file, "escribir encima no cambia la lista")?
+        // `put` guarda por renombrado, que sí avisa; escribir en el sitio, no.
+        assert dir_told()
+        write_in_place(file, "más")?
+        assert dir_silent()
+        let moved = rename_path(file, "b.md")?
+        assert dir_told()
+        assert !trashed(data.path(), moved).starts_with("disco")
+        assert dir_told()
+        std.sys.Fs.remove(create_markdown_file(dir.path(), "c")?)?
+        assert dir_told()
+
+        // Lo que el explorador no enseña no molesta.
+        for name in [".git", "node_modules", "target"] { std.sys.Fs.create_dir(dir.join(name)?)? }
+        put(dir.join(".git/HEAD")?, "x")?
+        put(dir.join("node_modules/a.md")?, "x")?
+        assert dir_silent()
+
+        // Un agente que crea muchos archivos seguidos da pocos avisos.
+        for i in 0..300u64 { let _ = create_markdown_file(dir.path(), "n$i")? }
+        let told: u64 = 0
+        while next_of(EV_DIR_CHANGED, 300) { told += 1 }
+        assert told >= 1 && told <= 20
+
+        // El evento sintético recorre la misma traducción.
+        Platform.inject(EV_DIR_CHANGED, 0, 0, "")
+        Platform.inject(EV_DIR_CHANGED, 0, 0, "")
+        assert dir_told()
+        Platform.inject(EV_KEY, KEY_F2, 0, "")
+        let ev = Event {}
+        assert Platform.next_event(mut ev, 1000) == 1 && ev.kind == EV_KEY && ev.key == KEY_F2
+
+        Platform.unwatch_dir()
+        Platform.unwatch_dir()
+        let _ = create_markdown_file(dir.path(), "nadie mira")?
+        assert dir_silent()
+        Platform.close()
+    }
+}
+
+test "inotify de carpeta: también dentro de las subcarpetas, las nuevas y las enlazadas" {
+    provide { Platform, std.sys.Host, std.os.Libc } {
+        assert Platform.open("carpeta", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let far = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move far)
+        std.sys.Fs.make_dir_all(dir.join("a/b/c")?)?
+        std.os.symlink(far.path(), dir.join("enlace")?)?
+        // Un enlace que vuelve arriba no la deja dando vueltas.
+        std.os.symlink("..", dir.join("a/arriba")?)?
+        assert Platform.watch_dir("${dir.path()}/") == 0
+        for sub in [dir.join("a")?, dir.join("a/b/c")?, far.path().clone()] {
+            let file = create_markdown_file(sub, "x")?
+            assert dir_told()
+            std.sys.Fs.remove(file)?
+            assert dir_told()
+        }
+
+        // Una carpeta nueva se vigila sin volver a pedirlo; con un enlace, igual.
+        std.sys.Fs.make_dir_all(dir.join("nueva/honda")?)?
+        assert dir_told()
+        let _ = create_markdown_file(dir.join("nueva/honda")?, "y")?
+        assert dir_told()
+        std.os.symlink(dir.join("nueva/honda")?, dir.join("a/otro")?)?
+        assert dir_told()
+
+        // La que se va a otro sitio deja de contar.
+        std.sys.Fs.rename(dir.join("nueva")?, dir.join(".fuera")?)?
+        assert dir_told()
+        std.sys.Fs.remove(dir.join("a/otro")?)?
+        assert dir_told()
+        let _ = create_markdown_file(dir.join(".fuera/honda")?, "z")?
+        assert dir_silent()
+
+        // Con más carpetas de las que se vigilan, la raíz sigue avisando.
+        for i in 0..100u64 { std.sys.Fs.create_dir(dir.join("m$i")?)? }
+        while next_of(EV_DIR_CHANGED, 300) {}
+        let _ = create_markdown_file(dir.path(), "raíz")?
+        assert dir_told()
+        Platform.close()
+    }
+}
+
+test "inotify de carpeta y de archivo a la vez, sin estorbarse" {
+    provide { Platform, std.sys.Host } {
+        assert Platform.watch_dir("/tmp") != 0
+        assert Platform.open("carpeta", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = create_markdown_file(dir.path(), "a")?
+        assert Platform.watch_dir(dir.path()) == 0 && Platform.watch_file(file) == 0
+        let _ = create_markdown_file(dir.path(), "vecino")?
+        assert dir_told() && !next_of(EV_FILE_CHANGED, 50)
+        write_in_place(file, "más")?
+        assert next_of(EV_FILE_CHANGED, 3000)
+
+        // Un cambio pendiente sobrevive a cambiar de archivo vigilado, aunque la ruta nueva no valga.
+        let _ = create_markdown_file(dir.path(), "pendiente")?
+        assert Platform.watch_file("") != 0
+        assert dir_told()
+        // Dejar uno no apaga el otro.
+        assert Platform.watch_file(file) == 0
+        Platform.unwatch_file()
+        let _ = create_markdown_file(dir.path(), "sigue")?
+        assert dir_told()
+        assert Platform.watch_file(file) == 0
+        Platform.unwatch_dir()
+        std.sys.Fs.remove(file)?
+        assert next_of(EV_FILE_CHANGED, 3000) && dir_silent()
+
+        // Rutas que no sirven.
+        assert Platform.watch_dir(dir.join("no")?) != 0 && last_error().contains("inotify")
+        assert Platform.watch_dir(dir.join("vecino.md")?) != 0
+        assert Platform.watch_dir("") != 0 && Platform.watch_dir("/tmp\0/x") != 0
+
+        // Borrar la propia carpeta avisa.
+        let gone = create_subfolder(dir.path(), "gone")?
+        assert Platform.watch_dir(gone) == 0
+        std.sys.Fs.remove(gone)?
+        assert dir_told()
+
+        // Cerrar con el hilo activo y avisos sin leer no deja descriptores abiertos.
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        for i in 0..20u64 {
+            Platform.close()
+            assert Platform.open("carpeta", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+            assert Platform.watch_dir(dir.path()) == 0 && Platform.watch_file(file) == 0
+            let _ = create_markdown_file(dir.path(), "cierre$i")?
+        }
+        Platform.unwatch_dir()
+        Platform.unwatch_file()
+        assert std.sys.Fs.list("/proc/self/fd")?.len() <= before
+        Platform.close()
+    }
+}
