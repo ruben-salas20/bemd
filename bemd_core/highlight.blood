@@ -1,8 +1,8 @@
-/// Colores del código, del diff y del YAML, línea a línea.
+/// Colores del código, línea a línea.
 ///
-/// Los lenguajes los reconoce `pkg/syntax`: Blood, Rust, JavaScript y TypeScript, Python, shell,
-/// JSON, C, SQL y diff. El YAML se analiza aquí, porque ese paquete no lo conoce. Un bloque en
-/// cualquier otro lenguaje se queda sin colorear.
+/// `pkg/syntax` reconoce Blood, Rust, JavaScript y TypeScript, Python, shell, JSON, C, SQL y diff.
+/// YAML, Go, HTML y XML, CSS y SCSS, y TOML se analizan aquí, porque ese paquete no los conoce. Un
+/// bloque en cualquier otro lenguaje se queda sin colorear.
 namespace bemd_core
 
 /// Los tonos de la sección 2.1 de docs/DESIGN.md.
@@ -20,7 +20,36 @@ pub struct SyntaxSpan {
 }
 
 @derive(Copy, Eq)
-priv enum SyntaxMode { Plain, Lexer, Yaml }
+priv enum SyntaxMode { Plain, Lexer, Yaml, Go, Html, Css, Toml }
+
+/// Los nombres de los lenguajes que se analizan aquí. `scss` va aparte: cambia los comentarios.
+const OWN_LANGUAGES: [(str, SyntaxMode); 11] = [
+    ("yaml", .Yaml),
+    ("yml", .Yaml),
+    ("go", .Go),
+    ("golang", .Go),
+    ("html", .Html),
+    ("htm", .Html),
+    ("xml", .Html),
+    ("svg", .Html),
+    ("css", .Css),
+    ("scss", .Css),
+    ("toml", .Toml),
+]
+
+// Dónde cae el siguiente byte. En HTML:
+const HTML_TEXT: u8 = 0
+const HTML_TAG: u8 = 1
+/// Tras el `=` de un atributo.
+const HTML_VALUE: u8 = 2
+// En CSS:
+const CSS_HEAD: u8 = 0
+const CSS_VALUE: u8 = 1
+const CSS_AT_RULE: u8 = 2
+
+// Elementos cuyo contenido no es HTML.
+const HTML_SCRIPT: u64 = 1
+const HTML_STYLE: u64 = 2
 
 /// Lo que hay que saber de las líneas anteriores para colorear la siguiente. Si tras una edición
 /// una línea acaba en el mismo estado que antes, las que siguen conservan sus colores.
@@ -34,13 +63,17 @@ pub struct SyntaxState {
     /// Signo y longitud de la valla abierta; 0 si no hay.
     priv fence: u8 = 0
     priv fence_len: u64 = 0
-    // Solo YAML.
-    /// Dentro de un texto `|` o `>`, la sangría mínima de sus líneas; 0 fuera.
+    // Los lenguajes que se analizan aquí.
+    /// Lo que quedó sin cerrar, o 0: su comilla, `*` (comentario de Go y CSS), `!` (comentario de
+    /// HTML) o `[` (CDATA).
+    priv open: u8 = 0
+    /// En HTML, texto, etiqueta o valor; en CSS, cabeza, valor o at-rule.
+    priv stage: u8 = 0
+    /// YAML y TOML: corchetes y llaves abiertos. HTML: dentro de `<script>` o `<style>`. CSS: 1 si
+    /// es SCSS.
+    priv depth: u64 = 0
+    /// YAML: dentro de un texto `|` o `>`, la sangría mínima de sus líneas; 0 fuera.
     priv folded: u64 = 0
-    /// Comilla que falta por cerrar, o 0.
-    priv quote: u8 = 0
-    /// Corchetes y llaves abiertos.
-    priv flow: u64 = 0
 }
 
 /// Un bloque de código entero, con sus vallas: el lenguaje sale de la primera. Sin valla es código
@@ -58,7 +91,9 @@ pub fn SyntaxState.language(info: [u8]) -> SyntaxState {
     let to = from
     while to < info.len() && !is_gap(info[to]) && info[to] != ',' && info[to] != ':' && info[to] != '{' && info[to] != '}' { to += 1 }
     let name = std.text.from_utf8_lossy(info[from..to])
-    if name.eq_ignore_ascii_case("yaml") || name.eq_ignore_ascii_case("yml") { return SyntaxState { mode: .Yaml } }
+    for (own, mode) in OWN_LANGUAGES {
+        if name.eq_ignore_ascii_case(own) { return SyntaxState { mode, depth: if own == "scss" { 1 } else { 0 } } }
+    }
     let lexer = syntax.start(name)
     SyntaxState { mode: if lexer.language == .Plain { .Plain } else { .Lexer }, lexer }
 }
@@ -101,6 +136,10 @@ pub fn Highlighter.scan(mut h: Highlighter, mut state: SyntaxState, text: [u8], 
                 }
             }
             .Yaml => { state.yaml_line(text, start, end, mut out) }
+            .Go => { state.go_line(text, start, end, mut out) }
+            .Html => { state.html_line(text, start, end, mut out) }
+            .Css => { state.css_line(text, start, end, mut out) }
+            .Toml => { state.toml_line(text, start, end, mut out) }
         }
     }
 }
@@ -180,19 +219,19 @@ priv fn is_yaml_mark(text: [u8], start: u64, end: u64, c: u8) -> bool {
 priv fn SyntaxState.yaml_line(mut s: SyntaxState, text: [u8], start: u64, end: u64, mut out: Vec<SyntaxSpan>) {
     if is_yaml_mark(text, start, end, '-') || is_yaml_mark(text, start, end, '.') {
         s.folded = 0
-        s.quote = 0
-        s.flow = 0
+        s.open = 0
+        s.depth = 0
         out.push(SyntaxSpan { start: start.to_u32(), end: start.to_u32() + 3, tone: .Plain, marker: true })
         s.yaml_nodes(text, start + 3, end, 0, false, mut out)
         return
     }
     let i = skip_gap(text, start, end)
     if i == end { return }
-    if s.quote != 0 {
-        let close = yaml_quote_end(text, i, end, s.quote)
+    if s.open != 0 {
+        let close = yaml_quote_end(text, i, end, s.open)
         push_tone(mut out, i, if close == 0 { end } else { close }, .String)
         if close == 0 { return }
-        s.quote = 0
+        s.open = 0
         s.yaml_nodes(text, close, end, 0, false, mut out)
         return
     }
@@ -201,14 +240,14 @@ priv fn SyntaxState.yaml_line(mut s: SyntaxState, text: [u8], start: u64, end: u
         s.folded = 0
     }
     let column = i - start
-    while s.flow == 0 && text[i] == '-' && (i + 1 == end || is_gap(text[i + 1])) {
+    while s.depth == 0 && text[i] == '-' && (i + 1 == end || is_gap(text[i + 1])) {
         column = i - start
         i = skip_gap(text, i + 1, end)
         if i == end { return }
     }
     let before = i
     // La clave, si la hay, está más a la derecha que el guion de su elemento.
-    let keyed = s.flow == 0 && s.key_close(text, i, end) > i
+    let keyed = s.depth == 0 && s.key_close(text, i, end) > i
     s.yaml_nodes(text, i, end, if keyed { before - start } else { column }, true, mut out)
 }
 
@@ -233,28 +272,28 @@ priv fn SyntaxState.yaml_nodes(mut s: SyntaxState, text: [u8], from: u64, end: u
             let close = yaml_quote_end(text, i + 1, end, c)
             push_tone(mut out, i, if close == 0 { end } else { close }, .String)
             if close == 0 {
-                s.quote = c
+                s.open = c
                 return
             }
             i = close
             may_key = false
         } else if c == '[' || c == '{' {
-            s.flow += 1
+            s.depth += 1
             i += 1
             may_key = true
-        } else if s.flow > 0 && (c == ']' || c == '}' || c == ',') {
-            if c != ',' { s.flow -= 1 }
+        } else if s.depth > 0 && (c == ']' || c == '}' || c == ',') {
+            if c != ',' { s.depth -= 1 }
             i += 1
             may_key = c == ','
         } else if c == '&' || c == '!' {
             // Un ancla o una etiqueta: el valor viene detrás.
-            while i < end && !is_gap(text[i]) && !(s.flow > 0 && is_flow_mark(text[i])) { i += 1 }
-        } else if s.flow == 0 && (c == '|' || c == '>') && is_block_header(text, i + 1, end) {
+            while i < end && !is_gap(text[i]) && !(s.depth > 0 && is_flow_mark(text[i])) { i += 1 }
+        } else if s.depth == 0 && (c == '|' || c == '>') && is_block_header(text, i + 1, end) {
             s.folded = column + 1
             while i < end && !is_gap(text[i]) { i += 1 }
         } else {
             // Texto sin comillas: dentro no hay cadenas ni corchetes.
-            while i < end && !(text[i] == '#' && is_gap(text[i - 1])) && !(s.flow > 0 && is_flow_mark(text[i])) { i += 1 }
+            while i < end && !(text[i] == '#' && is_gap(text[i - 1])) && !(s.depth > 0 && is_flow_mark(text[i])) { i += 1 }
             may_key = false
         }
     }
@@ -278,13 +317,13 @@ priv fn SyntaxState.key_close(s: SyntaxState, text: [u8], from: u64, end: u64) -
         let close = yaml_quote_end(text, from + 1, end, c)
         if close == 0 { return from }
         let colon = skip_gap(text, close, end)
-        return if colon < end && text[colon] == ':' && (s.flow > 0 || colon + 1 == end || is_gap(text[colon + 1])) { close } else { from }
+        return if colon < end && text[colon] == ':' && (s.depth > 0 || colon + 1 == end || is_gap(text[colon + 1])) { close } else { from }
     }
     if c == '#' || c == '&' || c == '!' || is_flow_mark(c) { return from }
     for i in from..end {
-        if text[i] == ':' && (i + 1 == end || is_gap(text[i + 1]) || s.flow > 0 && is_flow_mark(text[i + 1])) { return i }
-        if s.flow == 0 && is_gap(text[i]) { return from }
-        if s.flow > 0 && (is_flow_mark(text[i]) || text[i] == '#' && is_gap(text[i - 1])) { return from }
+        if text[i] == ':' && (i + 1 == end || is_gap(text[i + 1]) || s.depth > 0 && is_flow_mark(text[i + 1])) { return i }
+        if s.depth == 0 && is_gap(text[i]) { return from }
+        if s.depth > 0 && (is_flow_mark(text[i]) || text[i] == '#' && is_gap(text[i - 1])) { return from }
     }
     from
 }
@@ -304,4 +343,542 @@ priv fn yaml_quote_end(text: [u8], from: u64, end: u64, quote: u8) -> u64 {
         i += 1
     }
     0
+}
+
+// ---- Común a Go, HTML, CSS y TOML ----
+//
+// Los tramos solo se cortan en bytes ASCII, y todo byte que no lo es cuenta como letra: así ninguno
+// parte un carácter.
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn is_word(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' || c >= 0x80 }
+
+/// Detrás de la comilla que cierra, con escapes `\`, o 0 si no está en la línea.
+priv fn escaped_end(text: [u8], from: u64, end: u64, quote: u8) -> u64 {
+    let i = from
+    while i < end {
+        if text[i] == quote { return i + 1 }
+        i += if text[i] == '\\' { 2 } else { 1 }
+    }
+    0
+}
+
+/// Final del número que empieza en `from`: cifras, sufijos, `_`, `.` y el signo del exponente.
+priv fn number_end(text: [u8], from: u64, end: u64) -> u64 {
+    let hex = end - from > 1 && text[from] == '0' && (text[from + 1] == 'x' || text[from + 1] == 'X')
+    let low: u8 = if hex { 'p' } else { 'e' }
+    let up: u8 = if hex { 'P' } else { 'E' }
+    let i = from + 1
+    while i < end {
+        let c = text[i]
+        if is_letter(c) || is_digit(c) || c == '_' || c == '.' || (c == '+' || c == '-') && (text[i - 1] == low || text[i - 1] == up) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Sigue un comentario o una cadena hasta `close`; si no está, la línea entera y queda abierto.
+priv fn SyntaxState.resume(mut s: SyntaxState, text: [u8], from: u64, end: u64, close: str, tone: SyntaxTone, mut out: Vec<SyntaxSpan>) -> u64 {
+    let found = std.bytes.find(text, from, end, close)
+    if found == end {
+        push_tone(mut out, from, end, tone)
+        return end
+    }
+    s.open = 0
+    push_tone(mut out, from, found + close.len(), tone)
+    found + close.len()
+}
+
+// ---- Go ----
+
+const GO_KEYWORDS: [str; 25] = [
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto",
+    "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var",
+]
+
+/// Tipos y constantes predeclarados.
+const GO_TYPES: [str; 26] = [
+    "any", "bool", "byte", "comparable", "complex128", "complex64", "error", "float32", "float64", "int", "int16", "int32",
+    "int64", "int8", "rune", "string", "uint", "uint16", "uint32", "uint64", "uint8", "uintptr", "false", "iota", "nil", "true",
+]
+
+priv fn go_tone(word: [u8], called: bool) -> SyntaxTone {
+    for k in GO_KEYWORDS { if std.bytes.eq(word, k) { return .Keyword } }
+    for t in GO_TYPES { if std.bytes.eq(word, t) { return .TypeConst } }
+    if called { .Function } else { .Plain }
+}
+
+priv fn SyntaxState.go_line(mut s: SyntaxState, text: [u8], start: u64, end: u64, mut out: Vec<SyntaxSpan>) {
+    let i = start
+    // Tras `func`, el nombre es una función aunque lleve `[T any]` antes del paréntesis.
+    let declaring = false
+    while i < end {
+        if s.open == '*' {
+            i = s.resume(text, i, end, "*/", .Comment, mut out)
+            continue
+        }
+        if s.open == '`' {
+            i = s.resume(text, i, end, "`", .String, mut out)
+            continue
+        }
+        let c = text[i]
+        if starts_at(text, i, "//") {
+            push_tone(mut out, i, end, .Comment)
+            return
+        } else if starts_at(text, i, "/*") {
+            push_tone(mut out, i, i + 2, .Comment)
+            s.open = '*'
+            i += 2
+        } else if c == '`' {
+            push_tone(mut out, i, i + 1, .String)
+            s.open = '`'
+            i += 1
+        } else if c == '"' || c == '\'' {
+            let close = escaped_end(text, i + 1, end, c)
+            push_tone(mut out, i, if close == 0 { end } else { close }, .String)
+            i = if close == 0 { end } else { close }
+        } else if is_digit(c) || c == '.' && i + 1 < end && is_digit(text[i + 1]) {
+            let to = number_end(text, i, end)
+            push_tone(mut out, i, to, .Number)
+            i = to
+        } else if is_word(c) {
+            let to = i + 1
+            while to < end && is_word(text[to]) { to += 1 }
+            let next = skip_gap(text, to, end)
+            let called = next < end && (text[next] == '(' || declaring && text[next] == '[')
+            push_tone(mut out, i, to, go_tone(text[i..to], called))
+            declaring = std.bytes.eq(text[i..to], "func")
+            i = to
+        } else {
+            // El receptor de un método, `func (r *T) Nombre`, va antes del nombre.
+            if !is_gap(c) { declaring = false }
+            i += 1
+        }
+    }
+}
+
+// ---- HTML y XML ----
+
+/// Dónde empieza `</script` o `</style`, o `end` si no está en la línea.
+priv fn raw_close(text: [u8], from: u64, end: u64, element: u64) -> u64 {
+    let name = if element == HTML_SCRIPT { "</script" } else { "</style" }
+    let i = from
+    while end - i >= name.len() {
+        if std.bytes.eq_ignore_ascii_case(text, i, i + name.len(), name) { return i }
+        i += 1
+    }
+    end
+}
+
+/// Detrás de `&nombre;`, `&#12;` o `&#x1f;`, o `from` si no es una entidad.
+priv fn entity_end(text: [u8], from: u64, end: u64) -> u64 {
+    let i = from + 1
+    if i < end && text[i] == '#' { i += 1 }
+    let name = i
+    while i < end && (is_letter(text[i]) || is_digit(text[i])) { i += 1 }
+    if i > name && i < end && text[i] == ';' { i + 1 } else { from }
+}
+
+priv fn SyntaxState.html_line(mut s: SyntaxState, text: [u8], start: u64, end: u64, mut out: Vec<SyntaxSpan>) {
+    let i = start
+    while i < end {
+        if s.open == '!' {
+            i = s.resume(text, i, end, "-->", .Comment, mut out)
+        } else if s.open == '[' {
+            i = s.resume(text, i, end, "]]>", .Plain, mut out)
+        } else if s.open != 0 {
+            i = s.resume(text, i, end, if s.open == '"' { "\"" } else { "'" }, .String, mut out)
+        } else if s.stage != HTML_TEXT {
+            i = s.html_in_tag(text, i, end, mut out)
+        } else if s.depth != 0 {
+            i = raw_close(text, i, end, s.depth)
+            if i < end { s.depth = 0 }
+        } else if text[i] == '<' {
+            i = s.html_open(text, i, end, mut out)
+        } else if text[i] == '&' && entity_end(text, i, end) > i {
+            let to = entity_end(text, i, end)
+            push_tone(mut out, i, to, .TypeConst)
+            i = to
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Lo que empieza por `<` en el texto. Devuelve por dónde seguir.
+priv fn SyntaxState.html_open(mut s: SyntaxState, text: [u8], from: u64, end: u64, mut out: Vec<SyntaxSpan>) -> u64 {
+    if starts_at(text, from, "<!--") {
+        // Desde el segundo byte: `<!-->` ya está cerrado.
+        push_tone(mut out, from, from + 2, .Comment)
+        s.open = '!'
+        return from + 2
+    }
+    if starts_at(text, from, "<![CDATA[") {
+        s.open = '['
+        return from + 9
+    }
+    let name = from + 1
+    if name < end && (text[name] == '/' || text[name] == '!' || text[name] == '?') { name += 1 }
+    // `a < b` no es una etiqueta.
+    if name >= end || !(is_letter(text[name]) || text[name] >= 0x80) { return from + 1 }
+    let to = name
+    while to < end && (is_word(text[to]) || text[to] == '-' || text[to] == ':' || text[to] == '.') { to += 1 }
+    push_tone(mut out, name, to, .Keyword)
+    s.stage = HTML_TAG
+    if text[from + 1] != '/' {
+        if std.bytes.eq_ignore_ascii_case(text, name, to, "script") { s.depth = HTML_SCRIPT }
+        if std.bytes.eq_ignore_ascii_case(text, name, to, "style") { s.depth = HTML_STYLE }
+    }
+    to
+}
+
+/// Dentro de una etiqueta: atributos, valores y el cierre.
+priv fn SyntaxState.html_in_tag(mut s: SyntaxState, text: [u8], from: u64, end: u64, mut out: Vec<SyntaxSpan>) -> u64 {
+    let c = text[from]
+    if is_gap(c) { return from + 1 }
+    if c == '>' {
+        s.stage = HTML_TEXT
+        return from + 1
+    }
+    if starts_at(text, from, "/>") || starts_at(text, from, "?>") {
+        s.stage = HTML_TEXT
+        s.depth = 0
+        return from + 2
+    }
+    // A medio escribir: la etiqueta nueva manda.
+    if c == '<' {
+        s.stage = HTML_TEXT
+        return from
+    }
+    if c == '=' {
+        s.stage = HTML_VALUE
+        return from + 1
+    }
+    if c == '"' || c == '\'' {
+        s.stage = HTML_TAG
+        push_tone(mut out, from, from + 1, .String)
+        s.open = c
+        return from + 1
+    }
+    let value = s.stage == HTML_VALUE
+    let to = from + 1
+    while to < end && !is_gap(text[to]) && text[to] != '>' && text[to] != '<' && (value || text[to] != '=' && text[to] != '/' && text[to] != '"' && text[to] != '\'') { to += 1 }
+    push_tone(mut out, from, to, if value { .String } else if c == '/' { .Plain } else { .TypeConst })
+    s.stage = HTML_TAG
+    to
+}
+
+// ---- CSS y SCSS ----
+
+priv fn is_css_word(c: u8) -> bool { is_word(c) || c == '-' || c == '\\' }
+
+/// Final del nombre que sigue desde `from`, con sus escapes.
+priv fn css_word_end(text: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && is_css_word(text[i]) { i += if text[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i, end)
+}
+
+priv fn css_number_starts(text: [u8], from: u64, end: u64) -> bool {
+    let i = from
+    if text[i] == '+' || text[i] == '-' { i += 1 }
+    if i < end && text[i] == '.' { i += 1 }
+    i < end && is_digit(text[i])
+}
+
+/// Si el nombre que empieza en `from` es una propiedad y no el principio de un selector como
+/// `a:hover`: lo dice lo que venga antes en la línea, `{` o `;`; sin ninguno, el espacio tras `:`.
+priv fn css_is_property(text: [u8], from: u64, end: u64) -> bool {
+    let colon = skip_gap(text, css_word_end(text, from + 1, end), end)
+    if colon == end || text[colon] != ':' { return false }
+    let value = colon + 1
+    if value < end && text[value] == ':' { return false }
+    let i = value
+    while i < end {
+        let c = text[i]
+        if c == '"' || c == '\'' {
+            let close = escaped_end(text, i + 1, end, c)
+            if close == 0 { break }
+            i = close
+        } else if starts_at(text, i, "#{") {
+            i = std.num.min(std.bytes.find_byte(text, i, end, '}') + 1, end)
+        } else if c == '{' {
+            return false
+        } else if c == ';' || c == '}' {
+            return true
+        } else {
+            i += 1
+        }
+    }
+    value == end || is_gap(text[value])
+}
+
+priv fn SyntaxState.css_line(mut s: SyntaxState, text: [u8], start: u64, end: u64, mut out: Vec<SyntaxSpan>) {
+    let i = start
+    while i < end {
+        if s.open == '*' {
+            i = s.resume(text, i, end, "*/", .Comment, mut out)
+            continue
+        }
+        if s.open != 0 {
+            i = s.css_string(text, i, i, end, s.open, mut out)
+            continue
+        }
+        let c = text[i]
+        if is_gap(c) {
+            i += 1
+        } else if starts_at(text, i, "/*") {
+            push_tone(mut out, i, i + 2, .Comment)
+            s.open = '*'
+            i += 2
+        } else if s.depth == 1 && starts_at(text, i, "//") {
+            push_tone(mut out, i, end, .Comment)
+            return
+        } else if c == '"' || c == '\'' {
+            i = s.css_string(text, i, i + 1, end, c, mut out)
+        } else if starts_at(text, i, "#{") {
+            // Interpolación de SCSS: sus llaves no abren un bloque.
+            i = std.num.min(std.bytes.find_byte(text, i, end, '}') + 1, end)
+        } else if c == ';' || c == '{' || c == '}' {
+            s.stage = CSS_HEAD
+            i += 1
+        } else if c == '@' {
+            let to = css_word_end(text, i + 1, end)
+            push_tone(mut out, i, to, .Keyword)
+            s.stage = CSS_AT_RULE
+            i = to
+        } else if s.stage == CSS_HEAD {
+            i = s.css_head(text, i, end, mut out)
+        } else {
+            i = s.css_value(text, i, end, mut out)
+        }
+    }
+}
+
+/// Una cadena que empezó en `open_at`; solo sigue en la línea siguiente si esta acaba en `\`.
+priv fn SyntaxState.css_string(mut s: SyntaxState, text: [u8], open_at: u64, from: u64, end: u64, quote: u8, mut out: Vec<SyntaxSpan>) -> u64 {
+    let close = escaped_end(text, from, end, quote)
+    let to = if close == 0 { end } else { close }
+    push_tone(mut out, open_at, to, .String)
+    s.open = if close == 0 && end > from && text[end - 1] == '\\' { quote } else { 0 }
+    to
+}
+
+/// Principio de una regla: un selector o el nombre de una propiedad.
+priv fn SyntaxState.css_head(mut s: SyntaxState, text: [u8], from: u64, end: u64, mut out: Vec<SyntaxSpan>) -> u64 {
+    let c = text[from]
+    if (is_css_word(c) || c == '$') && css_is_property(text, from, end) {
+        let to = css_word_end(text, from + 1, end)
+        push_tone(mut out, from, to, .TypeConst)
+        s.stage = CSS_VALUE
+        return skip_gap(text, to, end) + 1
+    }
+    // Los pasos de `@keyframes`: `50%`.
+    if css_number_starts(text, from, end) { return css_number(text, from, end, mut out) }
+    if c == '[' { return css_attribute(text, from, end, mut out) }
+    let name = from
+    if c == '.' || c == '#' || c == '%' { name += 1 }
+    while name < end && text[name] == ':' { name += 1 }
+    let to = css_word_end(text, name, end)
+    if to == name { return from + 1 }
+    push_tone(mut out, from, to, .Keyword)
+    to
+}
+
+priv fn css_number(text: [u8], from: u64, end: u64, mut out: Vec<SyntaxSpan>) -> u64 {
+    let to = number_end(text, from, end)
+    if to < end && text[to] == '%' { to += 1 }
+    push_tone(mut out, from, to, .Number)
+    to
+}
+
+/// `[nombre="valor"]` en un selector.
+priv fn css_attribute(text: [u8], from: u64, end: u64, mut out: Vec<SyntaxSpan>) -> u64 {
+    let i = skip_gap(text, from + 1, end)
+    let name = css_word_end(text, i, end)
+    push_tone(mut out, i, name, .TypeConst)
+    i = name
+    while i < end && text[i] != ']' {
+        let c = text[i]
+        if c == '"' || c == '\'' {
+            let close = escaped_end(text, i + 1, end, c)
+            let to = if close == 0 { end } else { close }
+            push_tone(mut out, i, to, .String)
+            i = to
+        } else if is_css_word(c) {
+            let to = css_word_end(text, i, end)
+            push_tone(mut out, i, to, .String)
+            i = to
+        } else {
+            i += 1
+        }
+    }
+    std.num.min(i + 1, end)
+}
+
+/// El valor de una propiedad o lo que sigue a una at-rule.
+priv fn SyntaxState.css_value(s: SyntaxState, text: [u8], from: u64, end: u64, mut out: Vec<SyntaxSpan>) -> u64 {
+    let c = text[from]
+    if c == '#' {
+        let to = css_word_end(text, from + 1, end)
+        push_tone(mut out, from, to, .Number)
+        return to
+    }
+    if css_number_starts(text, from, end) { return css_number(text, from, end, mut out) }
+    if c == '!' {
+        let to = css_word_end(text, skip_gap(text, from + 1, end), end)
+        push_tone(mut out, from, to, .Keyword)
+        return to
+    }
+    if !is_css_word(c) && c != '$' { return from + 1 }
+    let to = css_word_end(text, from + 1, end)
+    if to < end && text[to] == '(' {
+        push_tone(mut out, from, to, .Function)
+        // Una URL sin comillas es una cadena: su `//` no es un comentario.
+        if std.bytes.eq_ignore_ascii_case(text, from, to, "url") {
+            let inner = skip_gap(text, to + 1, end)
+            if inner < end && text[inner] != '"' && text[inner] != '\'' {
+                let close = std.bytes.find_byte(text, inner, end, ')')
+                push_tone(mut out, inner, close, .String)
+                return close
+            }
+        }
+    } else if s.stage == CSS_AT_RULE {
+        let colon = skip_gap(text, to, end)
+        if colon < end && text[colon] == ':' { push_tone(mut out, from, to, .TypeConst) }
+    }
+    to
+}
+
+// ---- TOML ----
+
+priv fn is_toml_bare(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' || c == '-' }
+
+/// Final de la clave que empieza en `from` (`a`, `"b c"`, `a.b`), si le sigue un `=`; si no, `from`.
+priv fn toml_key_end(text: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    loop {
+        i = skip_gap(text, i, end)
+        if i == end { return from }
+        let c = text[i]
+        if c == '"' || c == '\'' {
+            i = if c == '"' { escaped_end(text, i + 1, end, c) } else { literal_end(text, i + 1, end) }
+            if i == 0 { return from }
+        } else if is_toml_bare(c) {
+            while i < end && is_toml_bare(text[i]) { i += 1 }
+        } else {
+            return from
+        }
+        let last = i
+        i = skip_gap(text, i, end)
+        if i < end && text[i] == '.' {
+            i += 1
+            continue
+        }
+        return if i < end && text[i] == '=' { last } else { from }
+    }
+}
+
+/// Detrás de la comilla simple que cierra, o 0: en una cadena literal `\` no escapa.
+priv fn literal_end(text: [u8], from: u64, end: u64) -> u64 {
+    let close = std.bytes.find_byte(text, from, end, '\'')
+    if close == end { 0 } else { close + 1 }
+}
+
+/// Detrás de `[tabla]` o `[[lista]]`; el final de la línea si no se cierra.
+priv fn toml_header_end(text: [u8], from: u64, end: u64) -> u64 {
+    let double = from + 1 < end && text[from + 1] == '['
+    let i: u64 = from + if double { 2 } else { 1 }
+    while i < end {
+        let c = text[i]
+        if c == ']' { return std.num.min(i + if double { 2 } else { 1 }, end) }
+        if c == '"' || c == '\'' {
+            let close = if c == '"' { escaped_end(text, i + 1, end, c) } else { literal_end(text, i + 1, end) }
+            if close == 0 { return end }
+            i = close
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+/// Sigue una cadena de tres comillas que empezó en `open_at`.
+priv fn SyntaxState.toml_multiline(mut s: SyntaxState, text: [u8], open_at: u64, from: u64, end: u64, mut out: Vec<SyntaxSpan>) -> u64 {
+    let q = s.open
+    let i = from
+    while i < end {
+        if q == '"' && text[i] == '\\' {
+            i += 2
+        } else if end - i >= 3 && text[i] == q && text[i + 1] == q && text[i + 2] == q {
+            // Hasta dos comillas pegadas al cierre son texto de la cadena.
+            let to = i + 3
+            while to < end && to < i + 5 && text[to] == q { to += 1 }
+            push_tone(mut out, open_at, to, .String)
+            s.open = 0
+            return to
+        } else {
+            i += 1
+        }
+    }
+    push_tone(mut out, open_at, end, .String)
+    end
+}
+
+priv fn SyntaxState.toml_line(mut s: SyntaxState, text: [u8], start: u64, end: u64, mut out: Vec<SyntaxSpan>) {
+    let i = start
+    if s.open != 0 {
+        i = s.toml_multiline(text, start, start, end, mut out)
+    } else if s.depth == 0 {
+        i = skip_gap(text, start, end)
+        if i < end && text[i] == '[' {
+            let close = toml_header_end(text, i, end)
+            push_tone(mut out, i, close, .Keyword)
+            i = close
+        }
+    }
+    while i < end {
+        let c = text[i]
+        if is_gap(c) {
+            i += 1
+        } else if c == '#' {
+            push_tone(mut out, i, end, .Comment)
+            return
+        } else if toml_key_end(text, i, end) > i {
+            let to = toml_key_end(text, i, end)
+            push_tone(mut out, i, to, .TypeConst)
+            i = to
+        } else if starts_at(text, i, "\"\"\"") || starts_at(text, i, "'''") {
+            s.open = c
+            i = s.toml_multiline(text, i, i + 3, end, mut out)
+        } else if c == '"' || c == '\'' {
+            let close = if c == '"' { escaped_end(text, i + 1, end, c) } else { literal_end(text, i + 1, end) }
+            let to = if close == 0 { end } else { close }
+            push_tone(mut out, i, to, .String)
+            i = to
+        } else if c == '[' || c == '{' {
+            s.depth += 1
+            i += 1
+        } else if c == ']' || c == '}' {
+            if s.depth > 0 { s.depth -= 1 }
+            i += 1
+        } else if is_toml_bare(c) || c == '+' {
+            // Un valor suelto: número, fecha, hora o booleano.
+            let to = i + 1
+            while to < end && (is_toml_bare(text[to]) || text[to] == '.' || text[to] == ':' || text[to] == '+') { to += 1 }
+            let word = text[i..to]
+            let value = is_digit(c) || c == '+' || c == '-'
+                || std.bytes.eq(word, "true") || std.bytes.eq(word, "false") || std.bytes.eq(word, "inf") || std.bytes.eq(word, "nan")
+            if value { push_tone(mut out, i, to, .Number) }
+            i = to
+        } else {
+            i += 1
+        }
+    }
 }

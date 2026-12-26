@@ -1,0 +1,110 @@
+namespace bemd_render
+
+/// Las piezas como `x,y,w,h`, separadas por espacios.
+priv fn fold_boxes(draws: Vec<Draw>) -> str {
+    let out = ""
+    for d in draws { out.push("${d.x.to_u64()},${d.y.to_u64()},${d.w.to_u64()},${d.h.to_u64()} ") }
+    out
+}
+
+test "sin tocar manda el valor por defecto, y después lo elegido" {
+    let folds = FoldState.new()
+    assert folds.is_open(10, true) && !folds.is_open(10, false)
+    folds.toggle(10, true)
+    assert !folds.is_open(10, true) && folds.is_open(11, true)
+    // El texto pasa a decir lo contrario: sigue mandando lo elegido.
+    assert !folds.is_open(10, false)
+    folds.toggle(10, false)
+    assert folds.is_open(10, false) && folds.is_open(10, true)
+    folds.clear()
+    assert !folds.is_open(10, false) && folds.is_open(10, true)
+}
+
+test "el estado sigue a su bloque al editar" {
+    let folds = FoldState.new()
+    folds.toggle(20, true)
+    folds.toggle(50, true)
+    // Escribir dentro o detrás no mueve nada; delante, o justo en su principio, sí.
+    folds.shift_after_edit(30, 0, 5)
+    assert !folds.is_open(20, true) && !folds.is_open(55, true) && folds.is_open(50, true)
+    folds.shift_after_edit(20, 0, 2)
+    assert !folds.is_open(22, true) && !folds.is_open(57, true)
+    folds.shift_after_edit(0, 4, 1)
+    assert !folds.is_open(19, true) && !folds.is_open(54, true)
+    // Cambiar el primer byte del bloque lo deja donde estaba.
+    folds.shift_after_edit(19, 1, 1)
+    assert !folds.is_open(19, true) && !folds.is_open(54, true)
+    // Borrar su principio lo olvida.
+    folds.shift_after_edit(10, 15, 0)
+    assert folds.is_open(10, true) && folds.is_open(19, true) && !folds.is_open(39, true)
+}
+
+test "al borrar un bloque entero, el siguiente conserva su estado" {
+    let folds = FoldState.new()
+    folds.toggle(10, false)
+    folds.toggle(30, true)
+    folds.shift_after_edit(10, 20, 0)
+    assert !folds.is_open(10, true) && folds.is_open(30, true)
+}
+
+test "la flecha apunta abajo abierta y a la derecha plegada" {
+    let draws: Vec<Draw> = []
+    emit_fold_chevron(true, 100.0, 200.0, 12.0, CARMESI, mut draws)
+    assert fold_boxes(draws) == "100,203,11,1 101,204,9,1 102,205,7,1 103,206,5,1 104,207,3,1 105,208,1,1 "
+    assert [d.color for d in draws] == [CARMESI, CARMESI, CARMESI, CARMESI, CARMESI, CARMESI]
+    draws.clear()
+    emit_fold_chevron(false, 100.0, 200.0, 12.0, CARMESI, mut draws)
+    assert fold_boxes(draws) == "103,200,1,11 104,201,1,9 105,202,1,7 106,203,1,5 107,204,1,3 108,205,1,1 "
+}
+
+test "la flecha cabe en su caja con cualquier tamaño" {
+    let draws: Vec<Draw> = []
+    for size in 1..40u64 {
+        for open in [true, false] {
+            draws.clear()
+            emit_fold_chevron(open, 7.4, 9.6, size.to_f32(), CARMESI, mut draws)
+            assert draws.len() > 0
+            for d in draws {
+                assert d.x >= 7.0 && d.y >= 10.0 && d.x + d.w <= 7.0 + size.to_f32() && d.y + d.h <= 10.0 + size.to_f32()
+                assert d.w >= 1.0 && d.h >= 1.0
+            }
+        }
+    }
+    draws.clear()
+    emit_fold_chevron(true, 0.0, 0.0, 0.0, CARMESI, mut draws)
+    emit_fold_chevron(true, 0.0, 0.0, std.f32.NAN, CARMESI, mut draws)
+    assert draws.len() == 0
+}
+
+test "la tarjeta plegada solo ocupa la cabecera" {
+    let draws: Vec<Draw> = []
+    emit_details_card(10.0, 20.0, 300.0, 40.0, 200.0, false, 1.0, mut draws)
+    assert draws[0].color == SUPERFICIE && draws[1].color == COAGULO
+    let card: Vec<Draw> = [draws[0], draws[1]]
+    assert fold_boxes(card) == "10,20,300,40 10,20,3,40 "
+    // Lo demás es la flecha, plegada y en carmesí.
+    for i in 2..draws.len() { assert draws[i].color == CARMESI && draws[i].w == 1.0 }
+    assert draws[2].x == 25.0 + 3.0 && draws[2].y == 34.0
+}
+
+test "la tarjeta abierta separa la cabecera del cuerpo, también a escala 1.25" {
+    let draws: Vec<Draw> = []
+    emit_details_card(10.0, 20.0, 300.0, 50.0, 250.0, true, 1.25, mut draws)
+    let card: Vec<Draw> = [draws[0], draws[1], draws[2]]
+    assert fold_boxes(card) == "10,20,300,250 10,20,4,250 14,69,296,1 "
+    assert draws[2].color == LINEA
+    for i in 3..draws.len() { assert draws[i].color == CARMESI && draws[i].h == 1.0 }
+    // Sin cuerpo no hay línea, y la tarjeta nunca es más baja que su cabecera.
+    draws.clear()
+    emit_details_card(0.0, 0.0, 100.0, 30.0, 0.0, true, 1.0, mut draws)
+    assert draws[0].h == 30.0 && draws[2].color == CARMESI
+}
+
+test "toda la cabecera responde al clic" {
+    assert fold_header_hit(10.0, 20.0, 10.0, 20.0, 100.0, 30.0)
+    assert fold_header_hit(109.0, 49.0, 10.0, 20.0, 100.0, 30.0)
+    for (px, py) in [(9.0f32, 30.0f32), (110.0, 30.0), (50.0, 19.0), (50.0, 50.0)] {
+        assert !fold_header_hit(px, py, 10.0, 20.0, 100.0, 30.0)
+    }
+    assert FOLD_TEXT_INDENT == FOLD_BORDER + 2.0 * FOLD_GAP + FOLD_CHEVRON
+}

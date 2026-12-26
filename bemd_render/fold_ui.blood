@@ -1,0 +1,110 @@
+/// Plegado de `<details>` y callouts: qué está abierto y cómo se dibuja. Todo en píxeles físicos.
+namespace bemd_render
+
+// Medidas de la cabecera, en píxeles lógicos.
+pub const FOLD_BORDER: f32 = 3.0
+pub const FOLD_CHEVRON: f32 = 12.0
+/// Aire a cada lado de la flecha.
+pub const FOLD_GAP: f32 = 12.0
+/// Donde empieza el texto de la cabecera, desde el borde izquierdo de la tarjeta: borde, aire,
+/// flecha y aire.
+pub const FOLD_TEXT_INDENT: f32 = 39.0
+
+/// Un bloque que se plegó o desplegó a mano.
+@derive(Copy)
+priv struct Fold {
+    start: u64
+    open: bool
+}
+
+/// Cada bloque se identifica por el byte donde empieza. Mientras no se toque, manda su
+/// `default_open`; después, lo último que se eligió, aunque el texto cambie de valor por defecto.
+pub struct FoldState {
+    priv folds: Vec<Fold>
+}
+
+pub fn FoldState.new() -> FoldState { FoldState { folds: [] } }
+
+pub fn FoldState.is_open(s: FoldState, block_start: u64, default_open: bool) -> bool {
+    for f in s.folds { if f.start == block_start { return f.open } }
+    default_open
+}
+
+pub fn FoldState.toggle(mut s: FoldState, block_start: u64, default_open: bool) {
+    for f in mut s.folds {
+        if f.start == block_start {
+            f.open = !f.open
+            return
+        }
+    }
+    s.folds.push(Fold { start: block_start, open: !default_open })
+}
+
+/// Tras sustituir `removed` bytes en `at` por `added`. Lo que se inserta justo donde empieza un
+/// bloque lo empuja; un bloque cuyo principio se borró se olvida.
+pub fn FoldState.shift_after_edit(mut s: FoldState, at: u64, removed: u64, added: u64) {
+    let end = at + removed
+    // Se borró un bloque entero y el siguiente pasa a empezar en `at`.
+    let replaced = false
+    for f in s.folds { if removed > 0 && added == 0 && f.start == end { replaced = true } }
+    let kept: u64 = 0
+    for i in 0..s.folds.len() {
+        let f = s.folds[i]
+        if f.start > at && f.start < end || f.start == at && replaced { continue }
+        if f.start >= end { f.start = f.start - removed + added }
+        s.folds[kept] = f
+        kept += 1
+    }
+    s.folds.truncate(kept)
+}
+
+/// Al abrir otro archivo.
+pub fn FoldState.clear(mut s: FoldState) { s.folds.clear() }
+
+/// `▾` si está abierto y `▸` si está plegado, centrada en la caja de lado `size` que empieza en
+/// `(x, y)`. Son rectángulos: no depende de que la fuente tenga el glifo.
+pub fn emit_fold_chevron(open: bool, x: f32, y: f32, size: f32, color: u32, mut draws: Vec<Draw>) {
+    if !(size >= 1.0) { return }
+    let n = std.f32.round(size).to_u64()
+    // Base impar, para que la punta quede en el centro.
+    let base: u64 = if n % 2 == 0 { n - 1 } else { n }
+    let tip = (base + 1) / 2
+    let along = ((n - tip) / 2).to_f32()
+    let across = ((n - base) / 2).to_f32()
+    let left = std.f32.round(x) + if open { across } else { along }
+    let top = std.f32.round(y) + if open { along } else { across }
+    for i in 0..tip {
+        let step = i.to_f32()
+        let length = (base - 2 * i).to_f32()
+        if open {
+            push_quad(left + step, top + step, length, 1.0, color, mut draws)
+        } else {
+            push_quad(left + step, top + step, 1.0, length, color, mut draws)
+        }
+    }
+}
+
+/// Tarjeta de un `<details>`: fondo, borde izquierdo y flecha. `header_h` es la línea del resumen y
+/// `total_h`, la tarjeta abierta entera; plegada solo se ve la cabecera. El texto lo pone quien
+/// compone, a `FOLD_TEXT_INDENT` del borde.
+pub fn emit_details_card(x: f32, y: f32, w: f32, header_h: f32, total_h: f32, open: bool, scale: f32, mut draws: Vec<Draw>) {
+    let left = std.f32.round(x)
+    let top = std.f32.round(y)
+    let width = std.f32.round(x + w) - left
+    let head = std.f32.round(y + header_h) - top
+    let height = if open { std.f32.max(std.f32.round(y + total_h) - top, head) } else { head }
+    push_quad(left, top, width, height, SUPERFICIE, mut draws)
+    let bar = pixels(FOLD_BORDER * scale)
+    push_quad(left, top, bar, height, COAGULO, mut draws)
+    if height > head {
+        let line = pixels(scale)
+        push_quad(left + bar, top + head - line, width - bar, line, LINEA, mut draws)
+    }
+    let size = std.f32.round(FOLD_CHEVRON * scale)
+    emit_fold_chevron(open, left + bar + std.f32.round(FOLD_GAP * scale), top + std.f32.floor((head - size) / 2.0), size, CARMESI, mut draws)
+}
+
+/// Si `(px, py)` cae en la cabecera que empieza en `(x, y)`: toda ella pliega, no solo la flecha.
+pub fn fold_header_hit(px: f32, py: f32, x: f32, y: f32, w: f32, header_h: f32) -> bool {
+    px >= x && px < x + w && py >= y && py < y + header_h
+}
