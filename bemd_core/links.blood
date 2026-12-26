@@ -8,12 +8,47 @@ pub struct Link {
     pub url: str
 }
 
+/// A dónde lleva un enlace, ya clasificado.
+pub enum LinkTarget {
+    /// `https://`, `http://` o `mailto:`, lista para el navegador.
+    Url { url: str }
+    /// Otro archivo. `path` va tal como lo escribió el autor, sin `%XX` y relativo al documento si no
+    /// empieza por `/`. Nunca es una dirección para el navegador ni algo que ejecutar.
+    File { path: str, anchor: Option<str> }
+    /// Un título de este mismo documento.
+    Anchor { slug: str }
+}
+
 /// La dirección del enlace que contiene el byte `offset`, lista para el navegador.
 pub fn link_url_at(doc: Document, offset: u64) -> Option<str> { link_at(doc, offset).map { move l => l.url } }
 
 /// El enlace que contiene el byte `offset`. `.None` también si su dirección no es segura, si es relativa o
 /// si falta la definición de su referencia.
 pub fn link_at(doc: Document, offset: u64) -> Option<Link> {
+    let .Some(f) = found_at(doc, offset) else { return .None }
+    let .Some(url) = safe_url(f.dest) else { return .None }
+    .Some(Link { from: f.from, to: f.to, url })
+}
+
+/// Como `link_url_at`, pero además reconoce los enlaces a otros archivos y a títulos.
+pub fn link_target_at(doc: Document, offset: u64) -> Option<LinkTarget> {
+    let .Some(f) = found_at(doc, offset) else { return .None }
+    if safe_url(f.dest) is .Some(url) { return .Some(.Url { url }) }
+    if f.web_only { return .None }
+    local_target(f.dest)
+}
+
+/// Un enlace encontrado, con su dirección todavía sin filtrar.
+priv struct Found {
+    from: u64
+    to: u64
+    dest: str
+    /// No puede llevar a un archivo ni a un título: es un autoenlace, que siempre lleva esquema, o el texto
+    /// de una nota al pie.
+    web_only: bool
+}
+
+priv fn found_at(doc: Document, offset: u64) -> Option<Found> {
     if offset >= doc.buffer.len() { return .None }
     let pos = doc.blocks.find(offset)
     let block = doc.blocks.get(pos.index)
@@ -32,8 +67,17 @@ pub fn link_at(doc: Document, offset: u64) -> Option<Link> {
         _ => { return .None }
     }
     let .Some(l) = link_over(scan, at) else { return .None }
-    let .Some(url) = resolve(doc, text, l) else { return .None }
-    .Some(Link { from: pos.start + l.start.to_u64(), to: pos.start + l.end.to_u64(), url })
+    let .Some(dest) = resolve(doc, text, l) else { return .None }
+    .Some(Found { from: pos.start + l.start.to_u64(), to: pos.start + l.end.to_u64(), dest, web_only: is_web_only(text, l) })
+}
+
+priv fn is_web_only(text: [u8], l: InlineLink) -> bool {
+    match l.source {
+        .Destination => false
+        // `[texto][^1]`: `md` guarda una nota de una palabra como si fuera una definición.
+        .Label => label_name(text[l.from.to_u64()..l.to.to_u64()]).starts_with("^")
+        _ => true
+    }
 }
 
 priv fn is_note_definition(text: [u8]) -> bool {
@@ -42,7 +86,7 @@ priv fn is_note_definition(text: [u8]) -> bool {
 }
 
 /// Busca en la celda que contiene `at`. Cada una se analiza sola, y sin las `\` que escapan sus barras.
-priv fn link_in_table(doc: Document, start: u64, text: [u8], at: u64) -> Option<Link> {
+priv fn link_in_table(doc: Document, start: u64, text: [u8], at: u64) -> Option<Found> {
     let line = at
     while line > 0 && text[line - 1] != '\n' { line -= 1 }
     let end = std.bytes.find_byte(text, line, text.len(), '\n')
@@ -66,28 +110,28 @@ priv fn link_in_table(doc: Document, start: u64, text: [u8], at: u64) -> Option<
     let spans: Vec<InlineSpan> = []
     scan.scan_leaf(cell, mut spans)
     let .Some(l) = link_over(scan, here) else { return .None }
-    let .Some(url) = resolve(doc, cell, l) else { return .None }
-    .Some(Link { from: start + origin[l.start.to_u64()], to: start + origin[l.end.to_u64() - 1] + 1, url })
+    let .Some(dest) = resolve(doc, cell, l) else { return .None }
+    .Some(Found { from: start + origin[l.start.to_u64()], to: start + origin[l.end.to_u64() - 1] + 1, dest, web_only: is_web_only(cell, l) })
 }
 
-/// La dirección de un enlace de `text`.
+/// La dirección de un enlace de `text`, sin filtrar.
 priv fn resolve(doc: Document, text: [u8], l: InlineLink) -> Option<str> {
     let value = text[l.from.to_u64()..l.to.to_u64()]
     let url = std.bytes.Bytes.new()
     match l.source {
-        .Destination => { return destination_url(value) }
-        .Label => { return reference_url(doc, value) }
+        .Destination => { return destination_of(value) }
+        .Label => { return reference_destination(doc, value) }
         .Www => { url.push_str("https://") }
         // Un correo no lleva dos puntos: si los hay, son de su esquema.
         .Angle | .Address => { if std.bytes.find_byte(value, 0, value.len(), ':') == value.len() { url.push_str("mailto:") } }
         .Url => {}
     }
     url.push_bytes(value)
-    safe_url(url.to_str() ?? "")
+    .Some(url.to_str() ?? "")
 }
 
 /// La dirección de `[label]: url`. Si hay varias, vale la primera.
-priv fn reference_url(doc: Document, label: [u8]) -> Option<str> {
+priv fn reference_destination(doc: Document, label: [u8]) -> Option<str> {
     let name = label_name(label)
     let start: u64 = 0
     let text = std.bytes.Bytes.new()
@@ -96,7 +140,7 @@ priv fn reference_url(doc: Document, label: [u8]) -> Option<str> {
         if b.kind is .Reference {
             text.clear()
             doc.buffer.copy_into(start, start + b.body, mut text)
-            if definition_of(text, name) is .Some(d) { return destination_url(text.view_range(d.0, d.1)) }
+            if definition_of(text, name) is .Some(d) { return destination_of(text.view_range(d.0, d.1)) }
         }
         start += b.len
     }
@@ -142,7 +186,7 @@ priv fn label_name(label: [u8]) -> str {
 }
 
 /// El destino de un enlace, con sus escapes (`\(`) y entidades (`&amp;`) ya resueltos por `md`.
-priv fn destination_url(source: [u8]) -> Option<str> {
+priv fn destination_of(source: [u8]) -> Option<str> {
     if has_control(source) { return .None }
     let link = std.bytes.Bytes.new()
     link.push_str("[a](")
@@ -156,7 +200,7 @@ priv fn destination_url(source: [u8]) -> Option<str> {
             }
         }
     }
-    safe_url(url.to_str() ?? "")
+    .Some(url.to_str() ?? "")
 }
 
 /// Un byte de control de ASCII, o uno de U+0080 a U+009F.
@@ -195,4 +239,111 @@ priv fn safe_url(url: str) -> Option<str> {
         }
     }
     .Some(out.to_str() ?? "")
+}
+
+/// Un archivo o un título. `.None` si lleva esquema (`javascript:`, `file:`, `data:`…), bytes de control
+/// o empieza por `//`, que es una dirección de red.
+priv fn local_target(dest: str) -> Option<LinkTarget> {
+    if has_control(dest) { return .None }
+    let link = dest.trim()
+    if has_scheme(link) || link.starts_with("//") { return .None }
+    let cut = std.bytes.find_byte(link, 0, link.len(), '#')
+    let path = percent_decoded(link[0..cut])
+    let anchor = if cut < link.len() { percent_decoded(link[cut + 1..link.len()]) } else { "" }
+    // Un `%00` o un `%0A` no se ven hasta descodificar.
+    if has_control(path) || has_control(anchor) { return .None }
+    if path.is_empty() {
+        return if anchor.is_empty() { .None } else { .Some(.Anchor { slug: anchor }) }
+    }
+    .Some(.File { path, anchor: if anchor.is_empty() { .None } else { .Some(anchor) } })
+}
+
+/// `letra (letra | cifra | + - .)* :`, como lo define la RFC 3986. También `C:`.
+priv fn has_scheme(link: str) -> bool {
+    for i in 0..link.len() {
+        let c = link.byte(i)
+        if c == ':' { return i > 0 }
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !letter && (i == 0 || !(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) { return false }
+    }
+    false
+}
+
+priv fn percent_decoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}
+
+/// El nombre con el que se enlaza un título, como lo genera GitHub: en minúsculas, sin puntuación y con
+/// `-` por cada espacio. Los acentos se conservan.
+pub fn heading_slug(title: str) -> str {
+    let out = ""
+    for c in rendered_text(title).trim().chars() {
+        if c == ' ' || c == '\t' {
+            out.push("-")
+        } else if c == '-' || c == '_' || std.text.is_alphanumeric(c) {
+            std.text.push_char(mut out, std.text.lower_char(c))
+        }
+    }
+    out
+}
+
+/// Un título tal como se lee: sin `**` ni direcciones de enlaces, y sin el texto de las imágenes.
+priv fn rendered_text(title: str) -> str {
+    let line = "# $title"
+    let out = std.bytes.Bytes.new()
+    md.parse_events(line, .Gfm) { batch, inlines =>
+        for i in 0..batch.events.len() {
+            if batch.events[i] is .Heading { text, .. } {
+                let images: u64 = 0
+                inlines.parse(text.slice(batch.text)) { part =>
+                    match part {
+                        .Text { text } => { if images == 0 { out.push_bytes(text) } }
+                        .Code { text } => { if images == 0 { out.push_bytes(text) } }
+                        .Autolink { text, .. } => { if images == 0 { out.push_bytes(text) } }
+                        .Break { .. } => { out.push_byte(' ') }
+                        .Image { .. } => { images += 1 }
+                        .EndImage => { images -= 1 }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Dónde empieza el título al que apunta `#slug`. Los repetidos se numeran como en GitHub (`uso`,
+/// `uso-1`). Si ninguno coincide tal cual, se prueba sin acentos: `#instalacion` llega a `Instalación`.
+pub fn find_heading_by_slug(buf: Buffer, blocks: Blocks, slug: str) -> Option<u64> {
+    let want = std.text.lower(slug)
+    if want.is_empty() { return .None }
+    let plain = without_accents(want)
+    let close: Option<u64> = .None
+    let seen = std.BTreeMap.new<str, u64>()
+    for h in extract_outline(buf, blocks) {
+        let base = heading_slug(h.title)
+        let name = base.clone()
+        let n = seen.get_cloned(base) ?? 0
+        while seen.contains(name) {
+            n += 1
+            name = "$base-$n"
+        }
+        // El nombre numerado también queda ocupado: otro título puede llamarse así.
+        if n > 0 { seen.insert(name.clone(), 0) }
+        seen.insert(base, n)
+        if name == want { return .Some(h.byte_offset) }
+        if close is .None && without_accents(name) == plain { close = .Some(h.byte_offset) }
+    }
+    close
+}
+
+/// Sin los acentos del español, vengan en la propia letra o como carácter aparte (NFD).
+priv fn without_accents(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 0x300 || c > 0x36f { std.text.push_char(mut out, unaccented(c)) }
+    }
+    out
 }

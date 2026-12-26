@@ -12,6 +12,15 @@ pub struct Match {
     pub end: u64
 }
 
+/// Un reemplazo listo para aplicar como una sola edición: sustituye `[at, at + removed)` por `text`.
+pub struct ReplaceEdit {
+    pub at: u64
+    pub removed: u64
+    pub text: str
+    /// Justo detrás de lo nuevo: desde ahí se busca la siguiente coincidencia.
+    pub next_caret: u64
+}
+
 pub struct SearchState {
     /// Ordenadas y sin solaparse. Valen para el búfer del último `run`.
     pub matches: Vec<Match>
@@ -151,3 +160,35 @@ pub fn SearchState.matches_in_range(s: SearchState, from: u64, to: u64) -> [Matc
 }
 
 priv fn first_ending_after(matches: [Match], at: u64) -> u64 { matches.partition_point({ m => m.end <= at }) }
+
+/// La sustitución de la coincidencia activa. `.None` si no hay o si `replacement` no es UTF-8.
+///
+/// Tras aplicarla hay que llamar a `run` y después a `jump_near(next_caret)`: así no se vuelve sobre lo
+/// recién escrito aunque contenga la consulta.
+pub fn SearchState.replace_current_edit(s: SearchState, replacement: [u8]) -> Option<ReplaceEdit> {
+    let .Some(m) = s.active() else { return .None }
+    if !std.bytes.is_valid_utf8(replacement) { return .None }
+    .Some(ReplaceEdit {
+        at: m.start, removed: m.end - m.start, text: std.text.from_utf8_lossy(replacement), next_caret: m.start + replacement.len()
+    })
+}
+
+/// El documento entero con todas las coincidencias sustituidas, y cuántas eran. Se aplica como una sola
+/// edición, así que un deshacer las devuelve todas.
+///
+/// `buf` tiene que ser el del último `run`. `.None` si no hay coincidencias o `replacement` no es UTF-8.
+pub fn SearchState.replace_all_bytes(s: SearchState, buf: Buffer, replacement: [u8]) -> Option<(Vec<u8>, u64)> {
+    let count = s.matches.len()
+    if count == 0 || s.matches[count - 1].end > buf.len() || !std.bytes.is_valid_utf8(replacement) { return .None }
+    // Todas miden lo que la consulta.
+    let size = buf.len() - count * s.needle.len() + count * replacement.len()
+    let out = std.bytes.Bytes.with_capacity(size)
+    let done: u64 = 0
+    for m in s.matches {
+        buf.copy_into(done, m.start, mut out)
+        out.push_bytes(replacement)
+        done = m.end
+    }
+    buf.copy_into(done, buf.len(), mut out)
+    .Some((out.into_vec(), count))
+}
