@@ -227,6 +227,11 @@ pub fn View.hit_panel(mut v: View, d: bemd_core.Document, x: f32, y: f32) -> Pan
             v.files.tab = .Files
             return .FilesTab
         }
+        .TabSearch => {
+            v.files.tab = .Search
+            return .Panel
+        }
+        .NewFile | .NewFolder | .RenameEntry | .TrashEntry => { return .Panel }
         .OpenFolder => { return .OpenFolder }
         .FileIndex { index } => { return .File(index) }
         .None => {}

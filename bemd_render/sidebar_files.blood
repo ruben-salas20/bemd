@@ -1,15 +1,29 @@
 /// El explorador de archivos del panel lateral y la cabecera que comparte con el índice de títulos:
-/// las pestañas «Títulos» y «Archivos». Bajo la de «Archivos» va una fila con la carpeta abierta.
+/// las pestañas «Títulos», «Archivos» y «Buscar». Bajo la de «Archivos» van una fila con la carpeta abierta,
+/// otra con las acciones y, si hace falta, una pregunta que se contesta con el teclado.
 ///
-/// Con la pestaña «Títulos» solo dibuja las pestañas, y deja en `body` el sitio del índice.
+/// Con las otras dos solo dibuja las pestañas, y deja en `body` el sitio del índice o el de la búsqueda.
 namespace bemd_render
 
 const TABS_HEIGHT: f32 = 32.0
 const TAB_UNDERLINE: f32 = 2.0
-/// Lo que ocupan «Títulos» y «Archivos» a 12,5 px en Adwaita Sans, medido con Pango. Un `OverlayLabel` no
-/// sabe centrarse a lo ancho, y aquí aún no se conoce la medida real.
+/// Lo que ocupan las pestañas a 12,5 px en Adwaita Sans, medido con Pango. Un `OverlayLabel` no sabe
+/// centrarse a lo ancho, y aquí aún no se conoce la medida real.
 const OUTLINE_TAB_TEXT: f32 = 40.0
 const FILES_TAB_TEXT: f32 = 52.0
+const SEARCH_TAB_TEXT: f32 = 42.0
+/// Lo mismo para las acciones, a 11,5 px.
+const NEW_FILE_TEXT: f32 = 37.0
+const NEW_FOLDER_TEXT: f32 = 38.0
+const RENAME_TEXT: f32 = 38.0
+const TRASH_TEXT: f32 = 49.0
+const ACTIONS_HEIGHT: f32 = 26.0
+/// La pregunta: una línea con lo que se pide y otra con el campo.
+const PROMPT_LABEL_HEIGHT: f32 = 24.0
+const PROMPT_FIELD_HEIGHT: f32 = 28.0
+const PROMPT_GAP: f32 = 8.0
+/// Sitio de «Enter · Esc».
+const PROMPT_HINT_WIDTH: f32 = 64.0
 const FOLDER_ROW_HEIGHT: f32 = 28.0
 /// Sitio de «Cambiar».
 const FOLDER_CHANGE_WIDTH: f32 = 56.0
@@ -17,7 +31,17 @@ const FOLDER_CHANGE_WIDTH: f32 = 56.0
 const ARROW_WIDTH: f32 = SIDEBAR_STEP
 
 @derive(Copy, Eq, Show)
-pub enum SidebarTab { Outline, Files }
+pub enum SidebarTab { Outline, Files, Search }
+
+/// Lo que se pregunta bajo las acciones. `Enter` acepta y `Esc` cancela; las dos teclas son cosa de la app.
+@derive(Copy, Eq, Show)
+pub enum SidebarPrompt {
+    None
+    /// Un campo donde escribir un nombre.
+    Input
+    /// Sí o no.
+    Confirm
+}
 
 /// Una fila de la lista.
 pub struct FileItem {
@@ -35,7 +59,12 @@ pub enum SidebarHit {
     None
     TabOutline
     TabFiles
+    TabSearch
     OpenFolder
+    NewFile
+    NewFolder
+    RenameEntry
+    TrashEntry
     /// Posición en la lista que recibió `update`, contando lo que esconden las carpetas plegadas. También
     /// puede ser una carpeta.
     FileIndex { index: u64 }
@@ -51,9 +80,17 @@ pub struct FilesSidebar {
     pub body: Rect
     /// Las carpetas plegadas, por su `dir_key`.
     pub collapsed: Set<str>
+    pub prompt: SidebarPrompt
+    /// Lo que se pide: «Nuevo archivo» o «¿Enviar a la papelera?».
+    pub prompt_label: str
+    /// Lo escrito hasta ahora o, en una confirmación, a qué afecta. En un `.Input` es `paint.labels()[0]`, para
+    /// que se le pueda dibujar el cursor.
+    pub prompt_text: str
     priv tabs: Rect
-    /// La fila de la carpeta, que se pulsa entera. Mide 0 con la pestaña «Títulos».
+    /// La fila de la carpeta, que se pulsa entera. Mide 0 fuera de la pestaña «Archivos».
     priv button: Rect
+    /// Las cuatro acciones. Mide 0 si no hay carpeta abierta: no habría dónde crear nada.
+    priv actions: Rect
     priv row: f32
     /// Posición en la lista de cada fila que no esconde una carpeta plegada.
     priv rows: Vec<u64>
@@ -64,9 +101,30 @@ pub struct FilesSidebar {
 
 pub fn FilesSidebar.new() -> FilesSidebar {
     FilesSidebar {
-        tab: .Outline, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, body: Rect {}, collapsed: Set.new(), tabs: Rect {}, button: Rect {}
+        tab: .Outline, paint: OverlayPaint { draws: [], pool: [], used: 0 }, area: Rect {}, body: Rect {}, collapsed: Set.new()
+        prompt: .None, prompt_label: "", prompt_text: "", tabs: Rect {}, button: Rect {}, actions: Rect {}
         row: 0.0, rows: [], scroll: 0.0, followed: .None
     }
+}
+
+/// Pide un nombre. `text` es lo que ya está escrito: al renombrar, el nombre de ahora.
+pub fn FilesSidebar.ask_name(mut s: FilesSidebar, label: str, text: str) {
+    s.prompt = .Input
+    s.prompt_label = label.clone()
+    s.prompt_text = text.clone()
+}
+
+/// Pide confirmar algo que afecta a `name`.
+pub fn FilesSidebar.ask_confirm(mut s: FilesSidebar, label: str, name: str) {
+    s.prompt = .Confirm
+    s.prompt_label = label.clone()
+    s.prompt_text = name.clone()
+}
+
+pub fn FilesSidebar.close_prompt(mut s: FilesSidebar) {
+    s.prompt = .None
+    s.prompt_label = ""
+    s.prompt_text = ""
 }
 
 /// La clave de la carpeta `items[at]`: su ruta desde la raíz de la lista, como `guías/api`. Es la misma que
@@ -137,6 +195,7 @@ pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, it
     s.area = l.side
     s.body = Rect {}
     s.button = Rect {}
+    s.actions = Rect {}
     if s.area.w <= 0.0 || s.area.h <= 0.0 {
         s.followed = .None
         return
@@ -149,15 +208,21 @@ pub fn FilesSidebar.update(mut s: FilesSidebar, l: ChromeLayout, folder: str, it
     let inside = Rect { w: a.w - b, ..a }
     fill_in(mut s.paint, PANEL, a, a)
     fill_in(mut s.paint, LINEA, Rect { x: a.x + a.w - b, w: b, ..a }, a)
-    s.header(inside, k)
+    s.tabs = Rect { h: std.f32.round(TABS_HEIGHT * k), ..inside }
     s.row = std.f32.round(SIDEBAR_ROW * k)
     let y = s.tabs.y + s.tabs.h
-    if s.tab is .Outline {
+    if !(s.tab is .Files) {
+        s.header(inside, k)
         s.body = below(a, y, s.row)
         return
     }
+    // El primero: el cursor se dibuja detrás de la primera etiqueta.
+    let actions_h = if folder.is_empty() { 0.0 } else { std.f32.round(ACTIONS_HEIGHT * k) }
+    let asked = s.prompt_block(inside, y + std.f32.round(FOLDER_ROW_HEIGHT * k) + actions_h, k)
+    s.header(inside, k)
     s.folder_row(folder, inside, y, k)
-    s.body = below(a, y + s.button.h, s.row)
+    if actions_h > 0.0 { s.action_row(Rect { x: inside.x, y: y + s.button.h, w: inside.w, h: actions_h }, inside, k) }
+    s.body = below(a, y + s.button.h + actions_h + asked, s.row)
     if s.body.h > 0.0 { s.list(Rect { w: inside.w, ..s.body }, items, k) }
 }
 
@@ -170,19 +235,67 @@ priv fn below(a: Rect, y: f32, row: f32) -> Rect {
 /// Las pestañas. En una ventana muy baja se cortan en el borde del panel.
 priv fn FilesSidebar.header(mut s: FilesSidebar, inside: Rect, k: f32) {
     let b = hairline(k)
-    let half = std.f32.round(inside.w / 2.0)
-    s.tabs = Rect { h: std.f32.round(TABS_HEIGHT * k), ..inside }
     fill_in(mut s.paint, LINEA, Rect { y: s.tabs.y + s.tabs.h - b, h: b, ..s.tabs }, inside)
-    let left = Rect { w: half, ..s.tabs }
-    let right = Rect { x: inside.x + half, w: inside.w - half, ..s.tabs }
     let line = std.num.max(std.f32.round(TAB_UNDERLINE * k), 1.0)
-    for (text, wide, r, on) in [("Títulos", OUTLINE_TAB_TEXT, left, s.tab is .Outline), ("Archivos", FILES_TAB_TEXT, right, s.tab is .Files)] {
-        let x = r.x + std.f32.round((r.w - wide * k) / 2.0)
-        // Llega hasta el final de la pestaña: con otra fuente más ancha, el texto no se corta.
-        let band = Rect { x, w: r.x + r.w - x, h: r.h - line, ..r }
-        add_label(mut s.paint, text, ui_para(12.5, if on { HUESO_VIVO } else { CENIZA }), .Start, band, inside)
+    let tabs = [("Títulos", OUTLINE_TAB_TEXT, SidebarTab.Outline), ("Archivos", FILES_TAB_TEXT, SidebarTab.Files), ("Buscar", SEARCH_TAB_TEXT, SidebarTab.Search)]
+    for i in 0..tabs.len() {
+        let (text, wide, tab) = tabs[i]
+        let on = s.tab == tab
+        let r = cell(s.tabs, i, tabs.len())
+        add_centered(mut s.paint, text, wide * k, ui_para(12.5, if on { HUESO_VIVO } else { CENIZA }), Rect { h: r.h - line, ..r }, inside)
         if on { fill_in(mut s.paint, CARMESI, Rect { y: r.y + r.h - line, h: line, ..r }, inside) }
     }
+}
+
+/// La parte `i` de `r`, repartido a lo ancho en `n` partes iguales de píxeles enteros.
+priv fn cell(r: Rect, i: u64, n: u64) -> Rect {
+    let from = std.f32.round(r.w * i.to_f32() / n.to_f32())
+    Rect { x: r.x + from, w: std.f32.round(r.w * (i + 1).to_f32() / n.to_f32()) - from, ..r }
+}
+
+/// En qué parte de `r` cae `x`, con el mismo reparto.
+priv fn cell_at(r: Rect, x: f32, n: u64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < n && x >= cell(r, i + 1, n).x { i += 1 }
+    i
+}
+
+/// Un texto que mide `wide`, en el centro de `r`.
+priv fn add_centered(mut p: OverlayPaint, text: str, wide: f32, para: Para, r: Rect, clip: Rect) {
+    let x = r.x + std.f32.round((r.w - wide) / 2.0)
+    // Llega hasta el final de su sitio: con otra fuente más ancha, el texto no se corta.
+    add_label(mut p, text, para, .Start, Rect { x, w: r.x + r.w - x, ..r }, clip)
+}
+
+priv fn FilesSidebar.action_row(mut s: FilesSidebar, row: Rect, inside: Rect, k: f32) {
+    s.actions = row
+    let names = [("+ Arch", NEW_FILE_TEXT), ("+ Carp", NEW_FOLDER_TEXT), ("Renom", RENAME_TEXT), ("Papelera", TRASH_TEXT)]
+    for i in 0..names.len() {
+        let (text, wide) = names[i]
+        add_centered(mut s.paint, text, wide * k, ui_para(11.5, CENIZA), cell(row, i, names.len()), inside)
+    }
+}
+
+/// La pregunta, desde `y`. Devuelve lo que ocupa a lo alto: 0 si no hay ninguna.
+priv fn FilesSidebar.prompt_block(mut s: FilesSidebar, inside: Rect, y: f32, k: f32) -> f32 {
+    if s.prompt is .None { return 0.0 }
+    let inset = std.f32.round(INSET * k)
+    let hint = std.f32.round(PROMPT_HINT_WIDTH * k)
+    let top = Rect { x: inside.x + inset, y, w: inside.w - 2.0 * inset - hint, h: std.f32.round(PROMPT_LABEL_HEIGHT * k) }
+    let field = Rect { x: top.x, y: y + top.h, w: inside.w - 2.0 * inset, h: std.f32.round(PROMPT_FIELD_HEIGHT * k) }
+    if s.prompt is .Input {
+        let b = hairline(k)
+        let pad = std.f32.round(PROMPT_GAP * k)
+        fill_in(mut s.paint, COAGULO, field, inside)
+        fill_in(mut s.paint, SUPERFICIE, Rect { x: field.x + b, y: field.y + b, w: field.w - 2.0 * b, h: field.h - 2.0 * b }, inside)
+        // Se ve siempre el final, que es donde se escribe.
+        add_label(mut s.paint, s.prompt_text, ui_para(12.5, HUESO), .Tail, Rect { x: field.x + pad, w: field.w - 2.0 * pad, ..field }, inside)
+    } else {
+        add_label(mut s.paint, s.prompt_text, ui_para(12.5, HUESO_VIVO), .Start, field, inside)
+    }
+    add_label(mut s.paint, s.prompt_label, ui_para(11.5, HUESO_MEDIO), .Start, top, inside)
+    add_label(mut s.paint, "Enter · Esc", ui_para(11.5, CENIZA), .End, Rect { x: top.x + top.w, w: hint, ..top }, inside)
+    top.h + field.h + std.f32.round(PROMPT_GAP * k)
 }
 
 /// El nombre de la carpeta abierta y, a la derecha, «Cambiar».
@@ -258,18 +371,33 @@ priv fn add_label(mut p: OverlayPaint, text: str, para: Para, align: LabelAlign,
     p.used += 1
 }
 
-/// Desplaza la lista de archivos sin salirse. Con la pestaña «Títulos» no hace nada.
+/// Desplaza la lista de archivos sin salirse. Fuera de la pestaña «Archivos» no hace nada.
 pub fn FilesSidebar.scroll_by(mut s: FilesSidebar, dy: f32) {
-    if s.tab is .Outline { return }
+    if !(s.tab is .Files) { return }
     s.scroll = std.f32.round(std.num.clamp(s.scroll + dy, 0.0, std.num.max(s.rows.len().to_f32() * s.row - s.body.h, 0.0)))
 }
 
-/// Con la pestaña «Títulos», un punto de `body` da `.None`: ahí responde `Sidebar.hit_sidebar`.
+/// Con la pestaña «Títulos», un punto de `body` da `.None`: ahí responde `Sidebar.hit_sidebar`. Con «Buscar»
+/// también: ahí responde la búsqueda.
 pub fn FilesSidebar.hit(s: FilesSidebar, x: f32, y: f32) -> SidebarHit {
     if !contains(s.area, x, y) { return .None }
-    if contains(s.tabs, x, y) { return if x < s.tabs.x + std.f32.round(s.tabs.w / 2.0) { .TabOutline } else { .TabFiles } }
+    if contains(s.tabs, x, y) {
+        return match cell_at(s.tabs, x, 3) {
+            0 => .TabOutline
+            1 => .TabFiles
+            _ => .TabSearch
+        }
+    }
     if contains(s.button, x, y) { return .OpenFolder }
-    if s.tab is .Outline || !contains(s.body, x, y) { return .None }
+    if contains(s.actions, x, y) {
+        return match cell_at(s.actions, x, 4) {
+            0 => .NewFile
+            1 => .NewFolder
+            2 => .RenameEntry
+            _ => .TrashEntry
+        }
+    }
+    if !(s.tab is .Files) || !contains(s.body, x, y) { return .None }
     let i = ((y - s.body.y + s.scroll) / s.row).to_u64()
     if i < s.rows.len() { .FileIndex(s.rows[i]) } else { .None }
 }

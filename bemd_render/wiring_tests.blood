@@ -119,7 +119,7 @@ test "el panel lateral cambia de pestaña, y cada una responde a sus clics y a l
         v.render(d, 2, "")
         assert v.has_side() && v.side_tab() == .Outline && v.sidebar.area.h > 0.0
         let list = v.files.body
-        assert v.hit_panel(d, 200.0, v.files.tabs.y + 4.0) == .FilesTab && v.side_tab() == .Files
+        assert v.hit_panel(d, 120.0, v.files.tabs.y + 4.0) == .FilesTab && v.side_tab() == .Files
         v.render(d, 2, "")
         assert v.sidebar.area.h == 0.0 && v.files.body.y > list.y
         assert v.hit_panel(d, 60.0, v.files.button.y + 4.0) == .OpenFolder

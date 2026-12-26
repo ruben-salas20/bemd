@@ -2,6 +2,7 @@
 #include "bemd_platform.h"
 
 #include <SDL3/SDL.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -18,8 +19,10 @@ _Static_assert(offsetof(BpEvent, x) == 16 && offsetof(BpEvent, text_len) == 24 &
                    offsetof(BpEvent, repeat) == 32,
                "espejo de ffi.blood");
 _Static_assert(BP_EV_DROP_FILE == 10 && BP_EV_GPU_RESET == 11 && BP_EV_DIALOG_OPEN == 12 && BP_EV_DIALOG_SAVE == 13 &&
-                   BP_EV_FILE_CHANGED == 14 && BP_EV_DIALOG_FOLDER == 15, "constantes EV_* de ffi.blood");
-_Static_assert(BP_KEY_PAGE_DOWN == 0x10c && BP_KEY_F11 == 0x10d && BP_KEY_F1 == 0x10e, "constantes KEY_* de ffi.blood");
+                   BP_EV_FILE_CHANGED == 14 && BP_EV_DIALOG_FOLDER == 15 && BP_EV_DIR_CHANGED == 16,
+               "constantes EV_* de ffi.blood");
+_Static_assert(BP_KEY_PAGE_DOWN == 0x10c && BP_KEY_F11 == 0x10d && BP_KEY_F1 == 0x10e && BP_KEY_F2 == 0x10f,
+               "constantes KEY_* de ffi.blood");
 _Static_assert(sizeof(BpPara) == 28 && sizeof(BpRun) == 28, "espejo de style.blood");
 _Static_assert(sizeof(BpExtent) == 12 && sizeof(BpRect) == 16, "espejo de layout.blood");
 _Static_assert(sizeof(BpDraw) == 32, "espejo de scene.blood");
@@ -105,13 +108,19 @@ static struct {
 
 /* Fuera de `g`: también los usan el hilo que vigila y el de los diálogos. */
 static Uint32 app_event; /* tipo de SDL para los eventos propios; user.code es el BP_EV_* */
-static SDL_AtomicInt change_queued;
+static SDL_AtomicInt file_change_queued, dir_change_queued;
 
+/* Un solo hilo atiende al archivo y a la carpeta. Mientras corre, todo lo demás es suyo: quien quiera cambiarlo
+ * lo para antes con stop_watching. Son dos inotify porque uno solo mezclaría las máscaras de una misma carpeta. */
 static struct {
     SDL_Thread *thread;
-    int inotify, stop;
-    char *name; /* nombre del archivo dentro de su carpeta */
-} watcher;
+    int stop;
+    int file;        /* -1 si no se vigila ningún archivo */
+    char *file_name; /* dentro de su carpeta */
+    int dir;         /* -1 si no se vigila ninguna carpeta */
+    char *dir_path;
+    Uint64 dir_due; /* cuándo toca avisar, en SDL_GetTicks; 0 si no hay nada pendiente */
+} watcher = {.stop = -1, .file = -1, .dir = -1};
 
 static const char *const FAMILIES[] = {
     "Noto Serif Display", "Noto Serif", "Adwaita Sans", "JetBrainsMono Nerd Font"};
@@ -210,15 +219,22 @@ int32_t bp_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, fl
     return 0;
 }
 
+static void stop_watching(void);
+static void release_file(void);
+static void release_dir(void);
+
 /* Los eventos propios sin leer guardan texto con g_strdup. */
 static void drop_app_events(void) {
     SDL_Event e;
     while (app_event && SDL_PeepEvents(&e, 1, SDL_GETEVENT, app_event, app_event) == 1) g_free(e.user.data1);
-    SDL_SetAtomicInt(&change_queued, 0);
+    SDL_SetAtomicInt(&file_change_queued, 0);
+    SDL_SetAtomicInt(&dir_change_queued, 0);
 }
 
 void bp_close(void) {
-    bp_unwatch_file();
+    stop_watching();
+    release_file();
+    release_dir();
     bp_image_clear_cache(); /* antes que el renderer, dueño de las texturas */
     if (g.window) drop_app_events();
     for (int i = 0; i < BP_SLOTS; i++) {
@@ -275,7 +291,7 @@ static const struct {
     {SDLK_LEFT, BP_KEY_LEFT},           {SDLK_RIGHT, BP_KEY_RIGHT},     {SDLK_UP, BP_KEY_UP},
     {SDLK_DOWN, BP_KEY_DOWN},           {SDLK_HOME, BP_KEY_HOME},       {SDLK_END, BP_KEY_END},
     {SDLK_PAGEUP, BP_KEY_PAGE_UP},      {SDLK_PAGEDOWN, BP_KEY_PAGE_DOWN}, {SDLK_F11, BP_KEY_F11},
-    {SDLK_F1, BP_KEY_F1},
+    {SDLK_F1, BP_KEY_F1},                {SDLK_F2, BP_KEY_F2},
 };
 
 static uint32_t key_from_sdl(SDL_Keycode k) {
@@ -320,15 +336,19 @@ static bool push_app_event(uint32_t kind, char *text, bool failed) {
     return ok;
 }
 
-static void push_file_changed(void) {
-    /* Con uno en la cola basta: quien lo lea mirará el archivo tal como esté entonces. */
-    if (SDL_SetAtomicInt(&change_queued, 1)) return;
-    if (!push_app_event(BP_EV_FILE_CHANGED, NULL, false)) SDL_SetAtomicInt(&change_queued, 0);
+static void push_changed(uint32_t kind, SDL_AtomicInt *queued) {
+    /* Con uno en la cola basta: quien lo lea mirará el disco tal como esté entonces. */
+    if (SDL_SetAtomicInt(queued, 1)) return;
+    if (!push_app_event(kind, NULL, false)) SDL_SetAtomicInt(queued, 0);
 }
+
+static void push_file_changed(void) { push_changed(BP_EV_FILE_CHANGED, &file_change_queued); }
+static void push_dir_changed(void) { push_changed(BP_EV_DIR_CHANGED, &dir_change_queued); }
 
 static void translate_app_event(const SDL_UserEvent *e, BpEvent *out) {
     out->kind = (uint32_t)e->code;
-    if (out->kind == BP_EV_FILE_CHANGED) SDL_SetAtomicInt(&change_queued, 0);
+    if (out->kind == BP_EV_FILE_CHANGED) SDL_SetAtomicInt(&file_change_queued, 0);
+    if (out->kind == BP_EV_DIR_CHANGED) SDL_SetAtomicInt(&dir_change_queued, 0);
     if (e->data2) {
         out->key = 1;
         fail("diálogo de archivos", e->data1);
@@ -477,6 +497,9 @@ void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, 
     } else if (kind == BP_EV_FILE_CHANGED) {
         push_file_changed();
         return;
+    } else if (kind == BP_EV_DIR_CHANGED) {
+        push_dir_changed();
+        return;
     } else {
         return;
     }
@@ -569,85 +592,223 @@ void bp_dialog_folder(const uint8_t *default_dir, size_t len) {
     g_free(dir);
 }
 
-/* ---- vigilancia del archivo ---- */
+/* ---- vigilancia del archivo y de la carpeta ---- */
 
 /* Sin IN_MODIFY ni IN_CREATE: avisarían con el archivo a medio escribir. */
 enum {
     WATCH_FOLDER = IN_DELETE_SELF | IN_MOVE_SELF,
     WATCH_MASK = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | WATCH_FOLDER | IN_ONLYDIR,
+    DIR_MASK = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | WATCH_FOLDER | IN_ONLYDIR,
 };
+enum { DIR_SUBFOLDERS = 64, DIR_SETTLE_MS = 60 };
 
-/* Vacía inotify. Verdadero si algo afecta al archivo. */
-static bool drain_inotify(void) {
+/* Llama a `see` con cada suceso pendiente. Verdadero si alguno cuenta. */
+static bool drain_inotify(int fd, bool (*see)(const struct inotify_event *)) {
     _Alignas(struct inotify_event) char buf[4096];
     bool hit = false;
     for (;;) {
-        ssize_t n = read(watcher.inotify, buf, sizeof buf);
+        ssize_t n = read(fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return hit;
         for (char *p = buf; p < buf + n;) {
             const struct inotify_event *e = (const struct inotify_event *)p;
-            /* Con la cola desbordada no se sabe qué se perdió: mejor mirar de más. */
-            if (e->mask & (IN_Q_OVERFLOW | WATCH_FOLDER) || (e->len && !strcmp(e->name, watcher.name))) hit = true;
+            if (see(e)) hit = true;
             p += sizeof *e + e->len;
         }
     }
 }
 
+/* Con la cola desbordada no se sabe qué se perdió: mejor mirar de más. */
+static bool touches_file(const struct inotify_event *e) {
+    return e->mask & (IN_Q_OVERFLOW | WATCH_FOLDER) || (e->len && !strcmp(e->name, watcher.file_name));
+}
+
+static bool is_skipped(const char *name) {
+    return name[0] == '.' || !strcmp(name, "node_modules") || !strcmp(name, "target");
+}
+
+static bool touches_dir(const struct inotify_event *e) {
+    return e->mask & (IN_Q_OVERFLOW | WATCH_FOLDER) || (e->len && !is_skipped(e->name));
+}
+
+/* Vigila `root` y sus carpetas, por niveles. Falso, con errno, si no puede con `root`. Lo que no se pueda vigilar
+ * de lo demás se omite: también si se agotan las vigilancias que Linux concede a cada persona. */
+static bool watch_tree(int fd, const char *root) {
+    char *paths[1 + DIR_SUBFOLDERS];
+    int wds[1 + DIR_SUBFOLDERS];
+    int count = 1;
+    bool full = false;
+    wds[0] = inotify_add_watch(fd, root, DIR_MASK);
+    if (wds[0] < 0) return false;
+    paths[0] = g_strdup(root);
+    for (int i = 0; i < count; i++) {
+        /* Ya está vigilada: lo que aparezca después de leerla llega como suceso. */
+        DIR *d = full ? NULL : opendir(paths[i]);
+        struct dirent *e;
+        while (d && !full && (e = readdir(d))) {
+            if (is_skipped(e->d_name) || (e->d_type != DT_DIR && e->d_type != DT_LNK && e->d_type != DT_UNKNOWN)) continue;
+            char *path = g_build_filename(paths[i], e->d_name, NULL);
+            int wd = inotify_add_watch(fd, path, DIR_MASK); /* IN_ONLYDIR descarta lo que no es carpeta */
+            full = wd < 0 && errno == ENOSPC;
+            /* Una carpeta repetida da el mismo número: así no se siguen los enlaces en círculo. */
+            for (int j = 0; j < count && wd >= 0; j++)
+                if (wds[j] == wd) wd = -1;
+            if (wd < 0) {
+                g_free(path);
+                continue;
+            }
+            paths[count] = path;
+            wds[count++] = wd;
+            full = count > DIR_SUBFOLDERS;
+        }
+        if (d) closedir(d);
+        g_free(paths[i]);
+    }
+    return true;
+}
+
+/* Empieza de cero, para soltar también las carpetas que se fueron a otro sitio. Si la raíz ya no está, sigue con
+ * lo que hubiera. */
+static void rescan_dir(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return;
+    if (watch_tree(fd, watcher.dir_path)) {
+        int old = watcher.dir;
+        watcher.dir = fd;
+        fd = old;
+    }
+    close(fd);
+}
+
+/* Avisa si ya toca. Devuelve cuánto puede dormir el hilo: -1, sin límite. */
+static int settle_dir(void) {
+    if (!watcher.dir_due) return -1;
+    Uint64 now = SDL_GetTicks();
+    if (now < watcher.dir_due) return (int)(watcher.dir_due - now);
+    watcher.dir_due = 0;
+    /* Siempre: un enlace a una carpeta no lleva IN_ISDIR, y al borrarlo ya no se sabe qué era. Y antes de avisar:
+     * lo que pase desde aquí dará otro aviso, y lo anterior lo verá quien lea este. */
+    rescan_dir();
+    push_dir_changed();
+    return -1;
+}
+
 static int SDLCALL watch_loop(void *unused) {
     (void)unused;
-    struct pollfd fds[] = {{.fd = watcher.stop, .events = POLLIN}, {.fd = watcher.inotify, .events = POLLIN}};
+    const short broken = POLLERR | POLLHUP | POLLNVAL;
+    bool file_ok = true, dir_ok = true;
     for (;;) {
-        if (poll(fds, SDL_arraysize(fds), -1) < 0) {
+        int wait = settle_dir();
+        /* poll no mira los descriptores negativos. */
+        struct pollfd fds[] = {{.fd = watcher.stop, .events = POLLIN},
+                               {.fd = file_ok ? watcher.file : -1, .events = POLLIN},
+                               {.fd = dir_ok ? watcher.dir : -1, .events = POLLIN}};
+        if (poll(fds, SDL_arraysize(fds), wait) < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         if (fds[0].revents) return 0;
-        if (drain_inotify()) push_file_changed();
-        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        if (fds[1].revents && drain_inotify(watcher.file, touches_file)) push_file_changed();
+        if (fds[2].revents && drain_inotify(watcher.dir, touches_dir) && !watcher.dir_due)
+            watcher.dir_due = SDL_GetTicks() + DIR_SETTLE_MS;
+        if (fds[1].revents & broken) file_ok = false;
+        if (fds[2].revents & broken) dir_ok = false;
     }
 }
 
-static void free_watcher(void) {
-    if (watcher.inotify >= 0) close(watcher.inotify);
-    if (watcher.stop >= 0) close(watcher.stop);
-    g_free(watcher.name);
-    memset(&watcher, 0, sizeof watcher);
-}
-
-void bp_unwatch_file(void) {
+static void stop_watching(void) {
     if (!watcher.thread) return;
     uint64_t one = 1;
     while (write(watcher.stop, &one, sizeof one) < 0 && errno == EINTR) {}
     SDL_WaitThread(watcher.thread, NULL);
-    free_watcher();
+    close(watcher.stop);
+    watcher.thread = NULL;
+    watcher.stop = -1;
 }
 
-static int32_t watch_failed(const char *what, const char *why) {
-    int32_t rc = fail(what, why);
-    free_watcher();
-    return rc;
-}
-
-int32_t bp_watch_file(const uint8_t *path, size_t len) {
-    bp_unwatch_file();
-    if (!g.window) return fail("bp_watch_file", "no hay ventana abierta");
-    if (!len || path[len - 1] == '/') return fail("bp_watch_file", "la ruta no nombra un archivo");
-    watcher.inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+/* Arranca el hilo si queda algo que vigilar. Lo que ocurrió con el hilo parado sigue en inotify. */
+static int32_t start_watching(void) {
+    if (watcher.file < 0 && watcher.dir < 0) return 0;
     watcher.stop = eventfd(0, EFD_CLOEXEC);
-    if (watcher.inotify < 0 || watcher.stop < 0) return watch_failed("inotify", g_strerror(errno));
+    if (watcher.stop < 0) return fail("eventfd", g_strerror(errno));
+    watcher.thread = SDL_CreateThread(watch_loop, "bemd-inotify", NULL);
+    if (watcher.thread) return 0;
+    close(watcher.stop);
+    watcher.stop = -1;
+    return fail("SDL_CreateThread", SDL_GetError());
+}
 
+/* Las dos piden el hilo parado. */
+static void release_file(void) {
+    if (watcher.file >= 0) close(watcher.file);
+    g_free(watcher.file_name);
+    watcher.file = -1;
+    watcher.file_name = NULL;
+}
+
+static void release_dir(void) {
+    if (watcher.dir >= 0) close(watcher.dir);
+    g_free(watcher.dir_path);
+    watcher.dir = -1;
+    watcher.dir_path = NULL;
+    watcher.dir_due = 0;
+}
+
+void bp_unwatch_file(void) {
+    if (watcher.file < 0) return;
+    stop_watching();
+    release_file();
+    start_watching();
+}
+
+void bp_unwatch_dir(void) {
+    if (watcher.dir < 0) return;
+    stop_watching();
+    release_dir();
+    start_watching();
+}
+
+static int32_t open_file_watch(const uint8_t *path, size_t len) {
+    watcher.file = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watcher.file < 0) return fail("inotify", g_strerror(errno));
     char *file = g_strndup((const char *)path, len);
     char *dir = g_path_get_dirname(file);
-    watcher.name = g_path_get_basename(file);
-    int wd = inotify_add_watch(watcher.inotify, dir, WATCH_MASK);
+    watcher.file_name = g_path_get_basename(file);
+    int wd = inotify_add_watch(watcher.file, dir, WATCH_MASK);
     int why = errno;
     g_free(dir);
     g_free(file);
-    if (wd < 0) return watch_failed("inotify", g_strerror(why));
+    return wd < 0 ? fail("inotify", g_strerror(why)) : 0;
+}
 
-    watcher.thread = SDL_CreateThread(watch_loop, "bemd-inotify", NULL);
-    return watcher.thread ? 0 : watch_failed("SDL_CreateThread", SDL_GetError());
+static int32_t open_dir_watch(const uint8_t *path, size_t len) {
+    watcher.dir = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watcher.dir < 0) return fail("inotify", g_strerror(errno));
+    watcher.dir_path = g_strndup((const char *)path, len);
+    return watch_tree(watcher.dir, watcher.dir_path) ? 0 : fail("inotify", g_strerror(errno));
+}
+
+/* Si algo falla, lo otro sigue vigilado. */
+int32_t bp_watch_file(const uint8_t *path, size_t len) {
+    stop_watching();
+    release_file();
+    int32_t rc = !g.window                      ? fail("bp_watch_file", "no hay ventana abierta")
+                 : !len || path[len - 1] == '/' ? fail("bp_watch_file", "la ruta no nombra un archivo")
+                                                : open_file_watch(path, len);
+    if (rc) release_file();
+    int32_t started = start_watching();
+    return rc ? rc : started;
+}
+
+int32_t bp_watch_dir(const uint8_t *path, size_t len) {
+    stop_watching();
+    release_dir();
+    int32_t rc = !g.window                      ? fail("bp_watch_dir", "no hay ventana abierta")
+                 : !len || memchr(path, 0, len) ? fail("bp_watch_dir", "la ruta no nombra una carpeta")
+                                                : open_dir_watch(path, len);
+    if (rc) release_dir();
+    int32_t started = start_watching();
+    return rc ? rc : started;
 }
 
 /* ---- composición ---- */

@@ -43,6 +43,9 @@ pub const EV_DIALOG_SAVE: u32 = 13
 pub const EV_FILE_CHANGED: u32 = 14
 /// Como `EV_DIALOG_OPEN`, con la carpeta elegida.
 pub const EV_DIALOG_FOLDER: u32 = 15
+/// Algo se creó, se borró o cambió de nombre en la carpeta vigilada. También llega tras guardar un archivo de
+/// esa carpeta. No dice qué cambió: hay que volver a leerla.
+pub const EV_DIR_CHANGED: u32 = 16
 
 pub const KEY_BACKSPACE: u32 = 0x100
 pub const KEY_DELETE: u32 = 0x101
@@ -59,6 +62,7 @@ pub const KEY_PAGE_UP: u32 = 0x10b
 pub const KEY_PAGE_DOWN: u32 = 0x10c
 pub const KEY_F11: u32 = 0x10d
 pub const KEY_F1: u32 = 0x10e
+pub const KEY_F2: u32 = 0x10f
 
 pub const MOD_SHIFT: u32 = 1
 pub const MOD_CTRL: u32 = 2
@@ -87,6 +91,8 @@ pub extern service Platform {
     fn dialog_folder(default_dir: [u8]) = "bp_dialog_folder"
     fn watch_file(path: [u8]) -> i32 = "bp_watch_file"
     fn unwatch_file() = "bp_unwatch_file"
+    fn watch_dir(path: [u8]) -> i32 = "bp_watch_dir"
+    fn unwatch_dir() = "bp_unwatch_dir"
     fn shape(slot: u32, text: [u8], runs: [bemd_render.Run], para: bemd_render.Para, mut out: bemd_render.Extent) = "bp_shape"
     fn caret(slot: u32, at: u32, mut out: bemd_render.Rect) = "bp_caret"
     fn hit(slot: u32, x: f32, y: f32) -> u32 = "bp_hit"

@@ -42,6 +42,7 @@ enum {
     BP_EV_DIALOG_SAVE, /* igual */
     BP_EV_FILE_CHANGED, /* algo pasó con el archivo vigilado; puede ser un guardado propio */
     BP_EV_DIALOG_FOLDER, /* carpeta elegida; lo demás, como BP_EV_DIALOG_OPEN */
+    BP_EV_DIR_CHANGED, /* apareció, desapareció o cambió de nombre algo en la carpeta vigilada */
 };
 
 /* BpEvent.key: ASCII en minúscula para letras; estas constantes para el resto */
@@ -61,6 +62,7 @@ enum {
     BP_KEY_PAGE_DOWN,
     BP_KEY_F11,
     BP_KEY_F1,
+    BP_KEY_F2,
 };
 
 /* BpEvent.mods */
@@ -129,7 +131,7 @@ int32_t bp_next_event(BpEvent *out, int32_t timeout_ms);
 uint32_t bp_event_text(uint8_t *out, size_t cap);
 void bp_text_area(float x, float y, float h);
 /* Encola en SDL un evento sintético, para pruebas y medidas: recorre la traducción real.
- * Admite teclas, texto, composición, archivo arrastrado, diálogos y cambio de archivo.
+ * Admite teclas, texto, composición, archivo arrastrado, diálogos y cambio de archivo o de carpeta.
  * Hay que leerlo antes de encolar otros 16. */
 void bp_inject(uint32_t kind, uint32_t key, uint32_t mods, const uint8_t *text, size_t len);
 
@@ -157,6 +159,17 @@ void bp_dialog_folder(const uint8_t *default_dir, size_t len);
  * hay que pasar su destino. 0 si fue bien. */
 int32_t bp_watch_file(const uint8_t *path, size_t len);
 void bp_unwatch_file(void);
+
+/* Vigila una carpeta y hasta 64 de las que contiene, las menos hondas primero, y sustituye a la anterior.
+ * Sigue los enlaces a carpetas y las carpetas que aparezcan después. Avisa con BP_EV_DIR_CHANGED de lo que se
+ * crea, se borra o cambia de nombre, no de lo que se escribe dentro de un archivo. Un guardado por renombrado
+ * también avisa: desde fuera no se distingue de un archivo nuevo.
+ * Lo oculto, node_modules y target no cuentan: el explorador tampoco los enseña.
+ * Varios cambios seguidos dan un solo aviso, unos 60 ms después del primero. Si la propia carpeta se borra,
+ * avisa, y hay que volver a llamar. Llamarla olvida los avisos pendientes: la carpeta se lee después, no antes.
+ * Comparte hilo con bp_watch_file. 0 si fue bien. */
+int32_t bp_watch_dir(const uint8_t *path, size_t len);
+void bp_unwatch_dir(void);
 
 void bp_shape(uint32_t slot, const uint8_t *text, size_t len, const BpRun *runs, size_t nruns,
               const BpPara *para, BpExtent *out);
