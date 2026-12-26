@@ -2904,6 +2904,41 @@ test "el botón derecho y el movimiento del ratón llegan traducidos desde SDL" 
     }
 }
 
+test "las carpetas ocultas salen plegadas en «Archivos» y se despliegan con un clic" {
+    provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
+        assert Platform.open("ocultas", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for sub in [".claude/skills/demo", ".github"] { std.sys.Fs.make_dir_all(dir.join(sub)?)? }
+        let skill = dir.join(".claude/skills/demo/SKILL.md")?
+        put(skill, "skill")?
+        put(dir.join(".github/PULL_REQUEST_TEMPLATE.md")?, "pr")?
+        let file = dir.join("a.md")?
+        put(file, "uno")?
+        let s = Session.new("uno", .Some(file.clone()), .None)
+        push(mut s, EV_KEY, 'o', MOD_CTRL | MOD_SHIFT, "")
+        click_side(mut s, "Archivos")
+        assert s.editor.view.files.is_collapsed(".claude") && s.editor.view.files.is_collapsed(".github")
+
+        click_side(mut s, ".claude")
+        click_side(mut s, "skills")
+        click_side(mut s, "demo")
+        click_side(mut s, "SKILL.md")
+        assert s.editor.path == .Some(skill.clone()) && content(s) == "skill"
+
+        // La búsqueda en la carpeta y la paleta leen el mismo árbol.
+        push(mut s, EV_KEY, 'f', MOD_CTRL | MOD_SHIFT, "")
+        type_text(mut s, "pr")
+        assert s.editor.view.folder_found.total_hits == 1
+        push(mut s, EV_KEY, KEY_ESCAPE, 0, "")
+        push(mut s, EV_KEY, 't', MOD_CTRL, "")
+        type_text(mut s, "PULL_REQUEST")
+        push(mut s, EV_KEY, KEY_ENTER, 0, "")
+        assert s.editor.path == .Some(dir.join(".github/PULL_REQUEST_TEMPLATE.md")?)
+        Platform.close()
+    }
+}
+
 test "lo que otro programa cambia en la carpeta sale solo, sin tocar lo desplegado" {
     provide { Platform, PangoShaper, SdlPainter, std.sys.Host, std.os.Libc } {
         assert Platform.open("vigilada", 1300, 700, 1.0, HIDDEN | OFFSCREEN) == 0

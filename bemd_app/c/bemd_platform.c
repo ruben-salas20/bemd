@@ -682,30 +682,44 @@ static bool touches_file(const struct inotify_event *e) {
     return e->mask & (IN_Q_OVERFLOW | WATCH_FOLDER) || (e->len && !strcmp(e->name, watcher.file_name));
 }
 
-static bool is_skipped(const char *name) {
-    return name[0] == '.' || !strcmp(name, "node_modules") || !strcmp(name, "target");
+/* La misma lista que NOISE_DIRS en folder.blood. */
+static bool is_noise(const char *name) {
+    static const char *const NOISE[] = {".git",   ".blood", "node_modules", "target",  ".cache",   ".venv", "__pycache__",
+                                        ".Trash", ".npm",   ".cargo",       ".rustup", ".mozilla", ".steam", ".wine",
+                                        ".var"};
+    for (size_t i = 0; i < SDL_arraysize(NOISE); i++)
+        if (!strcmp(name, NOISE[i])) return true;
+    return false;
 }
 
+/* Los archivos ocultos no salen en el explorador: temporales al guardar, historiales... */
 static bool touches_dir(const struct inotify_event *e) {
-    return e->mask & (IN_Q_OVERFLOW | WATCH_FOLDER) || (e->len && !is_skipped(e->name));
+    if (e->mask & (IN_Q_OVERFLOW | WATCH_FOLDER)) return true;
+    return e->len && !is_noise(e->name) && (e->name[0] != '.' || e->mask & IN_ISDIR);
 }
 
 /* Vigila `root` y sus carpetas, por niveles. Falso, con errno, si no puede con `root`. Lo que no se pueda vigilar
- * de lo demás se omite: también si se agotan las vigilancias que Linux concede a cada persona. */
+ * de lo demás se omite: también si se agotan las vigilancias que Linux concede a cada persona. Lo oculto tiene
+ * su propio cupo, como en el explorador. */
 static bool watch_tree(int fd, const char *root) {
-    char *paths[1 + DIR_SUBFOLDERS];
-    int wds[1 + DIR_SUBFOLDERS];
-    int count = 1;
+    char *paths[1 + 2 * DIR_SUBFOLDERS];
+    int wds[1 + 2 * DIR_SUBFOLDERS];
+    bool hidden[1 + 2 * DIR_SUBFOLDERS];
+    int count = 1, used[2] = {0, 0};
     bool full = false;
     wds[0] = inotify_add_watch(fd, root, DIR_MASK);
     if (wds[0] < 0) return false;
     paths[0] = g_strdup(root);
+    hidden[0] = false;
     for (int i = 0; i < count; i++) {
         /* Ya está vigilada: lo que aparezca después de leerla llega como suceso. */
         DIR *d = full ? NULL : opendir(paths[i]);
         struct dirent *e;
         while (d && !full && (e = readdir(d))) {
-            if (is_skipped(e->d_name) || (e->d_type != DT_DIR && e->d_type != DT_LNK && e->d_type != DT_UNKNOWN)) continue;
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || is_noise(e->d_name)) continue;
+            if (e->d_type != DT_DIR && e->d_type != DT_LNK && e->d_type != DT_UNKNOWN) continue;
+            bool under = hidden[i] || e->d_name[0] == '.';
+            if (used[under] >= DIR_SUBFOLDERS) continue;
             char *path = g_build_filename(paths[i], e->d_name, NULL);
             int wd = inotify_add_watch(fd, path, DIR_MASK); /* IN_ONLYDIR descarta lo que no es carpeta */
             full = wd < 0 && errno == ENOSPC;
@@ -716,9 +730,10 @@ static bool watch_tree(int fd, const char *root) {
                 g_free(path);
                 continue;
             }
+            used[under]++;
+            hidden[count] = under;
             paths[count] = path;
             wds[count++] = wd;
-            full = count > DIR_SUBFOLDERS;
         }
         if (d) closedir(d);
         g_free(paths[i]);

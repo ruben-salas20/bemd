@@ -318,9 +318,11 @@ test "inotify de carpeta: crear, borrar y renombrar avisan, y escribir no" {
         assert dir_told()
 
         // Lo que el explorador no enseña no molesta.
-        for name in [".git", "node_modules", "target"] { std.sys.Fs.create_dir(dir.join(name)?)? }
+        for name in [".git", ".blood", "node_modules", "target", ".cache"] { std.sys.Fs.create_dir(dir.join(name)?)? }
         put(dir.join(".git/HEAD")?, "x")?
         put(dir.join("node_modules/a.md")?, "x")?
+        put(dir.join(".cache/a.md")?, "x")?
+        put(dir.join(".oculto.md")?, "x")?
         assert dir_silent()
 
         // Un agente que crea muchos archivos seguidos da pocos avisos.
@@ -373,17 +375,36 @@ test "inotify de carpeta: también dentro de las subcarpetas, las nuevas y las e
         assert dir_told()
 
         // La que se va a otro sitio deja de contar.
-        std.sys.Fs.rename(dir.join("nueva")?, dir.join(".fuera")?)?
+        std.sys.Fs.rename(dir.join("nueva")?, dir.join(".cache")?)?
         assert dir_told()
         std.sys.Fs.remove(dir.join("a/otro")?)?
         assert dir_told()
-        let _ = create_markdown_file(dir.join(".fuera/honda")?, "z")?
+        let _ = create_markdown_file(dir.join(".cache/honda")?, "z")?
         assert dir_silent()
 
         // Con más carpetas de las que se vigilan, la raíz sigue avisando.
         for i in 0..100u64 { std.sys.Fs.create_dir(dir.join("m$i")?)? }
         while next_of(EV_DIR_CHANGED, 300) {}
         let _ = create_markdown_file(dir.path(), "raíz")?
+        assert dir_told()
+        Platform.close()
+    }
+}
+
+test "inotify de carpeta: también dentro de .claude, la que ya estaba y la nueva" {
+    provide { Platform, std.sys.Host } {
+        assert Platform.open("carpeta", 400, 300, 1.0, HIDDEN | OFFSCREEN) == 0
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join(".claude/skills/demo")?)?
+        // Las visibles no le quitan la vigilancia a lo oculto.
+        for i in 0..100u64 { std.sys.Fs.create_dir(dir.join("m$i")?)? }
+        assert Platform.watch_dir(dir.path()) == 0
+        let _ = create_markdown_file(dir.join(".claude/skills/demo")?, "SKILL")?
+        assert dir_told()
+        std.sys.Fs.create_dir(dir.join(".github")?)?
+        assert dir_told()
+        let _ = create_markdown_file(dir.join(".github")?, "plantilla")?
         assert dir_told()
         Platform.close()
     }

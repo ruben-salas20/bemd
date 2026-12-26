@@ -72,6 +72,8 @@ Mídelo en tu máquina con `./bemd --bench`: termina con error si no se cumple u
 | Renombrar | `F2`, o clic derecho y `Renombrar` |
 | Tirar | Clic derecho y `Enviar a la papelera`. Va a la papelera del escritorio, así que se puede recuperar |
 
+La lista incluye las carpetas ocultas con `.md`, como `.claude`, `.agents` o `.github`, para editar skills e instrucciones de agentes. No entra en `.git`, `.blood`, `node_modules`, `target` ni en las cachés.
+
 La lista de archivos se actualiza sola cuando otro programa crea, borra o renombra algo.
 
 ## Instalación

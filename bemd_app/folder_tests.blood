@@ -23,6 +23,9 @@ test "el árbol solo tiene Markdown y las carpetas que lo contienen, en orden" {
             "README.md", "SKILL.md", "apuntes.MD", "Zeta.markdown", "foto.png", "notas.txt", "md", ".oculto.md",
             "Guías/uso.md", "Guías/logo.png", "bases/tema/a.md", "bases/tema/B.md", "solo-fotos/a.png",
             ".git/a.md", ".blood/a.md", "node_modules/paquete/README.md", "target/a.md", "bases/node_modules/b.md",
+            ".cache/a.md", ".venv/a.md", "__pycache__/a.md", ".Trash/a.md", ".npm/a.md", ".cargo/a.md", ".rustup/a.md",
+            ".mozilla/a.md", ".steam/a.md", ".wine/a.md", ".var/a.md", "bases/.git/c.md", ".sin-markdown/a.png",
+            ".claude/skills/demo/SKILL.md", ".github/PULL_REQUEST_TEMPLATE.md", ".claude/.borrador.md",
         ] { plant(root, rel)? }
         std.sys.Fs.make_dir_all(dir.join("vacía")?)?
         std.sys.Fs.make_dir_all(dir.join("carpeta.md")?)?
@@ -30,16 +33,18 @@ test "el árbol solo tiene Markdown y las carpetas que lo contienen, en orden" {
         let t = FolderTree.scan(root)
         assert t.root == root
         assert outline(t) == std.text.join([
+            "0 .claude/", "1 .claude/skills/", "2 .claude/skills/demo/", "3 .claude/skills/demo/SKILL.md",
+            "0 .github/", "1 .github/PULL_REQUEST_TEMPLATE.md",
             "0 bases/", "1 bases/tema/", "2 bases/tema/a.md", "2 bases/tema/B.md",
             "0 Guías/", "1 Guías/uso.md",
             "0 apuntes.MD", "0 README.md", "0 SKILL.md", "0 Zeta.markdown",
         ], "\n")
-        assert t.entries[3].name == "B.md" && t.entries[3].full_path == dir.join("bases/tema/B.md")?
-        assert std.sys.Fs.exists(t.entries[3].full_path)?
+        assert t.entries[9].name == "B.md" && t.entries[9].full_path == dir.join("bases/tema/B.md")?
+        assert std.sys.Fs.exists(t.entries[9].full_path)?
 
-        // Una carpeta oculta se puede elegir, y una barra final no cambia las rutas.
+        // Una carpeta de ruido se puede elegir, y una barra final no cambia las rutas.
         assert outline(FolderTree.scan(dir.join(".git")?)) == "0 a.md"
-        assert FolderTree.scan("$root/").entries[3].full_path == dir.join("bases/tema/B.md")?
+        assert FolderTree.scan("$root/").entries[9].full_path == dir.join("bases/tema/B.md")?
         assert FolderTree.scan(dir.join("no-existe")?).entries.is_empty()
         assert FolderTree.scan(dir.join("README.md")?).entries.is_empty()
     }
@@ -72,6 +77,21 @@ test "el árbol se corta en 500 filas y conserva lo de la raíz" {
             let e = t.entries[i]
             assert e.depth == 0 || i > 0 && t.entries[i - 1].depth + 1 >= e.depth
         }
+    }
+}
+
+test "lo oculto tiene su propio cupo de filas" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bemd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for i in 0..600u64 {
+            plant(dir.path(), ".agents/$i.md")?
+            plant(dir.path(), "visible/$i.md")?
+        }
+        let t = FolderTree.scan(dir.path())
+        let hidden: u64 = 0
+        for e in t.entries { if e.rel_path.starts_with(".") { hidden += 1 } }
+        assert hidden == 500 && t.entries.len() == 1000
     }
 }
 

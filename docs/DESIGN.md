@@ -338,8 +338,13 @@ Con la ayuda abierta, ni el teclado ni el ratón llegan al documento; solo `Ctrl
   - Las rutas están en `$XDG_STATE_HOME/bemd/state.toml`, o en `~/.local/state/bemd/state.toml`, con las claves `last_file`, `last_folder` y `recent_files`.
   - Se guardan completas y sin enlaces, al abrir un archivo o una carpeta por cualquier vía.
   - Si el archivo ya no está o no es UTF-8, se abre la muestra. Si falta la carpeta, se usa la del archivo.
-- **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas. Se omiten las ocultas, `node_modules` y `target`.
+- **Límites de la carpeta:** cuatro niveles, 500 filas y 1000 carpetas leídas.
+  - Lo que está dentro de carpetas ocultas tiene su propio cupo: otras 500 filas y 3000 carpetas leídas. Así no le quita sitio al resto, y desde la carpeta personal se llega a las skills.
+- **Carpetas ocultas:** salen las que tienen `.md`, como `.claude`, `.agents` o `.github`. Los archivos ocultos no salen.
+  - Nunca salen `.git`, `.blood`, `node_modules`, `target`, `.cache`, `.venv`, `__pycache__`, `.Trash`, `.npm`, `.cargo`, `.rustup`, `.mozilla`, `.steam`, `.wine` ni `.var`.
+  - La lista está dos veces: `NOISE_DIRS` en `folder.blood` e `is_noise` en `bemd_platform.c`.
 - **Carpeta vigilada:** la lista se vuelve a leer sola si algo se crea, se borra o cambia de nombre. Lo plegado y lo desplegado siguen igual, y una carpeta nueva sale plegada.
+  - Se vigilan la raíz y, como mucho, 64 subcarpetas visibles y 64 ocultas, empezando por las menos hondas. Más allá, hay que volver a abrir la carpeta.
 - **Crear, renombrar y tirar:** el menú de clic derecho actúa sobre la fila que hay bajo el puntero, que queda con un borde. Sobre una carpeta, crea dentro de ella; en el espacio vacío, en la raíz.
   - `F2` sin menú renombra la última carpeta pulsada, que lleva un borde, o el archivo abierto.
   - Si la lista cambia con el menú abierto, el menú se cierra: su fila podría ser ya otro archivo.

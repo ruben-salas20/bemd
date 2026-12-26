@@ -3,10 +3,19 @@ namespace bemd_app
 
 /// Carpetas que puede haber entre la raíz y un archivo de la lista.
 const FOLDER_DEPTH: u8 = 4
-/// Filas del árbol, contando las carpetas.
+/// Filas del árbol, contando las carpetas. Lo que está dentro de carpetas ocultas tiene su propio
+/// cupo, igual que las lecturas: así no le quita sitio a lo que no lo está.
 const FOLDER_ENTRIES: u64 = 500
 /// Carpetas que se leen como mucho: elegir la carpeta personal no debe detener la ventana.
 const FOLDER_READS: u64 = 1000
+/// Lo oculto suele ser más hondo: con 1000 no se llega a las skills desde la carpeta personal.
+const HIDDEN_READS: u64 = 3000
+/// Ruido de herramientas, compilaciones y cachés. El resto de carpetas ocultas sí sale: ahí viven las
+/// skills y las instrucciones de los agentes. La misma lista está en `bp_watch_dir`.
+const NOISE_DIRS: [str; 15] = [
+    ".git", ".blood", "node_modules", "target", ".cache", ".venv", "__pycache__", ".Trash", ".npm", ".cargo",
+    ".rustup", ".mozilla", ".steam", ".wine", ".var",
+]
 
 pub struct FolderEntry {
     pub name: str
@@ -34,6 +43,8 @@ priv struct Found {
     is_dir: bool
     /// Las carpetas solo salen si contienen algún Markdown.
     shown: bool
+    /// Es una carpeta oculta o está dentro de una, contando desde la raíz.
+    hidden: bool
     parent: Option<u64>
     children: Vec<u64>
     id: Option<std.sys.FileId>
@@ -42,24 +53,24 @@ priv struct Found {
 /// Lee `root` y sus carpetas. Lo que no se puede leer se omite, así que una raíz que no existe da un
 /// árbol vacío.
 ///
-/// Va por niveles: si se alcanza un límite, falta lo más profundo y no lo que está a la vista en la
-/// raíz. Sigue los enlaces simbólicos, porque es habitual enlazar carpetas de skills.
+/// Va por niveles: si se alcanza un límite, falta lo más profundo y no lo que está en la raíz. Sigue los enlaces simbólicos, porque es habitual enlazar carpetas de skills.
 pub fn FolderTree.scan(root: str) -> FolderTree needs { std.sys.Fs } { FolderTree.scan_keeping(root, "") }
 
 /// Como `scan`, pero la carpeta `kept` sale aunque no tenga ningún Markdown: así se ve la recién creada.
 pub fn FolderTree.scan_keeping(root: str, kept: str) -> FolderTree needs { std.sys.Fs } {
     let found: Vec<Found> = []
     let top: Vec<u64> = []
-    let shown: u64 = 0
+    let plain = Budget { shown: 0, reads: 1, limit: FOLDER_READS }
+    let hidden = Budget { shown: 0, reads: 0, limit: HIDDEN_READS }
     let root_id = folder_id(root)
-    read_folder(root, .None, root_id, mut found, mut top, mut shown)
-    let reads: u64 = 1
+    read_folder(root, .None, root_id, mut found, mut top, mut plain, mut hidden)
     let i: u64 = 0
-    while i < found.len() && reads < FOLDER_READS && shown < FOLDER_ENTRIES {
-        if found[i].is_dir && found[i].depth < FOLDER_DEPTH {
-            reads += 1
+    while i < found.len() && (plain.has_room() || hidden.has_room()) {
+        let open = if found[i].hidden { hidden.has_room() } else { plain.has_room() }
+        if found[i].is_dir && found[i].depth < FOLDER_DEPTH && open {
+            if found[i].hidden { hidden.reads += 1 } else { plain.reads += 1 }
             let children: Vec<u64> = []
-            read_folder(root, .Some(i), root_id, mut found, mut children, mut shown)
+            read_folder(root, .Some(i), root_id, mut found, mut children, mut plain, mut hidden)
             found[i].children = children
         }
         i += 1
@@ -77,15 +88,25 @@ pub fn FolderTree.scan_keeping(root: str, kept: str) -> FolderTree needs { std.s
     tree
 }
 
+/// Lo gastado de `FOLDER_ENTRIES` filas y de `limit` carpetas leídas.
+@derive(Copy)
+priv struct Budget {
+    shown: u64
+    reads: u64
+    limit: u64
+}
+
+priv fn Budget.has_room(b: Budget) -> bool { b.reads < b.limit && b.shown < FOLDER_ENTRIES }
+
 /// Añade a `found` lo que hay en la carpeta `at`, o en la raíz si es `.None`, y sus posiciones a
 /// `children`.
-priv fn read_folder(root: str, at: Option<u64>, root_id: Option<std.sys.FileId>, mut found: Vec<Found>, mut children: Vec<u64>, mut shown: u64) needs { std.sys.Fs } {
+priv fn read_folder(root: str, at: Option<u64>, root_id: Option<std.sys.FileId>, mut found: Vec<Found>, mut children: Vec<u64>, mut plain: Budget, mut hidden: Budget) needs { std.sys.Fs } {
     let base = if at is .Some(i) { found[i].rel_path.clone() } else { "" }
     let depth: u8 = if at is .Some(i) { found[i].depth + 1 } else { 0 }
+    let under_hidden = at is .Some(i) && found[i].hidden
     let list = try { std.sys.Fs.list(std.path.join(root, base))? } catch { std.sys.IoError { .. } => { return } }
     for e in list {
-        if e.hidden || e.name.starts_with(".") { continue }
-        let markdown = is_markdown(e.name)
+        let markdown = is_markdown(e.name) && !e.name.starts_with(".")
         if e.kind is .File && !markdown || e.kind is .Other { continue }
         let rel_path = std.path.join(base, e.name)
         let is_dir = e.kind is .Dir
@@ -98,23 +119,27 @@ priv fn read_folder(root: str, at: Option<u64>, root_id: Option<std.sys.FileId>,
             if !is_dir && !(stat.kind is .File && markdown) { continue }
             id = stat.file_id()
         }
-        if is_dir && (e.name == "node_modules" || e.name == "target" || is_loop(found, at, root_id, id)) { continue }
-        if !is_dir && !show_with_parents(mut found, at, mut shown) { continue }
+        if is_dir && (is_noise(e.name) || is_loop(found, at, root_id, id)) { continue }
+        if !is_dir {
+            let fits = if under_hidden { show_with_parents(mut found, at, mut hidden) } else { show_with_parents(mut found, at, mut plain) }
+            if !fits { continue }
+        }
+        let hidden_dir = under_hidden || is_dir && e.name.starts_with(".")
         children.push(found.len())
-        found.push(Found { name: e.name.clone(), key: std.text.lower(e.name), rel_path, depth, is_dir, shown: !is_dir, parent: at, children: [], id })
+        found.push(Found { name: e.name.clone(), key: std.text.lower(e.name), rel_path, depth, is_dir, shown: !is_dir, hidden: hidden_dir, parent: at, children: [], id })
     }
 }
 
 /// Cuenta un archivo nuevo dentro de `at` y las carpetas que hace visibles. Falso si no caben.
-priv fn show_with_parents(mut found: Vec<Found>, at: Option<u64>, mut shown: u64) -> bool {
+priv fn show_with_parents(mut found: Vec<Found>, at: Option<u64>, mut budget: Budget) -> bool {
     let rows: u64 = 1
     let up = at
     while up is .Some(i) && !found[i].shown {
         rows += 1
         up = found[i].parent
     }
-    if shown + rows > FOLDER_ENTRIES { return false }
-    shown += rows
+    if budget.shown + rows > FOLDER_ENTRIES { return false }
+    budget.shown += rows
     up = at
     while up is .Some(i) && !found[i].shown {
         found[i].shown = true
@@ -158,6 +183,11 @@ priv fn compare_found(a: Found, b: Found) -> Ordering {
     if a.is_dir != b.is_dir { return if a.is_dir { .Less } else { .Greater } }
     let by_key = std.text.cmp(a.key, b.key)
     if by_key is .Equal { std.text.cmp(a.name, b.name) } else { by_key }
+}
+
+priv fn is_noise(name: str) -> bool {
+    for noise in NOISE_DIRS { if name == noise { return true } }
+    false
 }
 
 priv fn is_markdown(name: str) -> bool {
