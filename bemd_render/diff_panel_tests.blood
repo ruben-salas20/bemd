@@ -1,0 +1,272 @@
+namespace bemd_render
+
+priv fn diff_frame(width: f32, height: f32, scale: f32) -> ChromeLayout { ChromeLayout.new(width, height, scale, ChromeParts {}) }
+
+/// `n` sustituciones de una línea, cada una en su bloque: 1 línea quitada, 1 añadida y 2 iguales a cada
+/// lado, menos el primero, que no tiene nada delante.
+priv fn hunks_of(n: u64) -> Vec<bemd_core.DiffHunk> {
+    let local = ""
+    let disk = ""
+    for i in 0..n {
+        local.push("viejo $i\na\nb\nc\nd\n")
+        disk.push("nuevo $i\na\nb\nc\nd\n")
+    }
+    bemd_core.compute_diff(local, disk)
+}
+
+priv fn diff_at(width: f32, height: f32, scale: f32, n: u64) -> DiffPanel {
+    let p = DiffPanel.new()
+    p.open()
+    p.update(diff_frame(width, height, scale), hunks_of(n))
+    p
+}
+
+priv fn diff_texts(p: DiffPanel) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.paint.labels().len() { out.push(label_text(p.paint, i)) }
+    out
+}
+
+/// Dónde está la etiqueta `nth` con ese texto, contando desde 0. Mide 0 si no sale.
+priv fn diff_band(p: DiffPanel, text: str, nth: u64) -> Rect {
+    let left = nth
+    for i in 0..p.paint.labels().len() {
+        if label_text(p.paint, i) != text { continue }
+        if left == 0 { return p.paint.labels()[i].band }
+        left -= 1
+    }
+    Rect {}
+}
+
+priv fn press(p: DiffPanel, r: Rect) -> DiffAction { p.hit(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+test "el panel se centra, con su borde, su resumen y los botones de todo" {
+    let p = diff_at(1536.0, 960.0, 1.0, 2)
+    // Cabecera de 52, un bloque de 34 + 4 × 20 + 10, otro de 34 + 6 × 20 + 10 y el borde.
+    assert p.area == Rect { x: 396.0, y: 310.0, w: 744.0, h: 341.0 }
+    assert ov_is_box(p.paint.draws[0], VELO, 0.0, 0.0, 1536.0, 960.0)
+    assert ov_is_box(p.paint.draws[1], COAGULO, 396.0, 310.0, 744.0, 341.0)
+    assert ov_is_box(p.paint.draws[2], SUPERFICIE, 397.0, 311.0, 742.0, 339.0)
+    assert label_text(p.paint, 0) == "Cambios externos · 2 bloques (+2 / −2)"
+    assert diff_band(p, "Esc", 0) == Rect { x: 1088.0, y: 323.0, w: 40.0, h: 26.0 }
+    assert diff_band(p, "Rechazar todo", 0) == Rect { x: 974.0, y: 323.0, w: 106.0, h: 26.0 }
+    assert diff_band(p, "Aceptar todo", 0) == Rect { x: 870.0, y: 323.0, w: 96.0, h: 26.0 }
+    let title = p.paint.labels()[0].band
+    assert title.x == 408.0 && title.x + title.w <= 862.0
+    assert label_text(diff_at(1536.0, 960.0, 1.0, 1).paint, 0) == "Cambios externos · 1 bloque (+1 / −1)"
+}
+
+test "cada línea lleva su prefijo, su color y su fondo" {
+    let p = diff_at(1536.0, 960.0, 1.0, 2)
+    let texts = diff_texts(p)
+    let at: u64 = 0
+    while texts[at] != "Línea 6" { at += 1 }
+    assert texts[at + 1] == "Aceptar" && texts[at + 2] == "Rechazar"
+    let expected = [("  c", CENIZA), ("  d", CENIZA), ("− viejo 1", ENLACE), ("+ nuevo 1", CORRECTO), ("  a", CENIZA), ("  b", CENIZA)]
+    for i in 0..expected.len() {
+        let (text, color) = expected[i]
+        let l = p.paint.labels()[at + 3 + i]
+        assert texts[at + 3 + i] == text && l.para.color == color && l.para.font == MONO
+        assert l.band.h == 20.0 && l.align == .Start
+    }
+    let removed = diff_band(p, "− viejo 1", 0)
+    let added = diff_band(p, "+ nuevo 1", 0)
+    assert added.y == removed.y + 20.0
+    let red = painted(p.paint, SELECCION)
+    assert red.len() == 2 && ov_is_box(red[1], SELECCION, 397.0, removed.y, 742.0, 20.0)
+    let found = false
+    for d in painted(p.paint, SUPERFICIE_ALTA) { if ov_is_box(d, SUPERFICIE_ALTA, 397.0, added.y, 742.0, 20.0) { found = true } }
+    assert found
+    // Los dos botones, en sus colores.
+    assert p.paint.labels()[at + 1].para.color == CORRECTO && p.paint.labels()[at + 2].para.color == ENLACE
+}
+
+test "la barra arterial marca solo el bloque activo" {
+    let l = diff_frame(1536.0, 960.0, 1.0)
+    let hunks = hunks_of(3)
+    let p = DiffPanel.new()
+    p.open()
+    for i in 0..3u64 {
+        p.selected = i
+        p.update(l, hunks)
+        let bar = painted(p.paint, ARTERIAL)
+        let head = diff_band(p, "Línea ${i * 5 + 1}", 0)
+        assert bar.len() == 1 && ov_is_box(bar[0], ARTERIAL, 397.0, head.y, 3.0, if i == 0 { 114.0 } else { 154.0 })
+    }
+}
+
+test "cada botón hace lo suyo, y entre ellos no hay nada" {
+    let p = diff_at(1536.0, 960.0, 1.0, 3)
+    assert press(p, diff_band(p, "Aceptar todo", 0)) == .AcceptAll
+    assert press(p, diff_band(p, "Rechazar todo", 0)) == .RejectAll
+    assert press(p, diff_band(p, "Esc", 0)) == .Close
+    for i in 0..3u64 {
+        let accept = diff_band(p, "Aceptar", i)
+        let reject = diff_band(p, "Rechazar", i)
+        assert press(p, accept) == .AcceptHunk(i) && press(p, reject) == .RejectHunk(i)
+        assert p.hit(accept.x, accept.y) == .AcceptHunk(i) && p.hit(accept.x - 1.0, accept.y) == .None
+        assert p.hit(accept.x + accept.w, accept.y) == .None && p.hit(reject.x + reject.w, reject.y) == .None
+        assert p.hit(accept.x, accept.y - 1.0) == .None && p.hit(accept.x, accept.y + accept.h) == .None
+    }
+    assert press(p, p.paint.labels()[0].band) == .None
+    assert press(p, diff_band(p, "− viejo 1", 0)) == .None
+    // Fuera del panel, cierra.
+    assert p.hit(p.area.x - 1.0, 480.0) == .Close && p.hit(768.0, p.area.y + p.area.h) == .Close
+    p.close()
+    assert !p.open && p.hit(768.0, 480.0) == .None && p.hit(0.0, 0.0) == .None
+}
+
+test "cerrado no dibuja nada, y sin bloques lo dice y solo se puede cerrar" {
+    let p = DiffPanel.new()
+    p.update(diff_frame(1536.0, 960.0, 1.0), hunks_of(3))
+    assert p.paint.draws.len() == 0 && p.paint.labels().len() == 0 && p.area.w == 0.0
+    let empty = diff_at(1536.0, 960.0, 1.0, 0)
+    assert diff_texts(empty) == ["Cambios externos · 0 bloques (+0 / −0)", "Esc", "No quedan cambios por revisar"]
+    let seen: Set<str> = Set.new()
+    for x in 0..1536u64 { for y in 0..96u64 { let _ = seen.insert("${empty.hit(x.to_f32(), y.to_f32() * 10.0)}") } }
+    assert seen.len() == 2 && seen.contains("${DiffAction.None}") && seen.contains("${DiffAction.Close}")
+}
+
+test "se desplaza hasta el último bloque sin mover la cabecera ni dejar botones fuera" {
+    let l = diff_frame(1000.0, 500.0, 1.0)
+    let hunks = hunks_of(30)
+    let p = diff_at(1000.0, 500.0, 1.0, 30)
+    assert p.area.y == 12.0 && p.area.h == 476.0
+    let body_top = p.area.y + 52.0
+    let shown: Set<u64> = Set.new()
+    for _ in 0..700u32 {
+        assert label_text(p.paint, 0) == "Cambios externos · 30 bloques (+30 / −30)"
+        assert press(p, diff_band(p, "Aceptar todo", 0)) == .AcceptAll
+        for y in 0..500u64 {
+            // Un botón a medio salir solo responde en lo que se ve.
+            if p.hit(diff_band(p, "Aceptar todo", 0).x, y.to_f32()) is .AcceptHunk { .. } { assert y.to_f32() >= body_top }
+            let accept_x = p.area.x + p.area.w - 1.0 - 12.0 - 70.0 - 8.0 - 32.0
+            if p.hit(accept_x, y.to_f32()) is .AcceptHunk { index } {
+                assert y.to_f32() >= body_top && y.to_f32() < p.area.y + p.area.h - 1.0
+                let _ = shown.insert(index)
+            }
+        }
+        for x in p.paint.labels() { assert x.clip.y >= p.area.y && x.clip.y + x.clip.h <= p.area.y + p.area.h }
+        p.scroll_by(7.0)
+        p.update(l, hunks)
+    }
+    assert shown.len() == 30
+    // Al final, el último bloque acaba en el borde con su hueco de 10.
+    let last = diff_band(p, "  b", diff_count(p, "  b") - 1)
+    assert last.y + last.h + 10.0 == p.area.y + p.area.h - 1.0
+    p.scroll_by(-99_999.0)
+    p.update(l, hunks)
+    assert diff_band(p, "Línea 1", 0).y == body_top
+}
+
+priv fn diff_count(p: DiffPanel, text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.paint.labels().len() { if label_text(p.paint, i) == text { n += 1 } }
+    n
+}
+
+test "las flechas dan la vuelta y dejan el bloque a la vista" {
+    let l = diff_frame(1000.0, 500.0, 1.0)
+    let hunks = hunks_of(30)
+    let p = diff_at(1000.0, 500.0, 1.0, 30)
+    for step in 1..=30u64 {
+        p.move_selection(1, 30)
+        p.update(l, hunks)
+        assert p.selected == step % 30
+        let head = diff_band(p, "Línea ${p.selected * 5 + 1}", 0)
+        assert head.h == 34.0 && head.y >= p.area.y + 52.0 && head.y + head.h <= p.area.y + p.area.h
+    }
+    p.move_selection(-1, 30)
+    assert p.selected == 29
+    p.move_selection(-61, 30)
+    assert p.selected == 28
+    p.move_selection(5, 0)
+    assert p.selected == 0
+    // Mover la rueda no pelea con el bloque activo.
+    p.update(l, hunks)
+    p.scroll_by(400.0)
+    p.update(l, hunks)
+    assert diff_band(p, "Línea 1", 0).h == 0.0
+}
+
+test "al aceptar el último bloque, el activo pasa a ser el anterior" {
+    let l = diff_frame(1000.0, 500.0, 1.0)
+    let p = diff_at(1000.0, 500.0, 1.0, 3)
+    p.selected = 2
+    p.update(l, hunks_of(3))
+    p.update(l, hunks_of(2))
+    assert p.selected == 1 && painted(p.paint, ARTERIAL).len() == 1
+    p.update(l, [])
+    assert p.selected == 0 && painted(p.paint, ARTERIAL).is_empty()
+    // Al abrirlo de nuevo, por el principio.
+    p.selected = 1
+    p.close()
+    p.open()
+    p.update(l, hunks_of(30))
+    assert p.selected == 0 && diff_band(p, "Línea 1", 0).y == p.area.y + 52.0
+}
+
+test "un bloque más alto que el panel se enseña desde el principio y se recorre entero" {
+    let disk = ""
+    for i in 0..4_000u64 { disk.push("añadida $i\n") }
+    let hunks = bemd_core.compute_diff("", disk)
+    let l = diff_frame(1000.0, 500.0, 1.0)
+    let p = DiffPanel.new()
+    p.open()
+    p.update(l, hunks)
+    assert hunks.len() == 1 && diff_texts(p).contains("+ añadida 0")
+    // Solo salen las líneas que se ven.
+    assert p.paint.labels().len() < 40
+    p.scroll_by(40_000.0)
+    p.update(l, hunks)
+    assert p.paint.labels().len() < 40 && diff_texts(p).contains("+ añadida 2000")
+    p.scroll_by(999_999.0)
+    p.update(l, hunks)
+    assert diff_texts(p).contains("+ añadida 3999")
+    // Con la cabecera del bloque fuera, sus botones no responden.
+    for y in 64..488u64 { assert p.hit(p.area.x + p.area.w - 40.0, y.to_f32()) == .None }
+}
+
+test "una línea larga se corta con … sin partir letras, y los tabuladores salen como espacios" {
+    let long = std.text.repeat("ñ", 5_000)
+    let p = DiffPanel.new()
+    p.open()
+    p.update(diff_frame(1536.0, 960.0, 1.0), bemd_core.compute_diff("\ta\tb\n", "$long\n"))
+    let texts = diff_texts(p)
+    assert texts.contains("−  a b")
+    let last = texts[texts.len() - 1]
+    assert last.starts_with("+ ññ") && last.ends_with("ñ…")
+    // 718 px a 7,5 px por letra son 95 columnas.
+    assert count_letters(last) == 95
+    for (letters, cut) in [(93u64, false), (94, true)] {
+        p.update(diff_frame(1536.0, 960.0, 1.0), bemd_core.compute_diff("", std.text.repeat("ñ", letters)))
+        assert label_text(p.paint, p.paint.labels().len() - 1).ends_with("…") == cut
+    }
+}
+
+test "el panel aguanta ventanas diminutas y cae en píxeles enteros" {
+    let hunks = hunks_of(4)
+    for (width, height) in [(600.0f32, 400.0f32), (420.0, 300.0), (300.0, 200.0), (90.0, 90.0), (30.0, 60.0), (10.0, 10.0), (0.0, 0.0)] {
+        let p = diff_at(width, height, 1.0, 4)
+        p.scroll_by(50.0)
+        p.update(diff_frame(width, height, 1.0), hunks)
+        assert p.area.w >= 0.0 && p.area.h >= 0.0
+        for d in p.paint.draws { assert d.x >= 0.0 && d.y >= 0.0 && d.w > 0.0 && d.h > 0.0 && d.x + d.w <= width && d.y + d.h <= height }
+        for x in p.paint.labels() { assert x.band.w >= 0.0 && x.clip.w >= 0.0 && x.clip.h >= 0.0 }
+    }
+    let p = diff_at(1920.0, 1200.0, 1.25, 4)
+    assert p.area.w == 930.0
+    for d in p.paint.draws { assert whole_pixels(d) }
+    for x in p.paint.labels() { assert std.f32.round(x.band.x) == x.band.x && std.f32.round(x.band.y) == x.band.y }
+    assert press(p, diff_band(p, "Aceptar", 1)) == .AcceptHunk(1)
+}
+
+test "ninguna línea es más ancha que el atlas, a ninguna escala" {
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let p = diff_at(3840.0, 2160.0, scale, 4)
+        let room = strip_width(scale, scale).to_f32()
+        let widest: f32 = 0.0
+        for x in p.paint.labels() { if x.para.font == MONO { widest = std.num.max(widest, x.band.w) } }
+        assert widest > 0.0 && widest + 2.0 * std.f32.round(PAD * scale) <= room
+    }
+}

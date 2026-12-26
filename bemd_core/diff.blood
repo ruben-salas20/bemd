@@ -1,0 +1,235 @@
+/// Las diferencias entre el texto que se edita («local») y el que hay en el archivo («disco»), por líneas y
+/// agrupadas en bloques que se aceptan de uno en uno.
+///
+/// Una línea incluye su salto: `a\r\n`, `a\n` y `a` son tres líneas distintas, y así un bloque conserva
+/// los bytes exactos. Los dos textos tienen que ser UTF-8, como en `Buffer`.
+///
+/// Es el algoritmo de Myers desde el final, y el camino se elige siempre igual: emparejar lo que coincida
+/// y, si hay que elegir, quitar antes que añadir. Por eso aceptar un bloque no mueve los demás: quitar es
+/// lo óptimo en las mismas líneas antes y después.
+namespace bemd_core
+
+/// Líneas iguales que se enseñan a cada lado de un cambio. Con esas o menos entre dos, van en un bloque.
+const DIFF_CONTEXT: u64 = 2
+/// Líneas quitadas y añadidas que se buscan una a una. La tabla crece con el cuadrado: aquí ocupa 8 MiB.
+const MAX_EDITS: u64 = 2_047
+/// Tope de comparaciones, para textos muy repetitivos.
+const MAX_COMPARED: u64 = 16_000_000
+const UNREACHED: u32 = std.u32.MAX
+
+@derive(Copy, Eq, Show)
+pub enum DiffLineKind { Context, Removed, Added }
+
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub kind: DiffLineKind
+    /// Sin el salto de línea.
+    pub text: str
+}
+
+/// Sustituir `[old_from, old_to)` del texto local por `replacement` lo deja como el disco en ese sitio.
+@derive(Eq, Show)
+pub struct DiffHunk {
+    pub old_from: u64
+    pub old_to: u64
+    /// Primera línea del cambio en el texto local, desde 1.
+    pub old_line: u64
+    /// Lo mismo, en el disco.
+    pub new_line: u64
+    pub replacement: str
+    /// Lo que se enseña: el cambio y hasta 2 líneas iguales a cada lado.
+    pub lines: Vec<DiffLine>
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiffSummary {
+    pub hunks: u64
+    /// Líneas.
+    pub added: u64
+    pub removed: u64
+}
+
+/// Las líneas `[a0, a1)` del texto local pasan a ser las `[b0, b1)` del disco.
+@derive(Copy)
+priv struct LineSpan {
+    a0: u64
+    a1: u64
+    b0: u64
+    b1: u64
+}
+
+/// Los bloques, en orden y sin pisarse. Aplicarlos todos, del último al primero, da `disk` byte a byte.
+/// Aplicar uno y volver a comparar da los mismos menos ese.
+///
+/// Si pasa de `MAX_EDITS` líneas distintas o de `MAX_COMPARED` comparaciones, sale un solo bloque, desde el
+/// primer cambio hasta el último.
+pub fn compute_diff(local: [u8], disk: [u8]) -> Vec<DiffHunk> {
+    let out: Vec<DiffHunk> = []
+    if std.bytes.eq(local, disk) { return out }
+    let a = line_starts(local)
+    let b = line_starts(disk)
+    let spans = changed_spans(local, a, disk, b)
+    let i: u64 = 0
+    while i < spans.len() {
+        let end = i + 1
+        while end < spans.len() && spans[end].a0 - spans[end - 1].a1 <= DIFF_CONTEXT { end += 1 }
+        out.push(hunk_of(local, a, disk, b, spans.view_of()[i..end]))
+        i = end
+    }
+    out
+}
+
+pub fn summarize_diff(hunks: [DiffHunk]) -> DiffSummary {
+    let s = DiffSummary { hunks: hunks.len(), added: 0, removed: 0 }
+    for i in 0..hunks.len() {
+        for line in hunks[i].lines {
+            match line.kind {
+                .Added => { s.added += 1 }
+                .Removed => { s.removed += 1 }
+                .Context => {}
+            }
+        }
+    }
+    s
+}
+
+/// `local` con ese bloque aceptado. El bloque tiene que venir de `compute_diff` con este mismo `local`; si
+/// se sale del texto, devuelve `local` tal cual.
+pub fn apply_hunk(local: [u8], hunk: DiffHunk) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(local.len() + hunk.replacement.len())
+    if hunk.old_from > hunk.old_to || hunk.old_to > local.len() {
+        out.push_bytes(local)
+    } else {
+        out.push_bytes(local[0..hunk.old_from])
+        out.push_str(hunk.replacement)
+        out.push_bytes(local[hunk.old_to..local.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Dónde empieza cada línea y, al final, lo que mide el texto: con `n` líneas salen `n + 1` números.
+priv fn line_starts(text: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        out.push(at)
+    }
+    out
+}
+
+priv fn same_line(local: [u8], a: [u64], i: u64, disk: [u8], b: [u64], j: u64) -> bool {
+    std.bytes.eq(local[a[i]..a[i + 1]], disk[b[j]..b[j + 1]])
+}
+
+priv fn changed_spans(local: [u8], a: [u64], disk: [u8], b: [u64]) -> Vec<LineSpan> {
+    let n = a.len() - 1
+    let m = b.len() - 1
+    let head: u64 = 0
+    while head < n && head < m && same_line(local, a, head, disk, b, head) { head += 1 }
+    let out: Vec<LineSpan> = []
+    let .Some((edits, reach)) = reach_from_end(local, a, disk, b, head) else {
+        let tail: u64 = 0
+        while tail < n - head && tail < m - head && same_line(local, a, n - 1 - tail, disk, b, m - 1 - tail) { tail += 1 }
+        out.push(LineSpan { a0: head, a1: n - tail, b0: head, b1: m - tail })
+        return out
+    }
+    let left = edits
+    let i = head
+    let j = head
+    while i < n || j < m {
+        if i < n && j < m && same_line(local, a, i, disk, b, j) {
+            i += 1
+            j += 1
+            continue
+        }
+        let from = LineSpan { a0: i, a1: i, b0: j, b1: j }
+        left -= 1
+        if i < n && is_reached(reach, left, n - i - 1, m - j) { i += 1 } else { j += 1 }
+        let last = out.len()
+        if last > 0 && out[last - 1].a1 == from.a0 && out[last - 1].b1 == from.b0 {
+            out[last - 1].a1 = i
+            out[last - 1].b1 = j
+        } else {
+            out.push(LineSpan { a1: i, b1: j, ..from })
+        }
+    }
+    out
+}
+
+/// Cuántas líneas hay que quitar y añadir, contando desde `head`, y hasta dónde se llega desde el final
+/// con cada número de cambios. `.None` si pasa de los topes.
+///
+/// La fila `d` empieza en `d(d+1)/2` y tiene `d + 1` casillas. La casilla `s` es la diagonal
+/// `k = 2s − d`: tras recorrer `u` líneas locales y `u − k` del disco. Guarda la `u` más lejana.
+priv fn reach_from_end(local: [u8], a: [u64], disk: [u8], b: [u64], head: u64) -> Option<(u64, Vec<u32>)> {
+    let a_end = a.len() - 1
+    let b_end = b.len() - 1
+    let n = (a_end - head).to_i64()
+    let m = (b_end - head).to_i64()
+    let least = if n > m { n - m } else { m - n }
+    if least > MAX_EDITS.to_i64() { return .None }
+    let reach: Vec<u32> = []
+    let compared: u64 = 0
+    for d in 0..=MAX_EDITS {
+        let before = reach.len() - d
+        for s in 0..=d {
+            let k = 2 * s.to_i64() - d.to_i64()
+            if k < 0 - m || k > n {
+                reach.push(UNREACHED)
+                continue
+            }
+            let u: i64 = 0
+            if s > 0 && reach[before + s - 1] != UNREACHED { u = reach[before + s - 1].to_i64() + 1 }
+            if s < d && reach[before + s] != UNREACHED { u = std.num.max(u, reach[before + s].to_i64()) }
+            // En el borde de un texto se avanza por el otro, y se llega a lo mismo o a menos.
+            u = std.num.min(u, std.num.min(n, m + k))
+            while u < n && u - k < m {
+                let i = a_end - 1 - u.to_u64()
+                compared += 1 + (a[i + 1] - a[i]) / 64
+                if !same_line(local, a, i, disk, b, b_end - 1 - (u - k).to_u64()) { break }
+                u += 1
+            }
+            reach.push(u.to_u32())
+            if u == n && k == n - m { return .Some((d, reach)) }
+            if compared > MAX_COMPARED { return .None }
+        }
+    }
+    .None
+}
+
+/// Si con `d` cambios se llega desde el final a `u` líneas locales y `v` del disco.
+priv fn is_reached(reach: [u32], d: u64, u: u64, v: u64) -> bool {
+    if u > v + d || v > u + d { return false }
+    let far = reach[d * (d + 1) / 2 + (u + d - v) / 2]
+    far != UNREACHED && u <= far.to_u64()
+}
+
+priv fn hunk_of(local: [u8], a: [u64], disk: [u8], b: [u64], spans: [LineSpan]) -> DiffHunk {
+    let first = spans[0]
+    let last = spans[spans.len() - 1]
+    let lines: Vec<DiffLine> = []
+    push_lines(mut lines, .Context, local, a, first.a0.saturating_sub(DIFF_CONTEXT), first.a0)
+    for i in 0..spans.len() {
+        if i > 0 { push_lines(mut lines, .Context, local, a, spans[i - 1].a1, spans[i].a0) }
+        push_lines(mut lines, .Removed, local, a, spans[i].a0, spans[i].a1)
+        push_lines(mut lines, .Added, disk, b, spans[i].b0, spans[i].b1)
+    }
+    push_lines(mut lines, .Context, local, a, last.a1, std.num.min(last.a1 + DIFF_CONTEXT, a.len() - 1))
+    DiffHunk {
+        old_from: a[first.a0], old_to: a[last.a1], old_line: first.a0 + 1, new_line: first.b0 + 1
+        replacement: std.text.from_utf8_lossy(disk[b[first.b0]..b[last.b1]])
+        lines
+    }
+}
+
+priv fn push_lines(mut out: Vec<DiffLine>, kind: DiffLineKind, text: [u8], starts: [u64], from: u64, to: u64) {
+    for i in from..to {
+        let end = starts[i + 1]
+        if end > starts[i] && text[end - 1] == '\n' {
+            end -= 1
+            if end > starts[i] && text[end - 1] == '\r' { end -= 1 }
+        }
+        out.push(DiffLine { kind, text: std.text.from_utf8_lossy(text[starts[i]..end]) })
+    }
+}
