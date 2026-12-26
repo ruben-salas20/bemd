@@ -1,0 +1,106 @@
+namespace bemd_core
+
+/// `resumen|cuerpo|abierto`, o `-` si no es un `<details>`.
+priv fn details(text: str) -> str {
+    let bytes: [u8] = text
+    let .Some(info) = parse_details(bytes) else { return "-" }
+    let body: view str = text[info.body_from..info.body_to]
+    "${info.summary}|$body|${info.default_open}"
+}
+
+/// `primero..último resumen|cuerpo|abierto`, o `-`.
+priv fn span(text: str, block: u64) -> str {
+    let d = Document.from_bytes(text)
+    let .Some(found) = find_details_span(d.buffer, d.blocks, block) else { return "-" }
+    let body: view str = text[found.body_from..found.body_to]
+    assert found.start == d.blocks.start_of(found.first)
+    assert found.end == d.blocks.start_of(found.last + 1)
+    "${found.first}..${found.last} ${found.summary}|$body|${found.default_open}"
+}
+
+test "details en un solo texto" {
+    assert details("<details><summary>Más info</summary>cuerpo</details>") == "Más info|cuerpo|false"
+    assert details("<details open>\n<summary>\n  Uno\n  dos\n</summary>\n\nx\n</details>\n") == "Uno dos|\n\nx\n|true"
+    assert details("  <DETAILS OPEN=\"\"><Summary class=\"a>b\">T</SUMMARY>c</Details>") == "T|c|true"
+    assert details("<details class=\"open\" data-x='open'>c</details>") == "Detalles|c|false"
+    assert details("<details id=a open>c</details>") == "Detalles|c|true"
+}
+
+test "details sin resumen, sin cierre o que no lo es" {
+    assert details("<details>\nhola\n</details>") == "Detalles|\nhola\n|false"
+    assert details("<details><summary></summary>x</details>") == "Detalles|x|false"
+    // Sin cierre, el cuerpo llega hasta el final.
+    assert details("<details><summary>T</summary>\nresto") == "T|\nresto|false"
+    assert details("<details>") == "Detalles||false"
+    // El resumen tiene que ser lo primero.
+    assert details("<details>a<summary>T</summary></details>") == "Detalles|a<summary>T</summary>|false"
+    for text in ["", "<detail>", "<detailsx>", "<details", "texto <details>", "</details>", "<summary>a</summary>"] { assert details(text) == "-" }
+}
+
+test "el resumen se lee como se ve" {
+    assert details("<details><summary><b>Negrita</b> y <code>a &lt; b &amp;&amp; c</code><!-- no --></summary></details>") == "Negrita y a < b && c||false"
+    assert details("<details><summary>a < b &nbsp;c &amp;lt;</summary></details>") == "a < b  c &lt;||false"
+}
+
+test "los details anidados y los comentarios no cierran el de fuera" {
+    assert details("<details>a<details>b</details>c</details>d") == "Detalles|a<details>b</details>c|false"
+    assert details("<details><!-- </details> -->a</details>") == "Detalles|<!-- </details> -->a|false"
+}
+
+test "details repartido en bloques Markdown" {
+    let text = "antes\n\n<details>\n<summary>Ver</summary>\n\n## Dentro\n\n- uno\n\n</details>\n\ndespués\n"
+    assert span(text, 1) == "1..4 Ver|\n\n## Dentro\n\n- uno\n\n|false"
+    for block in [0u64, 2, 3, 4, 5, 99] { assert span(text, block) == "-" }
+}
+
+test "details en un solo bloque, con open y con el resumen aparte" {
+    assert span("<details open>\n<summary>Ver</summary>\nx\n</details>\n", 0) == "0..0 Ver|\nx\n|true"
+    assert span("<details>\n\n<summary>Aparte</summary>\n\ntexto\n\n</details>", 0) == "0..3 Aparte|\n\ntexto\n\n|false"
+}
+
+test "un cierre dentro de un bloque de código no cuenta, y sin cierre no hay tramo" {
+    let text = "<details>\n\n```html\n</details>\n```\n\n</details>\n"
+    assert span(text, 0) == "0..2 Detalles|\n\n```html\n</details>\n```\n\n|false"
+    assert span("<details>\n<summary>a</summary>\n\nsigue escribiendo\n", 0) == "-"
+}
+
+test "details anidados en bloques distintos" {
+    let text = "<details>\n<summary>fuera</summary>\n\n<details>\n<summary>dentro</summary>\n\nx\n\n</details>\n\n</details>\n"
+    assert span(text, 0) == "0..4 fuera|\n\n<details>\n<summary>dentro</summary>\n\nx\n\n</details>\n\n|false"
+    assert span(text, 1) == "1..3 dentro|\n\nx\n\n|false"
+}
+
+test "el signo de un callout" {
+    assert callout_fold_marker("> [!NOTE]-") == .Some(false)
+    assert callout_fold_marker("> [!NOTE]+\n> texto") == .Some(true)
+    assert callout_fold_marker(">[!tip]- Título propio") == .Some(false)
+    assert callout_fold_marker("   > [!WARNING]+\r\n") == .Some(true)
+    for text in ["", ">", "> [!", "> [!NOTE]", "> [!NOTE] -", "> [!NOTE]-x", "> [!]-", "> [NOTE]-", "[!NOTE]-", "    > [!NOTE]-", ">     [!NOTE]-", "> texto [!NOTE]-"] {
+        assert callout_fold_marker(text) == .None
+    }
+}
+
+test "ningún texto rompe el análisis" {
+    let bits = ["<", ">", "/", "details", "summary", " ", "\n", "open", "=", "\"", "'", "<!--", "-->", "&", "amp;", "ñ", "> [!", "]", "-", "+", "<details>", "</details>", "```"]
+    let seed: u64 = 11
+    let spans: u64 = 0
+    for _ in 0..600u64 {
+        let text = "<details"
+        for _ in 0..12 {
+            seed = (seed * 48271) % 2147483647
+            text.push(bits[seed % bits.len()])
+        }
+        let _ = details(text)
+        let _ = details("<details>\n\n$text")
+        let _ = callout_fold_marker(text)
+        let d = Document.from_bytes("$text\n\n$text\n\n</details>")
+        for block in 0..d.blocks.len() {
+            if find_details_span(d.buffer, d.blocks, block) is .Some(found) {
+                assert found.start <= found.body_from && found.body_from <= found.body_to && found.body_to < found.end
+                spans += 1
+            }
+        }
+    }
+    // Sin tramos, las comprobaciones de arriba no habrían mirado nada.
+    assert spans > 0
+}

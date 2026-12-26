@@ -59,7 +59,7 @@ test "cada lenguaje de pkg/syntax sale con sus tonos" {
 
 test "un campo no lleva color, y un lenguaje desconocido tampoco" {
     assert code("rust", "a.campo") == ""
-    for name in ["", "go", "toml", "klingon", "text"] { assert code(name, "func main() { \"a\" } # x") == "" }
+    for name in ["", "gox", "klingon", "text"] { assert code(name, "func main() { \"a\" } # x") == "" }
 }
 
 test "el lenguaje sale de lo que sigue a la valla" {
@@ -133,9 +133,9 @@ test "etiquetas, anclas y signos sueltos de YAML" {
 }
 
 test "ningún texto rompe los tramos" {
-    let bits = ["a", ":", " ", "\"", "'", "\\", "#", "-", "---", "[", "}", "{", "]", ",", "|", ">", "&", "!", "\n", "\r\n", "ñ", "👩‍👧", "```", "/*", "$$(", "@@ -1 +1 @@", "\t", "~~~"]
+    let bits = ["a", ":", " ", "\"", "'", "\\", "#", "-", "---", "[", "}", "{", "]", ",", "|", ">", "&", "!", "\n", "\r\n", "ñ", "👩‍👧", "```", "/*", "$$(", "@@ -1 +1 @@", "\t", "~~~", "`", "<", "!--", "-->", "</", "script", "=", ";", "*/", "//", "\"\"\"", "'''", "0x", "e+", ".", "(", "url(", "#{", "<![CDATA["]
     let seed: u64 = 7
-    let names = ["blood", "rust", "tsx", "py", "sh", "json", "c", "sql", "diff", "yaml"]
+    let names = ["blood", "rust", "tsx", "py", "sh", "json", "c", "sql", "diff", "yaml", "go", "html", "css", "scss", "toml"]
     for n in 0..1500u64 {
         let text = ""
         for _ in 0..14 {
@@ -146,6 +146,119 @@ test "ningún texto rompe los tramos" {
         let _ = front("---\n$text")
         let _ = painted(SyntaxState.code_block(), "```${names[n % names.len()]}\n$text")
     }
+}
+
+/// Coloreado de una vez y partido en cada salto de línea tienen que dar lo mismo, y acabar igual.
+priv fn expect_resumable(language: str, text: str) {
+    let h = Highlighter.new()
+    let whole = SyntaxState.language(language)
+    let spans: Vec<SyntaxSpan> = []
+    h.scan(mut whole, text, mut spans)
+    let want = show_spans(spans, text)
+    let bytes: [u8] = text
+    for cut in 1..text.len() {
+        if bytes[cut - 1] != '\n' { continue }
+        let s = SyntaxState.language(language)
+        h.scan(mut s, text[0..cut], mut spans)
+        let got = show_spans(spans, text[0..cut])
+        h.scan(mut s, text[cut..text.len()], mut spans)
+        got.push(show_spans(spans, text[cut..text.len()]))
+        assert got == want
+        assert s == whole
+    }
+}
+
+test "los lenguajes propios se reconocen por todos sus nombres" {
+    for name in ["go", "golang", " GoLang ", "{.go}"] { assert code(name, "func x") == "[func]K" }
+    for name in ["html", "htm", "XML", "svg"] { assert code(name, "<a>") == "[a]K" }
+    for name in ["css", "SCSS"] { assert code(name, "@media") == "[@media]K" }
+    assert code("toml", "a = 1") == "[a]T[1]N"
+    assert painted(SyntaxState.code_block(), "```go\nfunc\n```") == "[```go]M[func]K[```]M"
+}
+
+test "go: palabras clave, tipos, funciones, cadenas y números" {
+    assert code("go", "package main // año") == "[package]K[// año]C"
+    assert code("go", "func (r *T) Sum(xs []int) (int64, error) {") == "[func]K[Sum]F[int]T[int64]T[error]T"
+    assert code("go", "func Map[T any](f func(T) T) T") == "[func]K[Map]F[any]T[func]K"
+    assert code("go", "for i := range m[k] { go f(i); defer wg.Done() }") == "[for]K[range]K[go]K[f]F[defer]K[Done]F"
+    assert code("go", "var c chan string = nil; select { case <-c: }") == "[var]K[chan]K[string]T[nil]T[select]K[case]K"
+    assert code("go", "x := 0x1F + 1_000 + 1.5e-3 + .5 + 0xE+1") == "[0x1F]N[1_000]N[1.5e-3]N[.5]N[0xE]N[1]N"
+    assert code("go", "s := \"a\\\"//b\" + 'ñ' + \"sin cerrar") == "[\"a\\\"//b\"]S['ñ']S[\"sin cerrar]S"
+    assert code("go", "año := rune(x.campo)") == "[rune]T"
+    assert code("go", "type P struct { N interface{} }") == "[type]K[struct]K[interface]K"
+}
+
+test "go: comentarios y cadenas crudas de varias líneas" {
+    let text = "/* uno\nfunc */ x := `a\n// no es comentario\n\"` + 1\nreturn"
+    assert code("go", text) == "[/* uno]C[func */]C[`a]S[// no es comentario]S[\"`]S[1]N[return]K"
+    expect_resumable("go", text)
+    assert code("go", "/*/ if */ if") == "[/*/ if */]C[if]K"
+}
+
+test "html: etiquetas, atributos, valores, comentarios y entidades" {
+    assert code("html", "<a href=\"x.html\" data-n=3 hidden>ñ &amp; &#x1F;</a>") == "[a]K[href]T[\"x.html\"]S[data-n]T[3]S[hidden]T[&amp;]T[&#x1F;]T[a]K"
+    assert code("html", "<br/><img src='a>b' />") == "[br]K[img]K[src]T['a>b']S"
+    assert code("html", "<!DOCTYPE html>") == "[DOCTYPE]K[html]T"
+    assert code("xml", "<?xml version=\"1.0\"?><a:b c.d=\"e\"/>") == "[xml]K[version]T[\"1.0\"]S[a:b]K[c.d]T[\"e\"]S"
+    // Un `<` o un `&` sueltos no son nada.
+    assert code("html", "a < b && c > d &amp sin punto") == ""
+    assert code("html", "<!-- a --> <b> <!--> x") == "[<!-- a -->]C[b]K[<!-->]C"
+    assert code("svg", "<![CDATA[ <a> ]]><g>") == "[g]K"
+}
+
+test "html: lo que ocupa varias líneas" {
+    let text = "<!-- uno\n<a> --><div\n  class=\"x\ny\"\n  id=\n  main>\n<![CDATA[\n<no>\n]]><p>"
+    assert code("html", text) == "[<!-- uno]C[<a> -->]C[div]K[class]T[\"x]S[y\"]S[id]T[main]S[p]K"
+    expect_resumable("html", text)
+}
+
+test "html: el contenido de script y style no se lee como HTML" {
+    let text = "<script type=\"module\">\nif (a<b) x = \"<i>\"\n</SCRIPT><i>\n<style>\n<a> {}\n</style><b><script/><u>"
+    assert code("html", text) == "[script]K[type]T[\"module\"]S[SCRIPT]K[i]K[style]K[style]K[b]K[script]K[u]K"
+    expect_resumable("html", text)
+}
+
+test "css: selectores, propiedades, valores y funciones" {
+    assert code("css", "a:hover, .b > #main::before {") == "[a:hover]K[.b]K[#main::before]K"
+    assert code("css", "  color: #dc1f3a;") == "[color]T[#dc1f3a]N"
+    assert code("css", "  margin: -2px .5em 50% 0 !important;") == "[margin]T[-2px]N[.5em]N[50%]N[0]N[!important]K"
+    assert code("css", "  width: calc(100% - var(--x, 10px));") == "[width]T[calc]F[100%]N[var]F[10px]N"
+    assert code("css", "  font: bold 12px \"Noto ñ\"; --año: rgb(1,2,3)") == "[font]T[12px]N[\"Noto ñ\"]S[--año]T[rgb]F[1]N[2]N[3]N"
+    assert code("css", "  background: url(http://x/a.png) no-repeat;") == "[background]T[url]F[http://x/a.png]S"
+    assert code("css", "a[type=\"text\"]:nth-child(2n+1) { x: y }") == "[a]K[type]T[\"text\"]S[:nth-child]K[2n+1]N[x]T"
+    assert code("css", "0% { opacity: 0 }") == "[0%]N[opacity]T[0]N"
+    assert code("css", "a { b: c } d { e: f }") == "[a]K[b]T[d]K[e]T"
+}
+
+test "css: at-rules, comentarios y SCSS" {
+    assert code("css", "@import url(\"a.css\");") == "[@import]K[url]F[\"a.css\"]S"
+    assert code("css", "@media screen and (max-width: 600px) {") == "[@media]K[max-width]T[600px]N"
+    assert code("css", "a // b") == "[a]K[b]K"
+    assert code("scss", "$$gap: 4px; // año\n.a { &:hover { margin: $$gap } }") == "[$$gap]T[4px]N[// año]C[.a]K[:hover]K[margin]T"
+    assert code("scss", "#{$$a}-b: 1px;\n.c-#{$$d} { e: f }") == "[-b]T[1px]N[.c-]K[e]T"
+}
+
+test "css: lo que ocupa varias líneas" {
+    let text = "/* a\nb: c; */ p {\n  box-shadow: 0 0 1px red,\n    0 0 2px #000;\n  content: \"a\\\nb\";\n}\nq:focus,\nr { s: 1 }"
+    assert code("css", text) == "[/* a]C[b: c; */]C[p]K[box-shadow]T[0]N[0]N[1px]N[0]N[0]N[2px]N[#000]N[content]T[\"a\\]S[b\"]S[q:focus]K[r]K[s]T[1]N"
+    expect_resumable("css", text)
+}
+
+test "toml: secciones, claves, cadenas, números y fechas" {
+    assert code("toml", "[tabla.\"a]b\"] # año") == "[[tabla.\"a]b\"]]K[# año]C"
+    assert code("toml", "  [[lista]]") == "[[[lista]]]K"
+    assert code("toml", "a = \"b # no\" # sí") == "[a]T[\"b # no\"]S[# sí]C"
+    assert code("toml", "a.\"b c\" . d = 'C:\\'") == "[a.\"b c\" . d]T['C:\\']S"
+    assert code("toml", "n = -1.5e+3\nh = 0xDEAD_beef\nb = false\ni = +inf") == "[n]T[-1.5e+3]N[h]T[0xDEAD_beef]N[b]T[false]N[i]T[+inf]N"
+    assert code("toml", "d = 1979-05-27 07:32:00.5Z") == "[d]T[1979-05-27]N[07:32:00.5Z]N"
+    assert code("toml", "p = { x = 1, \"y\" = [true, \"z\"] }") == "[p]T[x]T[1]N[\"y\"]T[true]N[\"z\"]S"
+    assert code("toml", "true = 1\n1234 = 2") == "[true]T[1]N[1234]T[2]N"
+}
+
+test "toml: cadenas y listas de varias líneas" {
+    let text = "a = \"\"\"uno\n[no] \\\"\"\" # tampoco\n\"\"\"\"\nb = '''\n\\''' \nc = [\n  [1],\n  \"d\",\n]\n[e]"
+    assert code("toml", text) == "[a]T[\"\"\"uno]S[[no] \\\"\"\" # tampoco]S[\"\"\"\"]S[b]T[''']S[\\''']S[c]T[1]N[\"d\"]S[[e]]K"
+    expect_resumable("toml", text)
 }
 
 test "un texto que no es UTF-8 se queda sin color" {
